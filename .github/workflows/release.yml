@@ -1,0 +1,78 @@
+name: Release
+
+# Runs only when a maintainer pushes a v* tag. Before tagging, set the same
+# version in plugins/tangence/.claude-plugin/plugin.json, server.json and
+# cli/package.json; the checks fail if they don't match the tag.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  npm:
+    needs: checks
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing and provenance; no token stored
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Publish tangence to npm
+        run: |
+          if [ ! -f cli/package.json ]; then
+            echo "no cli/ yet, nothing to publish"
+            exit 0
+          fi
+          cd cli
+          want="${GITHUB_REF_NAME#v}"
+          have="$(node -p 'require("./package.json").version')"
+          [ "$have" = "$want" ] || { echo "::error::cli/package.json is $have, tag is $want"; exit 1; }
+          npm publish --provenance --access public
+
+  registry:
+    needs: npm
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.16
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Install mcp-publisher (pinned, signature verified)
+        run: scripts/install-mcp-publisher.sh
+
+      - name: Log in to the MCP Registry (DNS, tangence.app)
+        env:
+          MCP_PRIVATE_KEY: ${{ secrets.MCP_PRIVATE_KEY }}
+        run: ./mcp-publisher login dns --domain tangence.app
+
+      - name: Publish server.json
+        run: ./mcp-publisher publish server.json

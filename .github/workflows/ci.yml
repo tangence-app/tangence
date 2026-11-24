@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # Pinned on purpose. Bump deliberately, after checking the release.
+  CLAUDE_CODE_VERSION: 2.1.331
+  MCP_PUBLISHER_VERSION: v1.8.16
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+
+      - name: Forbidden content (env files, keys, internal hosts)
+        run: scripts/check-forbidden.sh
+
+      - name: Manifests and JSON
+        run: node scripts/check-manifests.mjs
+
+      - name: Install Claude Code
+        run: npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+
+      - name: claude plugin validate --strict
+        run: scripts/validate-plugin.sh
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Install mcp-publisher (pinned, signature verified)
+        run: scripts/install-mcp-publisher.sh
+
+      - name: mcp-publisher validate
+        run: ./mcp-publisher validate server.json
+
+      - name: CLI tests
+        run: |
+          if [ -f cli/package.json ]; then
+            cd cli && node --test
+          else
+            echo "no cli/ yet"
+          fi
