@@ -1,0 +1,19 @@
+{
+  "name": "tangence",
+  "displayName": "Tangence",
+  "description": "Your coding agent sorts your Tangence tasks against the code, then works them in batches.",
+  "author": {
+    "name": "Redmoon Systems OÜ",
+    "email": "support@tangence.app",
+    "url": "https://tangence.app"
+  },
+  "homepage": "https://tangence.app/mcp",
+  "repository": "https://github.com/tangence-app/tangence",
+  "license": "MIT",
+  "keywords": ["tasks", "mcp", "batches", "solo founder", "coding agent"],
+  "icon": "./assets/icon.png",
+  "documentationUrl": "https://tangence.app/mcp",
+  "supportUrl": "mailto:support@tangence.app",
+  "privacyPolicyUrl": "https://tangence.app/privacy",
+  "termsOfServiceUrl": "https://tangence.app/terms"
+}

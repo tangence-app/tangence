@@ -1,0 +1,10 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "app.tangence/tangence",
+  "title": "Tangence",
+  "description": "Your coding agent triages your Tangence tasks against the code, then works them in batches.",
+  "version": "1.0.0",
+  "websiteUrl": "https://tangence.app/mcp",
+  "repository": { "url": "https://github.com/tangence-app/tangence", "source": "github" },
+  "remotes": [{ "type": "streamable-http", "url": "https://mcp.tangence.app/mcp" }]
+}

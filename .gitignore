@@ -1,0 +1,6 @@
+# mcp-publisher binary and the login tokens it writes
+/mcp-publisher
+.mcpregistry_*
+
+node_modules/
+.DS_Store

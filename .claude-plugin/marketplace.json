@@ -1,0 +1,19 @@
+{
+  "name": "tangence",
+  "owner": {
+    "name": "Tangence",
+    "email": "support@tangence.app"
+  },
+  "metadata": {
+    "description": "The Tangence plugin: connect your coding agent to your Tangence tasks."
+  },
+  "plugins": [
+    {
+      "name": "tangence",
+      "source": "./plugins/tangence",
+      "description": "Your coding agent sorts your Tangence tasks against the code, then works them in batches.",
+      "category": "productivity",
+      "homepage": "https://tangence.app/mcp"
+    }
+  ]
+}
