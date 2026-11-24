@@ -1,42 +1,70 @@
 #!/usr/bin/env bash
-# Fails if a tracked file holds anything private: env files, private keys,
-# internal hostnames or project ids, or a server URL other than the public one.
+# Fails if a tracked file holds anything private: env files, private keys, backend code, service-account keys,
+# internal hostnames or project ids, tokens, or a Tangence server URL other than the public one.
 # Patterns are written with character classes so this file doesn't match itself.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 fail=0
 report() { echo "::error::$1"; fail=1; }
+self=':!scripts/check-forbidden.sh'
 
-# 1. Env files and key files, by name.
+# 1. Files that must never be tracked, by name.
 if git ls-files | grep -E '(^|/)[.]env($|[.])|[.]env$|[.](pem|key|p12|pfx)$|(^|/)id_(rsa|ed25519|ecdsa)'; then
   report "env or key file tracked (listed above)"
+fi
+if git ls-files | grep -E '(^|/)backend/|[.]py$|redmoon[-]forge.*[.]json'; then
+  report "backend code or a service-account key tracked (listed above)"
 fi
 
 # 2. Content patterns.
 patterns=(
-  'run[.]app'                              # Cloud Run hostnames
-  'redmoon[-]forge'                        # GCP project id
-  'BEGIN [A-Z ]*PRIVATE[ ]KEY'             # PEM private keys
-  '[.]env([^A-Za-z0-9_]|$)'                # references to env files
-  'AKIA[0-9A-Z]{16}'                       # AWS access keys
-  'gh[pousr]_[A-Za-z0-9]{36,}'             # GitHub tokens
-  'npm_[A-Za-z0-9]{36}'                    # npm tokens
-  'sk-ant-[A-Za-z0-9_-]{20,}'              # Anthropic keys
-  'mongodb(\+srv)?://'                     # database URLs
-  'MCP_EDGE[_]SECRET'                      # private env names
+  'run[.]app'                                  # Cloud Run hostnames
+  'redmoon[-]forge'                            # GCP project id
+  'BEGIN [A-Z ]*PRIVATE[ ]KEY'                 # PEM private keys
+  '(^|[^A-Za-z0-9_])[.]env([^A-Za-z0-9_]|$)'   # env-file references; process[.]env and import.meta[.]env pass
+  'AKIA[0-9A-Z]{16}'                           # AWS access keys
+  'AIza[0-9A-Za-z_-]{35}'                      # Google API keys (Firebase, Gemini)
+  'gh[pousr]_[A-Za-z0-9]{36,}'                 # GitHub tokens
+  'npm_[A-Za-z0-9]{36}'                        # npm tokens
+  'sk-ant-[A-Za-z0-9_-]{20,}'                  # Anthropic keys
+  'sk_live_[0-9A-Za-z]{20,}'                   # Stripe live keys
+  '(^|[^A-Za-z0-9_])re_[A-Za-z0-9_]{20,}'      # Resend keys
+  'eyJ[A-Za-z0-9_-]{10,}[.]eyJ'                # JWTs (header.payload)
+  'mongodb(\+srv)?://'                         # database URLs
+  'http://[A-Za-z0-9.-]*tangence[.]app'        # Tangence over plain HTTP
+  'MCP_EDGE[_]SECRET'                          # private env names
   'MCP_ORIGIN[_]URL'
 )
 for p in "${patterns[@]}"; do
-  if git grep -nIE "$p" -- . ':!scripts/check-forbidden.sh'; then
+  if git grep -nIE "$p" -- . "$self"; then
     report "forbidden pattern: $p"
   fi
 done
 
-# 3. The only Tangence server URL is the public one.
-if git grep -nIoE 'https?://[A-Za-z0-9.-]*tangence[.]app[^ )"`]*' -- . ':!scripts/check-forbidden.sh' \
-  | grep -E 'mcp[.]tangence[.]app' | grep -vE 'https://mcp[.]tangence[.]app(/mcp\b|/[.]well-known/|$)'; then
-  report "a server URL other than https://mcp.tangence.app/mcp"
+# 3. Tangence hosts. tangence.app itself is the public site. On mcp.tangence.app only the server URL
+#    (https://mcp.tangence.app/mcp, optionally with ?query or #fragment) and /.well-known/ paths pass.
+#    Any other host under tangence.app fails (staging, internal names).
+server_path='^(/mcp([?#].*)?|/[.]well-known/.*)?$'
+bad_tangence_urls() {
+  local hit url host rest
+  while IFS= read -r hit; do
+    url=${hit#*:*:}                                      # drop "file:line:"; the match starts at the host
+    while [[ "$url" == *[.,\;:*] ]]; do url=${url%?}; done  # trailing prose or Markdown punctuation
+    host=${url%%[/?#:]*}
+    rest=${url#"$host"}
+    if [ "$host" = tangence.app ] || [ "$host" = www.tangence.app ]; then
+      continue
+    elif [ "$host" = mcp.tangence.app ] && [[ "$rest" =~ $server_path ]]; then
+      continue
+    fi
+    echo "$hit"
+  done
+}
+bad_urls=$(git grep -nIoE '[A-Za-z0-9.-]*tangence[.]app[^][:space:]()"`'"'"'<>]*' -- . "$self" | bad_tangence_urls || true)
+if [ -n "$bad_urls" ]; then
+  echo "$bad_urls"
+  report "a Tangence host or server URL other than https://mcp.tangence.app/mcp (listed above)"
 fi
 
 if [ "$fail" -ne 0 ]; then exit 1; fi

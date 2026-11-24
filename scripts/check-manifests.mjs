@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Checks that every JSON file parses and that the names, URLs and rules the
-// listings depend on agree across the manifests. No dependencies.
+// Checks that every JSON file parses, that the names, URLs and rules the listings
+// depend on agree across the Claude Code and Cursor manifests, that public text
+// makes no listing claims, and that workflow pins agree. No dependencies.
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -85,13 +86,52 @@ for (const s of skills) {
   check(lines <= 130, `${rel}: ${lines} lines, keep it under ~120`);
 }
 
-// 7. README: present and long enough for the plugin directory.
-const readme = readFileSync(join(root, "README.md"), "utf8");
-check(readme.split(/\s+/).length >= 40, "README.md: at least 40 words");
-for (const word of ["Verified", "listed in"]) check(!readme.includes(word), `README.md: must not say "${word}"`);
+// 7. Cursor manifests: the same plugin, its MCP config and its logo.
+const cursorMarket = load(".cursor-plugin/marketplace.json");
+check(cursorMarket.name === "tangence", ".cursor-plugin/marketplace.json: name must be tangence");
+check(cursorMarket.owner?.name, ".cursor-plugin/marketplace.json: owner.name is required");
+check(cursorMarket.plugins?.length === 1, ".cursor-plugin/marketplace.json: exactly one plugin");
+const cursorEntry = cursorMarket.plugins?.[0] ?? {};
+check(cursorEntry.name === "tangence", ".cursor-plugin/marketplace.json: plugin name must be tangence");
+check(cursorEntry.source === "./plugins/tangence", ".cursor-plugin/marketplace.json: source must be ./plugins/tangence");
+const cursorPlugin = load("plugins/tangence/.cursor-plugin/plugin.json");
+check(cursorPlugin.name === "tangence", "cursor plugin.json: name must be tangence");
+for (const k of ["displayName", "description", "homepage", "repository", "license"]) {
+  check(cursorPlugin[k] === plugin[k], `cursor plugin.json: ${k} must match the Claude Code plugin.json`);
+}
+check(JSON.stringify(cursorPlugin.author) === JSON.stringify(plugin.author), "cursor plugin.json: author must match the Claude Code plugin.json");
+check(cursorPlugin.mcpServers === ".mcp.json", "cursor plugin.json: mcpServers must be .mcp.json");
+check(cursorPlugin.logo, "cursor plugin.json: logo is required");
+for (const k of ["logo", "mcpServers"]) {
+  if (typeof cursorPlugin[k] !== "string") continue;
+  try { statSync(join(root, "plugins/tangence", cursorPlugin[k])); }
+  catch { errors.push(`cursor plugin.json: ${k} ${cursorPlugin[k]} not found`); }
+}
+check(cursorPlugin.version === plugin.version, "cursor plugin.json: version must match the Claude Code plugin.json");
+
+// 8. Public text: no listing or review claims before they are true. README, every skill, the changelog.
+const README = readFileSync(join(root, "README.md"), "utf8");
+check(README.split(/\s+/).length >= 40, "README.md: at least 40 words");
+const CLAIMS = /\bverified\b|\blisted (in|on)\b|scheduled date/i;
+const publicText = ["README.md", "CHANGELOG.md", ...skills.map((s) => `plugins/tangence/skills/${s}/SKILL.md`)];
+for (const f of publicText) {
+  readFileSync(join(root, f), "utf8").split("\n").forEach((line, i) => {
+    const m = line.match(CLAIMS);
+    if (m) errors.push(`${f}:${i + 1}: must not say "${m[0]}"`);
+  });
+}
+
+// 9. The pinned mcp-publisher version is the same in every workflow that installs it.
+const pins = {};
+for (const wf of [".github/workflows/ci.yml", ".github/workflows/release.yml"]) {
+  const found = [...readFileSync(join(root, wf), "utf8").matchAll(/^\s*MCP_PUBLISHER_VERSION:\s*(\S+)/gm)].map((m) => m[1]);
+  check(found.length >= 1, `${wf}: MCP_PUBLISHER_VERSION is not set`);
+  for (const v of found) pins[v] = [...(pins[v] ?? []), wf];
+}
+check(Object.keys(pins).length === 1, `MCP_PUBLISHER_VERSION differs across workflows: ${JSON.stringify(pins)}`);
 
 if (errors.length) {
   for (const e of errors) console.error(`::error::${e}`);
   process.exit(1);
 }
-console.log(`manifest checks: ${tracked.length} JSON files parse, manifests agree, ${skills.length} skills ok`);
+console.log(`manifest checks: ${tracked.length} JSON files parse, Claude Code and Cursor manifests agree, ${skills.length} skills ok, mcp-publisher ${Object.keys(pins)[0]}`);

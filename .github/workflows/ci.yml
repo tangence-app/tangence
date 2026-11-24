@@ -12,7 +12,7 @@ permissions:
 env:
   # Pinned on purpose. Bump deliberately, after checking the release.
   CLAUDE_CODE_VERSION: 2.1.331
-  MCP_PUBLISHER_VERSION: v1.8.16
+  MCP_PUBLISHER_VERSION: v1.8.16 # release.yml pins the same; check-manifests.mjs fails if they differ
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
 
 jobs:

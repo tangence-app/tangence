@@ -1,8 +1,10 @@
 name: Release
 
 # Runs only when a maintainer pushes a v* tag. Before tagging, set the same
-# version in plugins/tangence/.claude-plugin/plugin.json, server.json and
+# version in plugins/tangence/.claude-plugin/plugin.json,
+# plugins/tangence/.cursor-plugin/plugin.json, server.json and
 # cli/package.json; the checks fail if they don't match the tag.
+# MCP_PUBLISHER_VERSION must equal ci.yml's (check-manifests.mjs enforces it).
 on:
   push:
     tags: ["v*"]
