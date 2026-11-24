@@ -24,6 +24,8 @@ Or in one command from your shell (Claude Code 2.1.292 or later):
 claude plugin install tangence --marketplace tangence-app/tangence
 ```
 
+Either way, log in next: run `/mcp` in a Claude Code session, pick tangence and authenticate.
+
 **Claude Code, server only:**
 
 ```sh
@@ -41,7 +43,7 @@ codex mcp login tangence
 
 **Cursor:**
 
-[![Add to Cursor](https://cursor.com/deeplink/mcp-install-dark.png)](cursor://anysphere.cursor-deeplink/mcp/install?name=tangence&config=eyJ1cmwiOiJodHRwczovL21jcC50YW5nZW5jZS5hcHAvbWNwIn0=)
+[![Add to Cursor](https://cursor.com/deeplink/mcp-install-dark.png)](https://cursor.com/install-mcp?name=tangence&config=eyJ1cmwiOiJodHRwczovL21jcC50YW5nZW5jZS5hcHAvbWNwIn0%3D)
 
 Or add this to `~/.cursor/mcp.json`:
 
@@ -105,7 +107,6 @@ connection; on a read-only connection they return a message saying how to reconn
 | `complete_tasks` | write | Mark tasks done, each with a summary of what changed |
 | `release_tasks` | write | Hand tasks back with a reason and a new verdict |
 | `delete_tasks` | write | Delete up to 20 tasks; each needs its current title |
-| `undo_changes` | write | Reverse a change set this agent made in the last 7 days *(arrives in December)* |
 
 Tools that change or delete existing tasks are marked destructive, so clients that ask for approval ask before
 running them. Every write is recorded in Tangence with the agent that made it.
@@ -131,7 +132,7 @@ Without the plugin, the same prompts work in any connected client; the skills ju
 
 ## Privacy
 
-- Your agent sends Tangence repo-relative file paths, never file contents.
+- The skills send repo-relative file paths, never file contents.
 - Access and refresh tokens are stored as SHA-256 hashes, never in plain text.
 - The full policy, including subprocessors: [tangence.app/privacy](https://tangence.app/privacy).
 
@@ -139,7 +140,7 @@ Without the plugin, the same prompts work in any connected client; the skills ju
 
 | Problem | Fix |
 |---|---|
-| The login tab never opened, or every call says unauthorized | Log in again: `/mcp` in Claude Code (pick tangence, then authenticate), `claude mcp login tangence`, or `codex mcp login tangence` |
+| The login tab never opened, or every call says unauthorized | Log in again: `/mcp` in Claude Code, pick tangence, then Authenticate (`claude mcp login tangence` only if you added the server without the plugin), or `codex mcp login tangence` |
 | You revoked an agent and want it back | Its next call fails. Log in again as above and approve it on `tangence.app/connect` |
 | Your client can't connect to remote servers | Use `npx -y mcp-remote@0.16.7 https://mcp.tangence.app/mcp`. To reset its login, delete `~/.mcp-auth` |
 | Tangence tools don't show up | Restart the agent or reload plugins. In Cursor, turn the server on in MCP settings |
