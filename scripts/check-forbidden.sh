@@ -35,6 +35,9 @@ patterns=(
   'http://[A-Za-z0-9.-]*tangence[.]app'        # Tangence over plain HTTP
   'MCP_EDGE[_]SECRET'                          # private env names
   'MCP_ORIGIN[_]URL'
+  '(GEMINI_API|SECRET|JWT_SECRET)[_]KEY'       # the backend's secrets, by name
+  'MONGO[_]URL'
+  '@(gmail|googlemail)[.]com'                  # personal addresses; the repo uses tangence.app ones
 )
 for p in "${patterns[@]}"; do
   if git grep -nIE "$p" -- . "$self"; then
