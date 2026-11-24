@@ -96,7 +96,7 @@ connection; on a read-only connection they return a message saying how to reconn
 |---|---|---|
 | `list_projects` | read | Your projects, with task counts and open batches |
 | `get_project` | read | One project's context: counts, batches, documents, pinned excerpts |
-| `list_tasks` | read | Find tasks by triage state, status, quadrant, effort, due date, batch or text |
+| `list_tasks` | read | Find tasks by sort verdict, status, quadrant, effort, due date, batch or text |
 | `get_tasks` | read | Full details for up to 20 tasks |
 | `get_next_batch` | read | The next ready batch, or what to do instead |
 | `get_document` | read | Read a project document, in pages |
@@ -113,7 +113,7 @@ running them. Every write is recorded in Tangence with the agent that made it.
 
 ## The loop: sort, then batches
 
-**Sort.** In your repo, run `/tangence:triage` (or ask: "Triage my new Tangence tasks against this repo"). The agent:
+**Sort.** In your repo, run `/tangence:triage` (or ask: "Sort my new Tangence tasks against this repo"). The agent:
 
 1. finds the project from a `Tangence project: <id>` line in `CLAUDE.md` or `AGENTS.md`, or asks you and offers to
    add that line;

@@ -33,7 +33,7 @@ the project that matches this repo or ask, and offer to write that line once the
 
 - Call `get_next_batch` with the `project_id`. If the user named a batch, find its `batch_id` in `get_project`
   instead.
-- If `batch` is `null`, show the `next_step`. When new tasks need triage, suggest `/tangence:triage`. Stop.
+- If `batch` is `null`, show the `next_step`. When new tasks need sorting, suggest `/tangence:triage`. Stop.
 - Show the batch: name, rationale, and each task's title, effort and files.
 
 ## 3. Claim it
