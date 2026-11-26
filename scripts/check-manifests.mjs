@@ -110,10 +110,13 @@ for (const k of ["logo", "mcpServers"]) {
 check(cursorPlugin.version === plugin.version, "cursor plugin.json: version must match the Claude Code plugin.json");
 
 // 8. Public text: no listing or review claims before they are true. README, every skill, the changelog.
-const README = readFileSync(join(root, "README.md"), "utf8");
-check(README.split(/\s+/).length >= 40, "README.md: at least 40 words");
+// The plugin folder carries its own README (40+ words outside code blocks) and the root LICENSE.
+const words = (f) => readFileSync(join(root, f), "utf8").replace(/```[\s\S]*?```/g, "").split(/\s+/).filter(Boolean).length;
+for (const f of ["README.md", "plugins/tangence/README.md"]) check(words(f) >= 40, `${f}: at least 40 words outside code blocks`);
+check(readFileSync(join(root, "plugins/tangence/LICENSE"), "utf8") === readFileSync(join(root, "LICENSE"), "utf8"),
+  "plugins/tangence/LICENSE must be a copy of LICENSE");
 const CLAIMS = /\bverified\b|\blisted (in|on)\b|scheduled date/i;
-const publicText = ["README.md", "CHANGELOG.md", ...skills.map((s) => `plugins/tangence/skills/${s}/SKILL.md`)];
+const publicText = ["README.md", "CHANGELOG.md", "plugins/tangence/README.md", ...skills.map((s) => `plugins/tangence/skills/${s}/SKILL.md`)];
 for (const f of publicText) {
   readFileSync(join(root, f), "utf8").split("\n").forEach((line, i) => {
     const m = line.match(CLAIMS);
