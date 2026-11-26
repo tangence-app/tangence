@@ -23,7 +23,7 @@ jobs:
   npm:
     needs: checks
     runs-on: ubuntu-latest
-    environment: release
+    environment: Release
     permissions:
       contents: read
       id-token: write # npm trusted publishing and provenance; no token stored
@@ -54,7 +54,7 @@ jobs:
   registry:
     needs: npm
     runs-on: ubuntu-latest
-    environment: release
+    environment: Release
     permissions:
       contents: read
     env:
