@@ -99,7 +99,20 @@ check(cursorPlugin.name === "tangence", "cursor plugin.json: name must be tangen
 for (const k of ["displayName", "description", "homepage", "repository", "license"]) {
   check(cursorPlugin[k] === plugin[k], `cursor plugin.json: ${k} must match the Claude Code plugin.json`);
 }
-check(JSON.stringify(cursorPlugin.author) === JSON.stringify(plugin.author), "cursor plugin.json: author must match the Claude Code plugin.json");
+check(cursorPlugin.author?.name === plugin.author?.name && cursorPlugin.author?.email === plugin.author?.email,
+  "cursor plugin.json: author name and email must match the Claude Code plugin.json");
+// Cursor's schemas (github.com/cursor/plugins, schemas/) set additionalProperties: false on these objects.
+const allowed = (obj, keys, what) => {
+  const extra = Object.keys(obj ?? {}).filter((k) => !keys.includes(k));
+  check(extra.length === 0, `${what}: Cursor's schema does not allow ${extra.join(", ")}`);
+};
+allowed(cursorPlugin, ["agents", "author", "category", "commands", "description", "displayName", "homepage", "hooks",
+  "keywords", "license", "logo", "mcpServers", "minClientVersions", "name", "publisher", "repository", "rules",
+  "skills", "tags", "variables", "version"], "cursor plugin.json");
+allowed(cursorPlugin.author, ["name", "email"], "cursor plugin.json author");
+allowed(cursorMarket, ["metadata", "name", "owner", "plugins"], ".cursor-plugin/marketplace.json");
+allowed(cursorMarket.owner, ["name", "email"], ".cursor-plugin/marketplace.json owner");
+allowed(cursorEntry, ["description", "minClientVersions", "name", "source"], ".cursor-plugin/marketplace.json plugin entry");
 check(cursorPlugin.mcpServers === ".mcp.json", "cursor plugin.json: mcpServers must be .mcp.json");
 check(cursorPlugin.logo, "cursor plugin.json: logo is required");
 for (const k of ["logo", "mcpServers"]) {

@@ -4,8 +4,7 @@
   "description": "Your coding agent sorts your Tangence tasks against the code, then works them in batches.",
   "author": {
     "name": "Redmoon Systems OÜ",
-    "email": "support@tangence.app",
-    "url": "https://tangence.app"
+    "email": "support@tangence.app"
   },
   "homepage": "https://tangence.app/mcp",
   "repository": "https://github.com/tangence-app/tangence",
