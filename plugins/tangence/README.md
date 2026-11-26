@@ -9,7 +9,7 @@ on the decisions.
 
 - **`/tangence:triage`** sorts the new tasks in a project. For each one, the agent reads the code it touches and
   records a verdict (ready for an agent, needs a plan, or not agent work) with the effort, the files and a short
-  note. Then it groups the ready tasks into batches of about five. It never edits code while sorting. Run it after
+  note. Then it groups the ready tasks into batches of up to about five. It never edits code while sorting. Run it after
   you've captured a few tasks.
 - **`/tangence:work`** takes the next batch, claims it so no other agent takes it too, does each task following
   your repo's rules for tests and commits, and reports each one: done, with what changed, or handed back, with the
@@ -20,16 +20,17 @@ there isn't one, the agent asks which project and offers to add the line.
 
 ## Logging in
 
-There's no API key. You log in once, on first use: in Claude Code, run `/mcp`, pick tangence and authenticate;
-other clients ask when they first connect. A browser tab opens on `tangence.app/connect`, where you choose:
+There's no API key. You log in on first use: in Claude Code, run `/mcp`, pick tangence and authenticate; other
+clients prompt you, or have a login command (see the
+[repository README](https://github.com/tangence-app/tangence#connect-your-agent)). A browser tab opens on `tangence.app/connect`, where you choose:
 - what the agent can do: **Read and write** (the loop needs it) or **Read only**;
 - which projects it can see: all of them, or the ones you pick.
 
-Revoke an agent any time in Tangence under **Settings → Connected agents**.
+Revoke an agent any time in Tangence under **Settings → Account → Connected agents**.
 
 ## Install
 
-In Claude Code, from your shell:
+In Claude Code 2.1.292 or later, from your shell:
 
 ```sh
 claude plugin install tangence --marketplace tangence-app/tangence

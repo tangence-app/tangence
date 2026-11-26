@@ -82,7 +82,7 @@ read it:
 5. You choose which projects it can see: all of them, including new ones, or the ones you pick.
 6. You approve, and the agent gets a token for those projects only.
 
-Every agent you connect shows up in Tangence under **Settings → Connected agents**. Revoke one there and it loses
+Every agent you connect shows up in Tangence under **Settings → Account → Connected agents**. Revoke one there and it loses
 access on its next call. To change what an agent can do, revoke it and connect again.
 
 Until December 7, creating an account needs an early-access code.
@@ -144,7 +144,7 @@ Without the plugin, the same prompts work in any connected client; the skills ju
 | You revoked an agent and want it back | Its next call fails. Log in again as above and approve it on `tangence.app/connect` |
 | Your client can't connect to remote servers | Use `npx -y mcp-remote@0.16.7 https://mcp.tangence.app/mcp`. To reset its login, delete `~/.mcp-auth` |
 | Tangence tools don't show up | Restart the agent or reload plugins. In Cursor, turn the server on in MCP settings |
-| Write tools say the connection is read-only | Revoke the agent in Settings → Connected agents, connect again and pick Read and write |
+| Write tools say the connection is read-only | Revoke the agent in Settings → Account → Connected agents, connect again and pick Read and write |
 | Claude Code asks you to approve a project server | Expected for a committed `.mcp.json`. Approve it, or reset with `claude mcp reset-project-choices` |
 | The agent works in the wrong project | Add `Tangence project: <id>` to the repo's `CLAUDE.md` or `AGENTS.md` (`list_projects` shows the ids) |
 
