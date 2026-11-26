@@ -71,7 +71,9 @@ For each task, also set:
 
 - Send everything in `triage_tasks`: `assessments`, `new_batches` and `add_to_batches` together. Use one call per
   50 assessments (and at most 10 new batches per call).
-- Pass a new `idempotency_key` (≤ 64 characters) on every call, such as `triage-<UTC timestamp>-<n>`. Reuse a key
+- Pass a new `idempotency_key` (≤ 64 characters), such as `triage-<UTC timestamp>-<n>`, on every write that takes
+  one: `create_tasks`, `update_tasks`, `triage_tasks`, `complete_tasks`, `release_tasks`, `delete_tasks`,
+  `undo_changes`. Reads and `start_batch` take no key, and an argument a tool doesn't list fails. Reuse a key
   only to retry that exact call: the server keeps each key for 24 hours with its arguments, and the same key with
   other arguments fails with `idempotency_mismatch`.
 - Read `results`. `skipped` outcomes such as `claimed` (the task is in a batch someone is working) or `not_ready`

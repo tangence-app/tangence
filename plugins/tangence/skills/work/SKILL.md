@@ -67,7 +67,9 @@ One task at a time:
 - Report each task as soon as it is committed or given up; each report extends the claim. If 2 hours may have
   passed since your last write (a long task, a pause for the user), call `start_batch` again first: it returns
   your claim and extends it, or claims the batch afresh if nobody else took it.
-- Pass a new `idempotency_key` (≤ 64 characters) on every call, such as `work-<UTC timestamp>-<n>`. Reuse a key
+- Pass a new `idempotency_key` (≤ 64 characters), such as `work-<UTC timestamp>-<n>`, on every write that takes
+  one: `create_tasks`, `update_tasks`, `triage_tasks`, `complete_tasks`, `release_tasks`, `delete_tasks`,
+  `undo_changes`. Reads and `start_batch` take no key, and an argument a tool doesn't list fails. Reuse a key
   only to retry that exact call: the server keeps each key for 24 hours with its arguments, and the same key with
   other arguments fails with `idempotency_mismatch`.
 - If a result is `skipped` with reason `claimed_by_other`, another agent took the batch after your claim lapsed.
