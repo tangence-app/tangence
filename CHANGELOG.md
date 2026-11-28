@@ -10,3 +10,9 @@ All notable changes to this repository are listed here. Versions follow [Semanti
 - Cursor plugin manifests (`.cursor-plugin/`) for the same plugin, MCP config and skills.
 - `server.json` for the official MCP Registry as `app.tangence/tangence`.
 - CI: plugin and registry validation, manifest consistency checks and a forbidden-content check.
+- GitHub repos in the skills, each step used only when the server and the project have it: both skills find the
+  project from the repo's GitHub remote; `/tangence:triage` links files with their repo and commit;
+  `/tangence:work` starts each batch on its own branch from the remote's default branch (in a worktree when the
+  checkout is dirty), reports the branch, commits and PR with each task, and, with the project's
+  one-branch-per-batch setting, pushes the batch branch and opens its PR. It never pushes the default branch,
+  force-pushes or merges.

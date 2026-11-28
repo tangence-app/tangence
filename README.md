@@ -115,18 +115,25 @@ running them. Every write is recorded in Tangence with the agent that made it.
 
 **Sort.** In your repo, run `/tangence:triage` (or ask: "Sort my new Tangence tasks against this repo"). The agent:
 
-1. finds the project from a `Tangence project: <id>` line in `CLAUDE.md` or `AGENTS.md`, or asks you and offers to
-   add that line;
+1. finds the project from a `Tangence project: <id>` line in `CLAUDE.md` or `AGENTS.md`, or from the repo's GitHub
+   remote when the project has that repo connected, or asks you and offers to add that line;
 2. reads each new task and the code it touches;
 3. records a verdict: `ready` (a clear, bounded change of up to about an hour, no product decision, checkable),
    `needs_plan` (architecture, many files, an unclear requirement or a decision) or `not_agent` (not code work, or
-   it needs a human), plus the effort, the files and a short note;
+   it needs a human), plus the effort, the files and a short note. In a connected repo, the files are linked with
+   the repo and the commit they were read at;
 4. groups ready tasks by area into batches of up to about five, each sized for one session or one PR;
 5. reports back. It never edits code while sorting.
 
 **Work.** Run `/tangence:work` (or ask: "Work the next Tangence batch"). The agent takes the next batch, claims it so
 a parallel agent can't take it too, does each task following your repo's own rules for tests and commits, and
 reports each one: completed, with what changed and the commit, or released, with the reason.
+
+When the project has this repo connected on GitHub, the batch comes with its own branch (`tangence/<name>-<id>`).
+With the project's default work style, one branch per batch, the agent creates that branch from the remote's
+default branch (in a separate worktree if your checkout has uncommitted changes), pushes it when the batch is
+done and opens a PR with `gh`. Tangence then follows the PR to merged. Merging stays yours. With the other style,
+current branch, the agent works where you are and pushes nothing. Your repo's own branch rules always come first.
 
 Without the plugin, the same prompts work in any connected client; the skills just make the steps explicit.
 

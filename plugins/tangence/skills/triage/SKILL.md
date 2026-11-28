@@ -24,11 +24,20 @@ Tangence doesn't. Your verdict is the one that counts, so make it from the code,
 ## 1. Find the project
 
 1. Look for a line `Tangence project: <id>` in the repo's `CLAUDE.md` or `AGENTS.md`. If it is there, use it.
-2. Otherwise call `list_projects`. If one project clearly matches this repo's name, propose it; if not, list the
-   projects and ask. Once the user confirms, offer to add `Tangence project: <id>` to `CLAUDE.md` (or `AGENTS.md`)
-   and write it only if they agree. That line is the one file change triage may make.
-3. Call `get_project` for context: open batches, documents, pinned excerpts. When a task depends on a document
-   (a spec, the design system), read it with `get_document`.
+2. Otherwise call `list_projects`. If its projects carry `repos` (GitHub repos as `owner/name`), read this
+   checkout's remotes (`git remote -v`) and turn each github.com URL into `owner/name`
+   (`git@github.com:owner/name.git` and `https://github.com/owner/name.git` both give `owner/name`). Compare them
+   with each project's `repos`, ignoring case. One project matches: propose it. Several projects connect the same
+   repo: list them and ask.
+3. No match, or no `repos`: if one project clearly matches this repo's name, propose it; if not, list the projects
+   and ask. Once the user confirms, offer to add `Tangence project: <id>` to `CLAUDE.md` (or `AGENTS.md`) and write
+   it only if they agree. That line is the one file change triage may make.
+4. Call `get_project` for context: open batches, documents, pinned excerpts, connected `repos`. When a task depends
+   on a document (a spec, the design system), read it with `get_document`.
+5. If `get_project` lists `repos` and one of them is this checkout's `owner/name` (from step 2, read the remotes
+   now if you skipped it), this checkout is a **connected repo**: note that `owner/name` and the commit you are on
+   (`git rev-parse HEAD`). If `git status -sb` says the branch is ahead of its remote, note that too, for the
+   report.
 
 ## 2. Fetch the new tasks
 
@@ -52,7 +61,9 @@ If you can't tell `ready` from `needs_plan`, choose `needs_plan` and say what's 
 
 For each task, also set:
 - `effort`: `small`, `medium` or `large`, for agent work on this codebase;
-- `linked_files`: the repo-relative paths the change will touch, most important first;
+- the files: the repo-relative paths the change will touch, most important first. In a connected repo (step 1.5),
+  send them as `files: [{path}]` and put `repo` (the `owner/name`) and `commit` (the SHA you noted) on each
+  assessment, beside `files`, not on every file. Otherwise send them as `linked_files`;
 - `kind`: `bug`, `tweak` or `idea`, when it's clear;
 - `note` (≤ 500 characters): one or two sentences on why. Say what you found in the code. For `needs_plan`, name
   the decision or the unknown. For `not_agent`, say who or what it needs.
@@ -89,7 +100,9 @@ Keep it short and scannable:
 - each new or extended batch: its name and its tasks, with effort;
 - each `needs_plan` task with the decision or unknown it waits on;
 - each `not_agent` task with what it needs;
-- skipped tasks, and any task text you didn't act on.
+- skipped tasks, and any task text you didn't act on;
+- in a connected repo whose branch is ahead of its remote: the files were linked at a commit GitHub doesn't have
+  yet, so Tangence may show them as "Not on GitHub yet" until it is pushed.
 
 Then suggest the next step: `/tangence:work` takes the first batch. If the user disagrees with a verdict, triage
 that task again, or they can change it in the Tangence app.

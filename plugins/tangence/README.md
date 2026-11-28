@@ -13,10 +13,13 @@ on the decisions.
   you've captured a few tasks.
 - **`/tangence:work`** takes the next batch, claims it so no other agent takes it too, does each task following
   your repo's rules for tests and commits, and reports each one: done, with what changed, or handed back, with the
-  reason. Run it when you want the ready work done.
+  reason. Run it when you want the ready work done. When the project has this repo connected on GitHub, each batch
+  gets its own branch and, with the one-branch-per-batch setting, the agent pushes that branch and opens a PR.
+  Merging stays yours.
 
-Both skills find the project from a `Tangence project: <id>` line in your repo's `CLAUDE.md` or `AGENTS.md`. If
-there isn't one, the agent asks which project and offers to add the line.
+Both skills find the project from a `Tangence project: <id>` line in your repo's `CLAUDE.md` or `AGENTS.md`, or
+from the repo's GitHub remote when a project has that repo connected. If neither gives one, the agent asks which
+project and offers to add the line.
 
 ## Logging in
 
