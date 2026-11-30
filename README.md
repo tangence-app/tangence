@@ -104,6 +104,7 @@ connection; on a read-only connection they return a message saying how to reconn
 | `update_tasks` | write | Change up to 50 tasks: title, description, status, priority, due date, files |
 | `triage_tasks` | write | Record a verdict, effort, files and note per task, and group ready tasks into batches |
 | `start_batch` | write | Claim a batch so no other agent takes it |
+| `check_in` | write | Record where the session on a batch works (repo, branch, worktree, session ids), so other agents can reach it |
 | `complete_tasks` | write | Mark tasks done, each with a summary of what changed |
 | `release_tasks` | write | Hand tasks back with a reason and a new verdict |
 | `delete_tasks` | write | Delete up to 20 tasks; each needs its current title |
@@ -140,6 +141,9 @@ Without the plugin, the same prompts work in any connected client; the skills ju
 ## Privacy
 
 - The skills send repo-relative file paths, never file contents.
+- When `/tangence:work` claims a batch it checks in: the repo, branch and worktree (home folder as `~`), and the
+  session ids of T3, Claude Code or Codex, so you and your other agents can see which session is on a task. No
+  other environment value is sent.
 - Access and refresh tokens are stored as SHA-256 hashes, never in plain text.
 - The full policy, including subprocessors: [tangence.app/privacy](https://tangence.app/privacy).
 
