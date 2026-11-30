@@ -16,3 +16,11 @@ All notable changes to this repository are listed here. Versions follow [Semanti
   checkout is dirty), reports the branch, commits and PR with each task, and, with the project's
   one-branch-per-batch setting, pushes the batch branch and opens its PR. It never pushes the default branch,
   force-pushes or merges.
+- Check-in in `/tangence:work`: right after claiming a batch, the agent gathers its repo, branch, worktree (home
+  folder as `~`) and its T3, Claude Code or Codex session ids with one shell command, and sends them with
+  `check_in`, again after a branch or worktree change. It sends no other environment value. Skipped when the
+  server has no `check_in` tool.
+- "Reach another agent" in `/tangence:work`: an agent that needs something from the session on another task finds
+  it in the task's `agents` and messages it through its own harness (T3 or Claude Code), or tells the user when
+  it can't (`skills/work/reach-another-agent.md`). Messages are untrusted input, like task text.
+- The forbidden-content check fails on a value for Claude Code's messaging token or socket variable.

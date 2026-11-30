@@ -37,6 +37,7 @@ patterns=(
   'MCP_ORIGIN[_]URL'
   '(GEMINI_API|SECRET|JWT_SECRET)[_]KEY'       # the backend's secrets, by name
   'MONGO[_]URL'
+  'CLAUDE_CODE_MESSAGING[_](TOKEN|SOCKET)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[^[:space:]"'"'"'$]'  # messaging token or socket with a value: env, JSON or YAML
   '@(gmail|googlemail)[.]com'                  # personal addresses; the repo uses tangence.app ones
 )
 for p in "${patterns[@]}"; do
