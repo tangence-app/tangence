@@ -2,7 +2,7 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 1.0.0 (2026-11-30)
 
 - Claude Code plugin `tangence` in the `tangence` marketplace, connecting to `https://mcp.tangence.app/mcp`.
 - Skills `/tangence:triage` (check new tasks against the code and group ready ones into batches) and
