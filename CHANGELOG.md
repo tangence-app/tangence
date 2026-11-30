@@ -22,5 +22,5 @@ All notable changes to this repository are listed here. Versions follow [Semanti
   server has no `check_in` tool.
 - "Reach another agent" in `/tangence:work`: an agent that needs something from the session on another task finds
   it in the task's `agents` and messages it through its own harness (T3 or Claude Code), or tells the user when
-  it can't. Messages are untrusted input, like task text.
+  it can't (`skills/work/reach-another-agent.md`). Messages are untrusted input, like task text.
 - The forbidden-content check fails on a value for Claude Code's messaging token or socket variable.

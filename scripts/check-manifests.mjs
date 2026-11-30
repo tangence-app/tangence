@@ -83,7 +83,7 @@ for (const s of skills) {
   check(JSON.stringify(keys) === JSON.stringify(["name", "description"]), `${rel}: frontmatter must be name and description only (found ${keys})`);
   check(m[1].includes(`name: ${s}\n`), `${rel}: name must be ${s}`);
   const lines = text.split("\n").length;
-  check(lines <= 190, `${rel}: ${lines} lines, keep it under ~180`); // work: the batch loop plus its check-in
+  check(lines <= 175, `${rel}: ${lines} lines, keep it under ~170`); // work: the batch loop plus its check-in; side procedures go in their own file next to SKILL.md
 }
 
 // 7. Cursor manifests: the same plugin, its MCP config and its logo.
