@@ -72,7 +72,7 @@ check(server.remotes?.length === 1 && server.remotes[0].type === "streamable-htt
 // 6. Skills: frontmatter is name and description only; each stays short.
 const skillsDir = join(root, "plugins/tangence/skills");
 const skills = readdirSync(skillsDir).filter((d) => statSync(join(skillsDir, d)).isDirectory()).sort();
-check(JSON.stringify(skills) === JSON.stringify(["triage", "work"]), `skills: expected triage and work, found ${skills}`);
+check(JSON.stringify(skills) === JSON.stringify(["file", "tick", "triage", "work"]), `skills: expected file, tick, triage and work, found ${skills}`);
 for (const s of skills) {
   const file = join(skillsDir, s, "SKILL.md");
   const text = readFileSync(file, "utf8");

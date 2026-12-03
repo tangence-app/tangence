@@ -39,6 +39,11 @@ patterns=(
   'MONGO[_]URL'
   'CLAUDE_CODE_MESSAGING[_](TOKEN|SOCKET)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[^[:space:]"'"'"'$]'  # messaging token or socket with a value: env, JSON or YAML
   '@(gmail|googlemail)[.]com'                  # personal addresses; the repo uses tangence.app ones
+  'tangence[_]tm'                              # local test databases
+  '(^|[^A-Za-z0-9_~])/(home|Users)/[A-Za-z]'   # absolute home paths (Linux, macOS); "~/" passes
+  '[.]t3/(worktrees|userdata)'                 # T3 Code's local worktree and data folders
+  '[.]claude/(skills/tangence|tangence-skill)' # the maintainer's own skill, outside this plugin
+  '(^|[^0-9A-Za-z])[0-9a-f]{24}([^0-9A-Za-z]|$)' # 24-hex ids (projects, tasks); 40-hex commit SHAs pass
 )
 for p in "${patterns[@]}"; do
   if git grep -nIE "$p" -- . "$self"; then
