@@ -2,7 +2,7 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
-## 2.0.0 (unreleased)
+## 2.0.0 (2026-12-04)
 
 For the Tangence tool contract v2 (routes, reasons, asks, batches formed by Tangence). These skills need it; the
 1.0.0 skills don't work against it.
