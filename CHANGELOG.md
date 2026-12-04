@@ -2,6 +2,30 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.0.0 (unreleased)
+
+For the Tangence tool contract v2 (routes, reasons, asks, batches formed by Tangence). These skills need it; the
+1.0.0 skills don't work against it.
+
+- `/tangence:triage` routes the inbox only: `delegate`, `schedule` with a `plan` or `decision` hold, `do` or
+  `idea`, each with files and a note, or `duplicate_of`. Verdicts, effort and batch grouping are gone: Tangence forms
+  the batches and you approve the ones holding tasks an agent filed.
+- `/tangence:work` passes this checkout's repos to `get_next_batch`, resumes a batch whose blocking asks are answered,
+  ticks each task's checklist, asks you through Tangence when a decision comes up, and ends code in In review (done
+  with `merged` only when the agent merged it, or `no_code`). It releases a task with a new route. A plan batch
+  writes a plan, files its steps and asks for approval (`skills/work/plan-batch.md`); the branch steps moved to
+  `skills/work/branch.md`. The check-in is unchanged.
+- New `/tangence:tick`: one scheduled pass for a checkout. One `list_projects` call when nothing is pending; else
+  resume, route the inbox, and start at most one approved batch for a repo in that checkout.
+- New `/tangence:file`: finish in-scope work in the session; file a task only with a reason (`found`, `wait`,
+  `idea`, `plan`, `human`, `asked`), under the task it came from, grouped, and settled against `check_similar`;
+  drop rather than delete; when and how to `ask`. A task filed with `asked` waits for your approval like any
+  agent-filed task.
+- The skills call a task's markdown body its doc (the `description` field).
+- README: the v2 tools and loop, and how to schedule the tick in T3 Code, Claude Code and Codex.
+- The forbidden-content check also fails on absolute home paths, local tool folders, 24-character hex ids, and
+  internal repo and database names.
+
 ## 1.0.0 (2026-11-30)
 
 - Claude Code plugin `tangence` in the `tangence` marketplace, connecting to `https://mcp.tangence.app/mcp`.

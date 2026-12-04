@@ -1,17 +1,19 @@
 # Tangence for coding agents
 
 Tangence is where a solo founder keeps every bug, tweak and idea for their product. This repo connects your coding
-agent to it. Your agent reads your new tasks, checks each one against the code, and sorts them: ready for an agent,
-needs a plan, or not agent work. It groups the ready ones into small batches. Then a session takes a batch, does the
-work, and reports each task done with a summary of what changed. You keep your attention on the decisions.
+agent to it. Your agent reads what you captured, checks each task against the code, and routes it: delegate to an
+agent, schedule (a plan first, or your decision), do it yourself, or keep as an idea. Tangence groups the delegated
+tasks into small batches. A session takes a batch, does the work, asks you when a decision comes up, and leaves each
+task In review until its PR is merged. You keep your attention on the decisions.
 
-It holds the Claude Code plugin (also readable by Codex), the two skills behind that loop, and the entry for the
+It holds the Claude Code plugin (also readable by Codex), the four skills behind that loop, and the entry for the
 official MCP Registry. The server itself is remote: `https://mcp.tangence.app/mcp`. You log in through your
 browser; there's no API key to copy.
 
 ## Connect your agent
 
-**Claude Code, with the plugin** (the MCP server plus the `/tangence:triage` and `/tangence:work` skills):
+**Claude Code, with the plugin** (the MCP server plus the `/tangence:triage`, `/tangence:work`, `/tangence:tick`
+and `/tangence:file` skills):
 
 ```
 /plugin marketplace add tangence-app/tangence
@@ -94,41 +96,53 @@ connection; on a read-only connection they return a message saying how to reconn
 
 | Tool | Access | What it does |
 |---|---|---|
-| `list_projects` | read | Your projects, with task counts and open batches |
-| `get_project` | read | One project's context: counts, batches, documents, pinned excerpts |
-| `list_tasks` | read | Find tasks by sort verdict, status, quadrant, effort, due date, batch or text |
-| `get_tasks` | read | Full details for up to 20 tasks |
-| `get_next_batch` | read | The next ready batch, or what to do instead |
+| `list_projects` | read | Your projects, with task counts by route and state, and what is pending: inbox, batches, open asks |
+| `get_project` | read | One project's context: counts, settings, live batches, sessions, documents, pinned excerpts |
+| `list_tasks` | read | Find tasks by route, hold, state, parent, waiting, due date, batch or text |
+| `get_tasks` | read | Full details for up to 20 tasks: checklist, links, sub-tasks, waits, asks, delivery |
+| `get_next_batch` | read | A batch to resume once its questions are answered, else the next approved one, or what is pending |
 | `get_document` | read | Read a project document, in pages |
-| `create_tasks` | write | Add up to 50 tasks |
-| `update_tasks` | write | Change up to 50 tasks: title, description, status, priority, due date, files |
-| `triage_tasks` | write | Record a verdict, effort, files and note per task, and group ready tasks into batches |
-| `start_batch` | write | Claim a batch so no other agent takes it |
+| `list_asks` | read | Your answers to the agent's asks |
+| `create_tasks` | write | Add up to 20 tasks, each with a reason; one like an existing task comes back for a second look |
+| `update_tasks` | write | Change up to 50 tasks: text, route, state, checklist ticks, links, dates, parent; drop with a reason |
+| `triage_tasks` | write | Route inbox tasks, each with a note and files; mark duplicates |
+| `start_batch` | write | Claim an approved batch so no other agent takes it |
 | `check_in` | write | Record where the session on a batch works (repo, branch, worktree, session ids), so other agents can reach it |
-| `complete_tasks` | write | Mark tasks done, each with a summary of what changed |
-| `release_tasks` | write | Hand tasks back with a reason and a new verdict |
-| `delete_tasks` | write | Delete up to 20 tasks; each needs its current title |
+| `complete_tasks` | write | Finish tasks with a summary and where the work went: In review until merged, or done |
+| `release_tasks` | write | Hand tasks back with a reason and a new route |
+| `ask` | write | Ask you a question, a choice, a review or an approval |
+| `delete_tasks` | write | Delete up to 20 tasks filed by mistake; each needs its current title |
+| `undo_changes` | write | Undo a change set this connection made in the last 7 days |
 
 Tools that change or delete existing tasks are marked destructive, so clients that ask for approval ask before
 running them. Every write is recorded in Tangence with the agent that made it.
 
-## The loop: sort, then batches
+## The loop: route, batch, review
 
-**Sort.** In your repo, run `/tangence:triage` (or ask: "Sort my new Tangence tasks against this repo"). The agent:
+**Route.** In your repo, run `/tangence:triage` (or ask: "Route my new Tangence tasks against this repo"). The agent:
 
 1. finds the project from a `Tangence project: <id>` line in `CLAUDE.md` or `AGENTS.md`, or from the repo's GitHub
    remote when the project has that repo connected, or asks you and offers to add that line;
-2. reads each new task and the code it touches;
-3. records a verdict: `ready` (a clear, bounded change of up to about an hour, no product decision, checkable),
-   `needs_plan` (architecture, many files, an unclear requirement or a decision) or `not_agent` (not code work, or
-   it needs a human), plus the effort, the files and a short note. In a connected repo, the files are linked with
-   the repo and the commit they were read at;
-4. groups ready tasks by area into batches of up to about five, each sized for one session or one PR;
-5. reports back. It never edits code while sorting.
+2. reads each task in the inbox (what you captured, with no route yet) and the code it touches;
+3. routes it, with the files and a short note: `delegate` (an agent can start), `schedule` with a plan hold (an
+   agent writes a plan for you to approve) or a decision hold (you choose first), `do` (only you can) or `idea`; a
+   duplicate is dropped. In a connected repo, the files are linked with the repo and the commit they were read at;
+4. reports back. It never edits code while routing.
 
-**Work.** Run `/tangence:work` (or ask: "Work the next Tangence batch"). The agent takes the next batch, claims it so
-a parallel agent can't take it too, does each task following your repo's own rules for tests and commits, and
-reports each one: completed, with what changed and the commit, or released, with the reason.
+**Batches.** Tangence groups delegated tasks into batches by area. Tasks you make in the app or its chat start
+without a tap (the project setting can change that); a batch holding tasks an agent filed, even ones you asked it
+to file, waits for your approval.
+
+**Work.** Run `/tangence:work` (or ask: "Work the next Tangence batch"). The agent takes the next approved batch for
+this repo, claims it so a parallel agent can't take it too, does each task following your repo's own rules for tests
+and commits, ticks its checklist, and reports each one: In review with the commits (done once the PR is merged), or
+released, with the reason. When it needs a decision, it asks you through Tangence; a blocking question holds the
+batch until you answer, and the next run picks it up where it stopped.
+
+**Filing.** Agents finish what is in scope in the same session. They file a task only with a reason (found outside
+the work, waiting on a date or another task, an idea, a plan step, a step only you can take, or because you asked),
+under the task they came from, and Tangence checks each one against similar open tasks first. `/tangence:file` holds
+those rules.
 
 When the project has this repo connected on GitHub, the batch comes with its own branch (`tangence/<name>-<id>`).
 With the project's default work style, one branch per batch, the agent creates that branch from the remote's
@@ -138,9 +152,33 @@ current branch, the agent works where you are and pushes nothing. Your repo's ow
 
 Without the plugin, the same prompts work in any connected client; the skills just make the steps explicit.
 
+## Run the loop on a schedule
+
+`/tangence:tick` is one pass for the checkout it runs in: it routes the inbox, resumes a batch whose questions you
+answered, and starts at most one approved batch for that repo. When nothing waits it makes one call and stops, so an
+hourly schedule costs little. Run it in each checkout you want worked; it never takes a batch for a repo that isn't
+there. Unattended runs need the Tangence tools and the repo's test commands allowed without a prompt.
+
+**T3 Code:** in a thread of the repo's project, ask the agent to schedule the tick, for example "Run
+/tangence:tick every hour". T3 Code saves a scheduled task with that prompt on an interval (one minute at the
+least) or at fixed times on chosen weekdays, and runs it with no turn active: each run posts in that thread or
+opens a new one.
+
+**Claude Code:** in the Desktop app, open the Code tab, then Scheduled → New task. Give it the instructions
+`/tangence:tick`, turn on "Only on this computer" under Advanced settings, pick the repo's folder (Worktree keeps
+runs apart from your own changes), choose Hourly and a permission mode. Each run is a fresh session; runs happen
+while the app is open and the computer awake (Claude Desktop 1.1.5368 or later). In an open terminal session,
+`/loop 1h /tangence:tick` does the same until the session ends; recurring loops expire after 30 days.
+
+**Codex:** in the Codex app, ask in a chat of the repo's project to create a scheduled task that runs every hour,
+naming the skill with `$` (for example "Run $tick"), and choose to run it on a new worktree or the local project.
+Runs need the app open and the project on disk; their results land in the Scheduled view. Runs use your sandbox
+settings, so the tick needs write access to the workspace and to the Tangence tools.
+
 ## Privacy
 
-- The skills send repo-relative file paths, never file contents.
+- The skills send repo-relative file paths, never file contents. Asks carry the question the agent wrote and the
+  links it chose (an artifact, a PR, a preview).
 - When `/tangence:work` claims a batch it checks in: the repo, branch and worktree (home folder as `~`), and the
   session ids of T3, Claude Code or Codex, so you and your other agents can see which session is on a task. No
   other environment value is sent.
@@ -157,6 +195,7 @@ Without the plugin, the same prompts work in any connected client; the skills ju
 | Tangence tools don't show up | Restart the agent or reload plugins. In Cursor, turn the server on in MCP settings |
 | Write tools say the connection is read-only | Revoke the agent in Settings → Account → Connected agents, connect again and pick Read and write |
 | Claude Code asks you to approve a project server | Expected for a committed `.mcp.json`. Approve it, or reset with `claude mcp reset-project-choices` |
+| The tick or `/tangence:work` finds no batch | A batch with tasks an agent filed waits for your approval in Tangence, and only a batch for a repo in this checkout is taken. `list_projects` shows what is pending |
 | The agent works in the wrong project | Add `Tangence project: <id>` to the repo's `CLAUDE.md` or `AGENTS.md` (`list_projects` shows the ids) |
 
 Docs: [tangence.app/mcp](https://tangence.app/mcp) · Support: [support@tangence.app](mailto:support@tangence.app) ·

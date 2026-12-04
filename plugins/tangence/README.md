@@ -1,23 +1,26 @@
 # Tangence plugin
 
 This plugin connects your coding agent to Tangence, where you keep every bug, tweak and idea for your product. It
-adds the Tangence MCP server (`https://mcp.tangence.app/mcp`) and two skills. Your agent sorts your new tasks
-against the code, then works the ready ones in small batches and reports each one back. You keep your attention
-on the decisions.
+adds the Tangence MCP server (`https://mcp.tangence.app/mcp`) and four skills. Your agent routes what you captured
+against the code, works the delegated tasks in small batches, asks you when a decision comes up, and leaves each
+task In review until its PR is merged. You keep your attention on the decisions.
 
 ## Skills
 
-- **`/tangence:triage`** sorts the new tasks in a project. For each one, the agent reads the code it touches and
-  records a verdict (ready for an agent, needs a plan, or not agent work) with the effort, the files and a short
-  note. Then it groups the ready tasks into batches of up to about five. It never edits code while sorting. Run it after
-  you've captured a few tasks.
-- **`/tangence:work`** takes the next batch, claims it so no other agent takes it too, does each task following
-  your repo's rules for tests and commits, and reports each one: done, with what changed, or handed back, with the
-  reason. Run it when you want the ready work done. When the project has this repo connected on GitHub, each batch
-  gets its own branch and, with the one-branch-per-batch setting, the agent pushes that branch and opens a PR.
-  Merging stays yours.
+- **`/tangence:triage`** routes the tasks in a project's inbox. For each one, the agent reads the code it touches
+  and picks a route (delegate to an agent, a plan or a decision first, yours to do, or an idea) with the files and
+  a short note; a duplicate is dropped. It never edits code while routing.
+- **`/tangence:work`** takes the next approved batch for this repo, or resumes one whose questions you answered,
+  claims it so no other agent takes it too, does each task following your repo's rules for tests and commits, and
+  reports each one: In review with its commits, or handed back with the reason. When the project has this repo
+  connected on GitHub, each batch gets its own branch and, with the one-branch-per-batch setting, the agent pushes
+  that branch and opens a PR. Merging stays yours; the merge moves the tasks to done.
+- **`/tangence:tick`** is one scheduled pass for this checkout: route the inbox, resume or start at most one batch.
+  When nothing waits it makes one call and stops. The repository README says how to schedule it.
+- **`/tangence:file`** holds the rules for leftovers: finish what is in scope now, file a task only with a reason,
+  ask you through Tangence when no one is reading, and drop a duplicate rather than delete it.
 
-Both skills find the project from a `Tangence project: <id>` line in your repo's `CLAUDE.md` or `AGENTS.md`, or
+The skills find the project from a `Tangence project: <id>` line in your repo's `CLAUDE.md` or `AGENTS.md`, or
 from the repo's GitHub remote when a project has that repo connected. If neither gives one, the agent asks which
 project and offers to add the line.
 
