@@ -129,8 +129,9 @@ running them. Every write is recorded in Tangence with the agent that made it.
    duplicate is dropped. In a connected repo, the files are linked with the repo and the commit they were read at;
 4. reports back. It never edits code while routing.
 
-**Batches.** Tangence groups delegated tasks into batches by area. Your own tasks start without a tap (the project
-setting can change that); a batch holding tasks an agent filed waits for your approval.
+**Batches.** Tangence groups delegated tasks into batches by area. Tasks you make in the app or its chat start
+without a tap (the project setting can change that); a batch holding tasks an agent filed, even ones you asked it
+to file, waits for your approval.
 
 **Work.** Run `/tangence:work` (or ask: "Work the next Tangence batch"). The agent takes the next approved batch for
 this repo, claims it so a parallel agent can't take it too, does each task following your repo's own rules for tests

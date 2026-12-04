@@ -8,7 +8,7 @@ code:
    "done" means for each. Commit it, then link it on the task: `update_tasks` with
    `changes: {links: [{kind: "plan", repo: "<owner/name>", path: "<path>"}]}` (or `{kind: "plan", url}`).
 2. File the steps as sub-tasks: `create_tasks` with, per step, `reason: "plan"`, `parent_id` the planned task, route
-   `delegate` (or `do` for a step only a person can take), a title and a description ending in "Done when: …".
+   `delegate` (or `do` for a step only a person can take), a title and a doc (`description`) ending in "Done when: …".
    Steps of one plan are never each other's duplicates, so `check_similar` won't stop them.
 3. `ask` with `project_id`, `kind: "approval"` (or `"review"` when the user should read the plan first),
    `subject: "plan"`, `task_id` the planned task, a one-line `title`, the plan in `links` and a short `body` with

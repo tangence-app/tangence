@@ -19,7 +19,9 @@ For the Tangence tool contract v2 (routes, reasons, asks, batches formed by Tang
   resume, route the inbox, and start at most one approved batch for a repo in that checkout.
 - New `/tangence:file`: finish in-scope work in the session; file a task only with a reason (`found`, `wait`,
   `idea`, `plan`, `human`, `asked`), under the task it came from, grouped, and settled against `check_similar`;
-  drop rather than delete; when and how to `ask`.
+  drop rather than delete; when and how to `ask`. A task filed with `asked` waits for your approval like any
+  agent-filed task.
+- The skills call a task's markdown body its doc (the `description` field).
 - README: the v2 tools and loop, and how to schedule the tick in T3 Code, Claude Code and Codex.
 - The forbidden-content check also fails on absolute home paths, local tool folders, 24-character hex ids, and
   internal repo and database names.

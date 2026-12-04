@@ -29,13 +29,14 @@ don't finish bury the user's own captures under follow-ups nobody does. So the f
 | `human` | A step only a person can take: a device, their login, paying, signing (its route becomes `do`) | `why_not_now`: what they must do | "OK the dry run before the real run": that's an ask on your work |
 | `asked` | The user asked for this task in this conversation | | Anything you decided to file yourself |
 
-Tasks the user creates, and tasks filed with `asked`, count as the user's own: Tangence may start them without a
-tap. Every other task an agent files waits for the user to approve its batch. Use `asked` only when the user asked.
+Only tasks the user makes in Tangence (the app, its chat) start without a tap. Every task an agent files, `asked`
+included, waits for the user to approve its batch, unless the project auto-starts all tasks. Use `asked` only when
+the user asked.
 
 ## File it well
 
 - **One task a fresh agent can act on.** Title: imperative and self-contained, about 80 characters at most.
-  Description: `Why:` (what you saw, why it matters) · `What:` (the steps, exact commands, the plan file and
+  Doc (the task's `description`): `Why:` (what you saw, why it matters) · `What:` (the steps, exact commands, the plan file and
   section) · `Done when:` (the check that proves it) · a checklist (`- [ ] …`, a line per step). `files`: the
   repo-relative paths; a plan, PR or doc goes in `links`.
 - **File it under the work.** `discovered_from`: the task you were working on, when there is one. `parent_id`: when
@@ -45,7 +46,7 @@ tap. Every other task an agent files waits for the user to approve its batch. Us
   `skipped` with `limit_reached`.
 - **Don't search first: the create checks.** An item that looks like an open or recent task comes back `skipped`
   with `check_similar` and the closest matches. Read them (`get_tasks`), then do one of three things:
-  1. add your finding to one of them (`update_tasks`: a checklist line, or a paragraph in the description);
+  1. add your finding to one of them (`update_tasks`: a checklist line, or a paragraph in its doc);
   2. send it again with `not_duplicate_of` naming every match, when it really is different;
   3. drop it.
 - One `create_tasks` call per project (up to 20 tasks) with a new `idempotency_key`. Then tell the user in one line
