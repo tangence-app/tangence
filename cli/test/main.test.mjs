@@ -52,13 +52,15 @@ test("--version, --help, no command, unknown command", async (t) => {
   assert.equal(await main(["--help"], s.d), 0);
   assert.equal(s.lines.at(-1), USAGE);
   for (const cmd of ["connect [--service]", "pair", "unpair", "status", "doctor", "repo add [dir]", "repo scan <dir>",
-    "config set <key> <value>", "service install|uninstall|status|logs", "t3 login|logout"]) {
+    "config set <key> <value>", "service install|uninstall|status|logs", "t3 login [--pair-token <token>]", "t3 logout"]) {
     assert.ok(USAGE.includes(cmd), cmd);
   }
   assert.equal(await main([], s.d), 2);
   assert.equal(await main(["nope\u001b[31m"], s.d), 2);
   assert.ok(!s.lines.at(-1).includes("\u001b"), "terminal escapes are stripped");
-  assert.equal(await main(["t3", "login"], s.d), 2, "05's slot");
+  assert.equal(await main(["t3", "nope"], s.d), 2, "t3 takes login or logout");
+  assert.equal(await main(["t3", "logout"], s.d), 0, "logging out with no session is a no-op");
+  assert.match(s.lines.at(-1), /Not signed in to T3 Code/);
 });
 
 test("config get/set; max-autonomy full needs a terminal and a typed confirmation", async (t) => {
@@ -162,7 +164,7 @@ test("connect without a pairing: a message, exit 0 under the service manager, 1 
 });
 
 test("defaultRegistry: the fake adapter only under TANGENCE_FAKE_ADAPTER and a loopback relay (#12)", async () => {
-  const real = ["claude_code", "codex"];
+  const real = ["claude_code", "codex", "t3_code"];
   assert.deepEqual((await defaultRegistry({ env: {}, relayUrl: LANE_RELAY })).kinds(), real);
   const swapped = await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "codex" }, relayUrl: LANE_RELAY });
   assert.deepEqual(swapped.kinds(), real);

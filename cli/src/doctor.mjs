@@ -160,6 +160,21 @@ export async function runDoctor({
       line("info", `${p.kind}: off`, `Turn it on: tangence config set adapter.${p.kind} on`);
       continue;
     }
+    const own = byKind.get(p.kind)?.doctor;
+    if (typeof own === "function") {
+      // An adapter with its own checks (T3 Code: server, protocol, session) prints them instead.
+      let lines = [];
+      try { lines = await own({ cfg }); } catch { lines = [{ level: "warn", text: `${p.kind}: its checks failed to run.` }]; }
+      for (const l of Array.isArray(lines) ? lines : []) {
+        line(MARK[l?.level] ? l.level : "info", String(l?.text ?? ""), ...(Array.isArray(l?.more) ? l.more.map(String) : []));
+      }
+      if (p.available) {
+        const n = Array.isArray(p.providers) ? p.providers.length : 0;
+        line(n ? "ok" : "warn", `${p.kind}: ${n} provider${n === 1 ? "" : "s"} ready`
+          + (n ? "" : " (enable one in T3 Code's settings)"));
+      }
+      continue;
+    }
     if (!p.available) {
       line("warn", `${p.kind}: not found on this machine.`);
       continue;
