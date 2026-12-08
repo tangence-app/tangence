@@ -23,6 +23,8 @@ itself, and the user approves them; triage makes none.
 - **The inbox only.** A task that already has a route was routed by the user or filed with one; it isn't yours
   to re-route.
 - **Files are repo-relative paths** (`src/settings/Profile.tsx`). Never send file contents or absolute paths.
+- **Link every task you mention.** In a reply to the user, write a Tangence task as `[Task title](<url>)` with the
+  exact `url` the tool returned. Never build a task URL yourself.
 
 ## 1. Find the project
 
@@ -42,10 +44,15 @@ itself, and the user approves them; triage makes none.
    (`git rev-parse HEAD`). If `git status -sb` says the branch is ahead of its remote, note that too, for the
    report.
 
-## 2. Fetch the inbox
+## 2. Check in and fetch the inbox
+
+If the server has `check_in`, call it once with `project_id`, `repo` (the `owner/name` from step 1), `branch`
+(`git branch --show-current`), `worktree` (`git rev-parse --show-toplevel`, the home folder shown as `~`) and this
+session's id (`t3: {thread_id}`, `claude_code: {session_id}` or `codex: {thread_id}`), the way
+[`../work/check-in.md`](../work/check-in.md) describes. Keep its `agent_id`.
 
 Call `list_tasks` with `project_id` and `route: ["inbox"]`, following `next_cursor` to the end. Then call
-`get_tasks` (up to 20 ids per call) for full docs and files. If a result lists ids in `omitted` (left out
+`get_tasks` (up to 20 ids per call, with your `agent_id`) for full docs, files and each task's `url`. If a result lists ids in `omitted` (left out
 to keep the result small), fetch those with `get_tasks`, fewer ids per call. If the inbox is empty, say so and stop.
 
 Given task ids (your prompt or the user names them), skip `list_tasks`: read those with `get_tasks` and skip any
@@ -94,7 +101,7 @@ For each task, also set:
 
 ## 5. Report
 
-Keep it short and scannable:
+Keep it short and scannable, each task as `[Task title](<url>)`:
 - how many tasks per route, and the duplicates dropped;
 - each `schedule` task with the plan or the decision it waits on;
 - each `do` task with what it needs;

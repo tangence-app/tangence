@@ -2,7 +2,7 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased (2.1.0)
+## Unreleased (2.2.0)
 
 - New `tangence` CLI (`cli/`, on npm as `tangence`, Node.js 22.4 or later, no dependencies): the connector that
   lets you send a batch or a triage from the Tangence app or your phone to your own computer. `tangence pair`
@@ -23,6 +23,22 @@ All notable changes to this repository are listed here. Versions follow [Semanti
 - `/tangence:triage`: given task ids, it reads only those and skips any that left the inbox.
 - `/tangence:tick`: a `start_batch` conflict with `status: reserved` is a batch sent to a machine; the tick leaves
   it.
+
+## 2.1.1 (2026-12-08)
+
+- `/tangence:file` names another task in a task's doc as `[Title](<url>)`, with its returned `url`, and a repo
+  file as `@[File: path]`. Tangence relates the task, links the file and shows both as pills.
+
+## 2.1.0 (2026-12-08)
+
+- Every skill links each task it mentions as `[title](url)`, with the permanent `url` Tangence returns on every
+  task (`https://tangence.app/t/<id>`), never a URL built by the agent.
+- `/tangence:work` checks in at session start, before any task call, instead of after the claim, and passes the
+  check-in's `agent_id` on `get_tasks`, `create_tasks`, `update_tasks` and `complete_tasks`. Tangence links those
+  tasks to the session and adds it to their `url`, so you can step through a session's tasks in the app. After
+  the claim it checks in again with the batch. The procedure moved to `skills/work/check-in.md`.
+- `/tangence:triage` checks in the same way before reading the inbox.
+- `/tangence:file` sets `related_to` for related tasks of the project and passes `agent_id` when filing.
 
 ## 2.0.0 (2026-12-04)
 

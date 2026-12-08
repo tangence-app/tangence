@@ -37,10 +37,13 @@ the user asked.
 
 - **One task a fresh agent can act on.** Title: imperative and self-contained, about 80 characters at most.
   Doc (the task's `description`): `Why:` (what you saw, why it matters) · `What:` (the steps, exact commands, the plan file and
-  section) · `Done when:` (the check that proves it) · a checklist (`- [ ] …`, a line per step). `files`: the
-  repo-relative paths; a plan, PR or doc goes in `links`.
+  section) · `Done when:` (the check that proves it) · a checklist (`- [ ] …`, a line per step). In the text, name
+  another task as `[Title](<url>)` with its returned `url`, and a repo file as `@[File: path]`: Tangence relates the
+  task and links the file, and shows both as pills. `files`: the repo-relative paths; a plan, PR or doc goes in
+  `links`.
 - **File it under the work.** `discovered_from`: the task you were working on, when there is one. `parent_id`: when
-  the new task is part of a bigger one.
+  the new task is part of a bigger one. `related_to`: other tasks of the project it relates to (the link shows on
+  both).
 - **Group.** Several findings from one session go in one task, a checklist line each. Tangence accepts at most 8
   `found`, `wait`, `idea` and `human` tasks an hour per connection and project; past that an item comes back
   `skipped` with `limit_reached`.
@@ -49,8 +52,9 @@ the user asked.
   1. add your finding to one of them (`update_tasks`: a checklist line, or a paragraph in its doc);
   2. send it again with `not_duplicate_of` naming every match, when it really is different;
   3. drop it.
-- One `create_tasks` call per project (up to 20 tasks) with a new `idempotency_key`. Then tell the user in one line
-  what you filed, where, and why.
+- One `create_tasks` call per project (up to 20 tasks) with a new `idempotency_key` and, when you checked in, your
+  `agent_id` on each task. Then tell the user in one line what you filed (as `[title](<url>)`, the returned `url`),
+  where, and why.
 
 ## Close a task without doing it
 

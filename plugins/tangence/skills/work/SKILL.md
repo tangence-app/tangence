@@ -30,8 +30,10 @@ with why. Questions on the way go to the user through `ask`; findings outside th
   turns out to need a plan, or touches far more than its files suggest, release it (step 6). Don't widen the change;
   real work you find outside it is filed per the `file` skill, with `discovered_from` set to the task.
 - **Files are repo-relative paths.** Never send file contents to Tangence.
-- **Send Tangence no environment values** beyond the ones the check-in names (step 3b). Never send
+- **Send Tangence no environment values** beyond the ones the check-in names (step 1b). Never send
   `CLAUDE_CODE_MESSAGING_TOKEN` or `CLAUDE_CODE_MESSAGING_SOCKET`, to Tangence or to another agent.
+- **Link every task you mention.** In a reply to the user, write a Tangence task as `[Task title](<url>)` with the
+  exact `url` the tool returned. Never build a task URL yourself.
 
 ## 1. Find the project
 
@@ -41,6 +43,18 @@ with why. Questions on the way go to the user through `ask`; findings outside th
    give `o/n`). One project matches: propose it. Several: list them and ask.
 3. Otherwise propose the project that matches this repo's name, or ask. Offer to write the `Tangence project:
    <id>` line once the user confirms.
+
+## 1b. Check in
+
+Once you know the project, tell Tangence where this session works, before any other task call. Tasks you read or
+write then link to this session, and their `url` carries it, so the user can step through them. Skip this step if
+the server has no `check_in` tool.
+
+1. Gather the values and call `check_in` as [`check-in.md`](check-in.md) next to this file says: `project_id`,
+   `repo`, `branch`, `worktree` and this session's id. Send nothing else from the environment.
+2. Keep the result's `agent_id` and pass it as `agent_id` on `get_tasks`, `create_tasks`, `update_tasks` and
+   `complete_tasks`. It also marks your own entry in a task's `agents`. `dropped` above 0 means Tangence refused
+   some values; tell the user. An error doesn't stop the batch: note it for step 7 and go on.
 
 ## 2. Get the batch
 
@@ -61,43 +75,16 @@ with why. Questions on the way go to the user through `ask`; findings outside th
   call `get_next_batch` again.
 - The claim lasts until `batch.claim.expires_at`: 2 hours after your last write. Each report in step 6 extends
   it; a write after it has expired doesn't revive it.
+- Right after the claim, call `check_in` again with `project_id`, `batch_id` and `task_ids` (the batch's); fields
+  left out keep step 1b's values.
 - If `batch.omitted` lists ids (tasks left out to keep the result small), fetch them with `get_tasks`, fewer ids
   per call. The same applies to `omitted` in a `get_tasks` result.
-
-## 3b. Check in
-
-Right after the claim, tell Tangence where this session works, so the user and other agents find it on the
-batch's tasks. Skip this step if the server has no `check_in` tool.
-
-1. Gather the values with this one command, run from the checkout. It drops credentials from the remote URL and
-   shows the home folder as `~`. Take nothing else from the environment:
-   ```sh
-   r=$(git remote get-url origin 2>/dev/null | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@#\1#') || :
-   w=$(git rev-parse --show-toplevel 2>/dev/null) || :; h=${HOME-}; h=${h%/}
-   if [ -n "$h" ]; then case $w in "$h" | "$h"/*) w="~${w#"$h"}" ;; esac; fi
-   printf 'remote=%s\nbranch=%s\nworktree=%s\nt3=%s\nclaude=%s\ncodex=%s\n' \
-     "$r" "$(git branch --show-current 2>/dev/null)" "$w" \
-     "${T3CODE_THREAD_ID-}" "${CLAUDE_CODE_SESSION_ID-}" "${CODEX_THREAD_ID-}"
-   ```
-2. Call `check_in` with `project_id`, `batch_id`, `task_ids` (the batch's), `repo` (the `remote`, or with no
-   `origin` the `owner/name` step 1 matched), `branch`, `worktree`, and:
-   - `t3: {thread_id}`. With T3's tools, add `environment_id`: the `environmentId` of `t3_environment_read`
-     called with no arguments, nothing else from it;
-   - `claude_code: {session_id}`. With `ListAgents`, add the `name` and `ref` its first line gives, as printed:
-     `This session is <name> [<ref>]` (in a subagent, `This process's main session is <name> [<ref>]`);
-   - `codex: {thread_id}`.
-
-   Leave out empty values, and `t3`, `claude_code` or `codex` without an id; never send `""`. Clients without a
-   shell send what they know. No `idempotency_key`; it is safe to repeat. Send only these values: never another
-   environment variable, and never `CLAUDE_CODE_MESSAGING_TOKEN` or `CLAUDE_CODE_MESSAGING_SOCKET`.
-3. Keep the result's `agent_id`: it marks your own entry in a task's `agents`. `dropped` above 0 means Tangence
-   refused some values; tell the user. An error doesn't stop the batch: note it for step 7 and go on.
 
 ## 4. Get the branch ready
 
 Only when the batch has a `branch` and one of its `bases` is this checkout's repo: follow
 [`branch.md`](branch.md) next to this file (the repo's rules first, then the batch's `work_style`). Otherwise work
-where you are. **Check in again** whenever you move to another branch or worktree, here or later (step 3b's command,
+where you are. **Check in again** whenever you move to another branch or worktree, here or later (step 1b's command,
 then `check_in` with `project_id`, `branch` and `worktree`).
 
 ## 5. Do each task
@@ -109,7 +96,7 @@ One task at a time:
 2. Check the task against the code. If it no longer holds, release the task (step 6); if it's already done or
    overtaken, drop it instead (`update_tasks` with `state: dropped`, `drop_reason: obsolete`).
 3. Make the change. Run the checks the repo uses (tests, type check, lint, build) and fix what you broke. Tick each
-   checklist line as you finish it: `update_tasks` with `changes: {check: ["<the line's text>"]}`.
+   checklist line as you finish it: `update_tasks` with your `agent_id` and `changes: {check: ["<the line's text>"]}`.
 4. A decision only the user can make: `ask` with `project_id`, `task_id`, `batch_id` and the question (kinds in the
    `file` skill). `blocking: true` when you can't go on without it: finish the other tasks, report them, then stop
    and tell the user; the next `get_next_batch` resumes here with the answer. When you can go on, don't block: give
@@ -119,7 +106,7 @@ One task at a time:
 
 ## 6. Report each task to Tangence
 
-- **Completed:** `complete_tasks` with `project_id` and, per task, `task_id` and a `summary` (≤ 1,000
+- **Completed:** `complete_tasks` with `project_id`, your `agent_id` and, per task, `task_id` and a `summary` (≤ 1,000
   characters): what changed, the main files, and the commit SHA. This is the call that closes the batch; `update_tasks`
   can't mark a task done. Where it lands:
   - **In review** is the normal end for code: committed or pushed, not merged. When GitHub reports the merge (a
@@ -159,12 +146,13 @@ One task at a time:
 
 ## 7. Report to the user
 
-- Each task: in review or done (with its commit), released (with the reason), or waiting on an ask.
+- Each task as `[Task title](<url>)`: in review or done (with its commit), released (with the reason), or waiting
+  on an ask.
 - The checks you ran and their results.
 - When step 4 ran: the branch, the worktree's path if you made one, and the PR URL if you opened one. Merging the
   PR, and removing the worktree afterwards, are the user's to do.
 - What the user should look at before merging or pushing, and any ask waiting on them.
-- Whether the check-in went through (step 3b): yes, skipped (no `check_in` tool), or the error and any `dropped`.
+- Whether the check-in went through (step 1b): yes, skipped (no `check_in` tool), or the error and any `dropped`.
 - The batch status from the last `complete_tasks` result, and whether another batch is approved (`get_next_batch`).
 
 ## Reach another agent
