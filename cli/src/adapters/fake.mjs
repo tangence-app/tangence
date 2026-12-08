@@ -53,13 +53,13 @@ export function mapFakeLine(obj) {
  * @param {object|((run) => object)} [o.script]  the fake agent's script, or a function of the run
  * @param {object} [o.probe]  overrides DEFAULT_PROBE fields
  * @param {string} [o.node]  the node binary (process.execPath)
- * @param {number} [o.pollMs] @param {number} [o.graceMs] @param {Function} [o.spawn]
+ * @param {number} [o.pollMs] @param {number} [o.graceMs] @param {Function} [o.spawn] @param {object} [o.log]
  */
 export function createFakeAdapter({
   kind = "fake", script = DEFAULT_SCRIPT, probe = {}, node = process.execPath, agentPath = FAKE_AGENT_PATH,
-  pollMs = 50, graceMs = 10_000, spawn,
+  pollMs = 50, graceMs = 10_000, spawn, log,
 } = {}) {
-  const runs = createProcessRuns({ mapLine: mapFakeLine, pollMs, graceMs });
+  const runs = createProcessRuns({ mapLine: mapFakeLine, pollMs, graceMs, log });
   const listeners = new Set();
   const sessionFor = (runId) => uuidv5(`fake:${runId}`);
 

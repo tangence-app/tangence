@@ -1,0 +1,15 @@
+# Installed by `tangence service install`. Remove with `tangence service uninstall`.
+[Unit]
+Description=Tangence connector
+
+[Service]
+Type=simple
+ExecStart="/opt/node/bin/node" "/opt/npm-global/lib/node_modules/tangence/bin/tangence.mjs" connect --service
+Environment="PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin"
+Restart=on-failure
+RestartSec=10
+# Agents outlive a connector restart: only the connector itself is stopped.
+KillMode=process
+
+[Install]
+WantedBy=default.target

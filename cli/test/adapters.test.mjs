@@ -5,9 +5,10 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { createRegistry, checkAdapter, uuidv5, cleanEvent, unavailableProbe } from "../src/adapters/index.mjs";
 import { createFakeAdapter, mapFakeLine } from "../src/adapters/fake.mjs";
-import { parseLines, defaultFinal } from "../src/adapters/process.mjs";
+import { parseLines, defaultFinal, MAX_READ } from "../src/adapters/process.mjs";
 import { agentEnv, isAlive } from "../src/spawn.mjs";
-import { tempDir, ids } from "../testkit/index.mjs";
+import { createLogger } from "../src/log.mjs";
+import { tempDir, ids, logSink } from "../testkit/index.mjs";
 
 const posix = process.platform !== "win32";
 
@@ -179,6 +180,27 @@ test("a partial last line is read once the process has exited", async (t) => {
   const evs = await collect(fake.events(st.handle));
   assert.equal(evs.at(-1).status, "succeeded");
   assert.equal(evs.at(-1).offset, fs.statSync(outPath).size);
+});
+
+test("a line longer than the read window is skipped, and the run still ends on its result", async (t) => {
+  const s = setup(t);
+  const sink = logSink();
+  const fake = createFakeAdapter({ pollMs: 10, log: createLogger({ stream: sink.stream }), script: { lines: [
+    { line: { type: "status", status: "running" } },
+    { pad_bytes: MAX_READ + 4096 },
+    { pad_bytes: 2 * MAX_READ + 10 },
+    { delay_ms: 50, line: { type: "result", ok: false, code: "tangence_mcp_missing" } }], exit_code: 1 } });
+  const r = run("f3");
+  const outPath = path.join(s.runs, `${r.id}.out`);
+  const st = await fake.start(r, { checkout: s.checkout, prompt: "p", outPath });
+  const evs = await collect(fake.events(st.handle));
+  assert.deepEqual(evs.map((e) => e.status), ["running", "failed"]);
+  assert.equal(evs.at(-1).error_code, "tangence_mcp_missing", "the result after the long lines was read");
+  assert.equal(evs.at(-1).offset, fs.statSync(outPath).size);
+  assert.equal(st.handle.dropped, 2);
+  const dropped = sink.events().filter((e) => e.event === "output_line_dropped");
+  assert.deepEqual(dropped.map((e) => [e.run_id, e.code]), [[r.id, "line_too_long"], [r.id, "line_too_long"]]);
+  assert.ok(!sink.lines.join("").includes("xxxx"), "never the line's content");
 });
 
 test("spawn: a missing binary rejects with spawn_failed", async (t) => {

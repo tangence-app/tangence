@@ -2,7 +2,8 @@
 // A scripted stand-in for a coding agent (tests and 05's lane). Reads the prompt from stdin, prints NDJSON lines
 // with delays, then exits with a chosen code. Usage: node fake-agent.mjs --script '<json>' --session <id>
 //
-// script: {lines: [{delay_ms?, line?: object, raw?: string}], exit_code?: 0, linger_ms?: 0, on_sigint?: "exit"|"ignore"}
+// script: {lines: [{delay_ms?, line?: object, raw?: string, pad_bytes?: number}], exit_code?: 0, linger_ms?: 0,
+//          on_sigint?: "exit"|"ignore"}   (`pad_bytes`: one JSON line of about that many bytes, for tail limits)
 // It never echoes the prompt: it prints its length and SHA-256 so a test can check what arrived.
 import crypto from "node:crypto";
 
@@ -33,7 +34,8 @@ print({
 });
 for (const step of script.lines ?? []) {
   if (step.delay_ms) await sleep(step.delay_ms);
-  if (step.raw !== undefined) process.stdout.write(step.raw);
+  if (step.pad_bytes) print({ type: "assistant", pad: "x".repeat(step.pad_bytes) });
+  else if (step.raw !== undefined) process.stdout.write(step.raw);
   else if (step.line) print(step.line);
 }
 if (script.linger_ms) await sleep(script.linger_ms);
