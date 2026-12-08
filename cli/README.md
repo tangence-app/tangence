@@ -1,7 +1,8 @@
 # tangence
 
 The Tangence connector. It pairs this computer with your Tangence account, lists the checkouts you allow, and
-starts your coding agent on them when you send a batch or a triage from the app or your phone.
+starts your coding agent on them when you send a batch or a triage from the app or your phone: a T3 Code thread, or
+a headless Claude Code or Codex session.
 
 Needs Node.js 22.4 or later. No dependencies.
 
@@ -13,11 +14,69 @@ tangence doctor           # check the setup
 tangence service install  # keep it running as a user service (Linux systemd, macOS launchd)
 ```
 
-Run `tangence --help` for every command: `pair`, `unpair`, `status`, `repo add|scan|list|remove`,
-`config get|set` (`label`, `max-runs`, `max-autonomy`, `adapter.<kind>`, `t3.url`) and
-`service install|uninstall|status|logs`. Stopping the connector leaves running agents alone; the next
-`tangence connect` picks them up and reports how they ended. Removing the machine from Tangence (or deleting the
-account) stops the connector and the agents it was running.
+Run `tangence --help` for every command.
+
+## Pair
+
+`tangence pair` (or the first `tangence connect`) prints an 8-character code and a link. Open the link signed in to
+Tangence, check that it shows the same code, and approve. The terminal then shows the account and the label this
+machine got; it needs a terminal, so that you see which account the machine joins. `tangence unpair` removes the
+machine from Tangence and deletes its token. Removing it in the app (or deleting the account) does the same from
+the other side: the connector stops, and so do the agents it was running.
+
+## Allow checkouts
+
+Agents only work in the checkouts you add:
+
+- `tangence repo add [dir]`: the folder you are in, or `dir`;
+- `tangence repo scan <dir>`: offers each git repository one level below `dir`;
+- `tangence repo list` and `tangence repo remove <slot-id|dir>`.
+
+Tangence learns each checkout as its `owner/name` (from the `origin` remote), the `Tangence project: <id>` lines
+in its `CLAUDE.md` or `AGENTS.md`, and its default branch, under a random slot id. Never its path.
+
+## Agents
+
+The connector finds the agents installed here and tells Tangence their models and settings, so the app offers only
+what this machine can run. Each agent needs the Tangence MCP set up and logged in to the same Tangence account as
+the machine (see the [repository README](https://github.com/tangence-app/tangence#connect-your-agent)).
+
+| Agent | How it runs | Back into the session |
+|---|---|---|
+| Claude Code | `claude -p` in the checkout, the prompt on stdin | `claude --resume <id>`, in the checkout |
+| Codex | `codex exec` in the checkout, the prompt on stdin | `codex resume <id>` |
+| T3 Code | a thread in the T3 Code running on this machine; a batch gets its own worktree | the thread's link, in T3 Code |
+
+- **T3 Code** needs a session first: `tangence t3 login`, with T3 Code running. It issues a 30-day session with the
+  `t3` command and renews it before it ends. Without that command, it tells you how to get a pairing token for
+  `tangence t3 login --pair-token <token>`; sign in again before that session ends (`tangence doctor` shows when).
+  `tangence t3 logout` revokes it. If T3 Code listens somewhere else than its default address:
+  `tangence config set t3.url <url>`.
+- **Turn an agent off:** `tangence config set adapter.<t3_code|claude_code|codex> off`.
+- **Plan mode:** a T3 Code thread waits for your approval in T3 Code. Claude Code and Codex write the plan
+  read-only and send it to you in Tangence; your answer starts the work in the same session.
+- **Autonomy** runs from `ask` (T3 Code only: someone approves each action there) through `edits` and `auto` to
+  `full`. This machine caps it: `tangence config set max-autonomy <level>` (default `auto`; `full` asks you to type
+  it). Work sent above the cap runs at the cap, and the run says so.
+- `tangence config set max-runs <n>` limits how many agents run at once; `label` renames the machine.
+
+Stopping the connector leaves running agents alone; the next `tangence connect` picks them up and reports how they
+ended.
+
+## Run it as a service
+
+`tangence service install` writes a user service and starts it: `~/.config/systemd/user/tangence-connector.service`
+on Linux (to keep it running while you are logged out, it may print a `loginctl enable-linger` line to run once),
+`~/Library/LaunchAgents/app.tangence.connector.plist` on macOS. `tangence service status`, `tangence service logs`
+and `tangence service uninstall` do what they say. On Windows, run `tangence connect` in a terminal and keep it
+open.
+
+## Check the setup
+
+`tangence doctor` checks Node.js, the pairing, the relay and its WebSocket, each checkout, each agent (installed,
+the Tangence MCP set up, the providers it offers; for T3 Code the protocol, the session's expiry and the `t3`
+command's version), the service, and lists every file tangence wrote with its mode. `tangence status` is the short
+version: the pairing, the checkouts, the agents, the caps and the runs not reported yet.
 
 ## What it keeps on this machine
 
@@ -28,15 +87,21 @@ Everything lives in `~/.tangence/` (folder mode 0700, files 0600; `TANGENCE_HOME
 | `credentials.json` | the machine id, its token and the relay URL |
 | `connector.json` | the label, `max_runs`, `max_autonomy`, the adapters you turned on, and your checkouts (slot id to path) |
 | `t3-session.json` | the T3 Code session token, when you use T3 Code |
-| `runs/<run_id>.json`, `runs/<run_id>.out` | each run's record and the agent's output, deleted after 7 days |
+| `runs/<run_id>.json`, `.out`, `.last` | each run's record, the agent's output and Codex's last message, deleted after 7 days |
 | `logs/connector.log` | the service's log on macOS (on Linux it goes to the journal: `tangence service logs`) |
 | `connector.lock` | the running connector's process id, while `tangence connect` runs (one connector per machine) |
 
-`tangence service install` also writes the service file outside this folder:
-`~/.config/systemd/user/tangence-connector.service` on Linux, `~/Library/LaunchAgents/app.tangence.connector.plist`
-on macOS. `tangence service uninstall` removes it. Logs hold event names, ids and error codes only: never a
-prompt, a note, a path, a label or a token.
+Logs hold event names, ids and error codes only: never a prompt, a note, a path, a label or a token.
 
-Tangence never receives a local path, your hostname, a prompt or a transcript. A checkout is sent as its
-`owner/name`, the `Tangence project:` ids in its `CLAUDE.md` or `AGENTS.md`, and its default branch, under a random
-slot id.
+Tangence never receives a local path, your hostname, a prompt or a transcript. The prompt an agent gets holds the
+batch's ids, your settings and your note, never task text: the agent reads the tasks through the Tangence MCP.
+
+## Uninstall
+
+```sh
+tangence service uninstall   # if you installed the service
+tangence t3 logout           # if you signed in to T3 Code
+tangence unpair              # removes the machine from Tangence and deletes its token
+npm rm -g tangence
+rm -rf ~/.tangence           # the settings, checkouts and run records
+```

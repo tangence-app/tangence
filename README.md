@@ -6,8 +6,8 @@ agent, schedule (a plan first, or your decision), do it yourself, or keep as an 
 tasks into small batches. A session takes a batch, does the work, asks you when a decision comes up, and leaves each
 task In review until its PR is merged. You keep your attention on the decisions.
 
-It holds the Claude Code plugin (also readable by Codex), the four skills behind that loop, and the entry for the
-official MCP Registry. The server itself is remote: `https://mcp.tangence.app/mcp`. You log in through your
+It holds the Claude Code plugin (also readable by Codex), the four skills behind that loop, the `tangence` command
+line that lets you send work to your own computer, and the entry for the official MCP Registry. The server itself is remote: `https://mcp.tangence.app/mcp`. You log in through your
 browser; there's no API key to copy.
 
 ## Connect your agent
@@ -175,6 +175,35 @@ naming the skill with `$` (for example "Run $tick"), and choose to run it on a n
 Runs need the app open and the project on disk; their results land in the Scheduled view. Runs use your sandbox
 settings, so the tick needs write access to the workspace and to the Tangence tools.
 
+## Send work to your computer: the `tangence` CLI
+
+With the connector running on your computer, you can send a batch or a triage from the Tangence app or your phone,
+and it starts your agent there: a T3 Code thread (a batch gets its own worktree), or a headless Claude Code or Codex
+session. You pick the agent, the model, the reasoning level, plan mode, subagents and how much it may do without
+asking; the run's progress and a way back into the session show up in Tangence.
+
+```sh
+npm i -g tangence
+tangence connect          # pairs this computer with your account on first run, then waits for work
+tangence repo add         # in each checkout agents may work in
+tangence service install  # keep it running (Linux systemd, macOS launchd)
+tangence doctor           # check the setup
+```
+
+- **Pairing** shows a code in the terminal; you approve it signed in to Tangence. `tangence unpair`, or removing the
+  machine in the app, ends it.
+- **Only the checkouts you add**, and only your own sends: a machine is personal, even in a shared workspace.
+- **A cap on autonomy:** `auto` by default; `full` (any command, any file, no prompt) only after
+  `tangence config set max-autonomy full`, typed in a terminal.
+- **Each agent needs the Tangence MCP** set up and logged in to the same account (see "Connect your agent"). For
+  T3 Code, also run `tangence t3 login` once.
+- **Plan mode:** T3 Code waits for your approval in the thread. Claude Code and Codex plan read-only and send you
+  the plan in Tangence; approving it starts the work in the same session.
+
+A session Tangence starts follows the `work` skill's [`sent.md`](plugins/tangence/skills/work/sent.md): no one is
+reading it, so it asks you through Tangence, works only the batch it was sent and stops on a conflict. Everything
+the CLI stores, and how to remove it: [`cli/README.md`](cli/README.md).
+
 ## Privacy
 
 - The skills send repo-relative file paths, never file contents. Asks carry the question the agent wrote and the
@@ -182,6 +211,9 @@ settings, so the tick needs write access to the workspace and to the Tangence to
 - When `/tangence:work` claims a batch it checks in: the repo, branch and worktree (home folder as `~`), and the
   session ids of T3, Claude Code or Codex, so you and your other agents can see which session is on a task. No
   other environment value is sent.
+- The `tangence` CLI sends Tangence each checkout's `owner/name`, its `Tangence project:` ids and its default
+  branch, and each run's progress and links. Never a local path, your hostname, a prompt or a transcript; the
+  prompt it gives an agent holds ids, settings and your note, never task text.
 - Access and refresh tokens are stored as SHA-256 hashes, never in plain text.
 - The full policy, including subprocessors: [tangence.app/privacy](https://tangence.app/privacy).
 
