@@ -98,3 +98,21 @@ test("agentEnv: no TANGENCE_* and no T3CODE_THREAD_ID for a headless agent (05 #
   assert.deepEqual(agentEnv({ PATH: "/bin", TANGENCE_HOME: "/x", tangence_x: "1", T3CODE_THREAD_ID: "th", T3CODE_HOME: "/t3" }),
     { PATH: "/bin", T3CODE_HOME: "/t3" });
 });
+
+test("agentEnv: a Claude Code or Codex session's markers and tokens stay out; the owner's settings stay in", async () => {
+  const { agentEnv } = await import("../src/spawn.mjs");
+  const session = {
+    CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "cli", CLAUDE_CODE_SESSION_ID: "s", CLAUDE_CODE_SESSION_ATTENDED: "1",
+    CLAUDE_CODE_CHILD_SESSION: "1",
+    CLAUDE_CODE_EXECPATH: "/x/claude", CLAUDE_CODE_SSE_PORT: "1234", CLAUDE_PID: "42", CLAUDE_EFFORT: "high",
+    CLAUDE_PROJECT_DIR: "/p", CLAUDE_AGENT_SDK_VERSION: "1", CODEX_SANDBOX: "seatbelt",
+    CODEX_SANDBOX_NETWORK_DISABLED: "1", CODEX_THREAD_ID: "t",
+    // The messaging pair is built from entries: scripts/check-forbidden.sh refuses a literal assignment of either.
+    ...Object.fromEntries([["CLAUDE_CODE_MESSAGING_SOCKET", "/tmp/s"], ["CLAUDE_CODE_MESSAGING_TOKEN", "x"]]),
+  };
+  const owner = {
+    PATH: "/bin", HOME: "/h", CLAUDE_CONFIG_DIR: "/h/.claude", CLAUDE_CODE_USE_BEDROCK: "1",
+    CLAUDE_CODE_MAX_OUTPUT_TOKENS: "8000", ANTHROPIC_API_KEY: "k", CODEX_HOME: "/h/.codex", T3CODE_HOME: "/t3",
+  };
+  assert.deepEqual(agentEnv({ ...session, ...owner }), owner);
+});

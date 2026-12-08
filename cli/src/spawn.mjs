@@ -5,14 +5,28 @@ import fs from "node:fs";
 import { spawn as nodeSpawn } from "node:child_process";
 
 /**
- * The connector's environment without TANGENCE_* variables (they hold paths and lane settings), nor T3CODE_THREAD_ID:
- * a connector started in a T3 Code terminal has it, and the work skill reads it as "T3 Code made this worktree"
- * (review 05 #2), which a headless agent in the owner's checkout must never believe.
+ * What a session that started the connector leaves in its environment, which a headless agent must not inherit:
+ * - TANGENCE_* (paths and lane settings);
+ * - T3CODE_THREAD_ID: the work skill reads it as "T3 Code made this worktree" (review 05 #2);
+ * - a Claude Code session's markers and its messaging socket and token (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`,
+ *   `CLAUDE_CODE_MESSAGING_TOKEN`, …): `claude -p` would believe it runs nested in that session, and the token is
+ *   that session's, not the agent's;
+ * - a Codex shell's sandbox markers (`CODEX_SANDBOX`, `CODEX_SANDBOX_NETWORK_DISABLED`) and thread id.
+ * The owner's own settings stay: CLAUDE_CONFIG_DIR, CLAUDE_CODE_USE_*, ANTHROPIC_*, CODEX_HOME, T3CODE_HOME and the like.
  */
+const SESSION_VARS = [
+  /^TANGENCE_/i,
+  /^T3CODE_THREAD_ID$/i,
+  /^CLAUDECODE$/i,
+  /^CLAUDE_(PID|EFFORT|PROJECT_DIR|ENV_FILE|AGENT_SDK_VERSION)$/i,
+  /^CLAUDE_CODE_(ENTRYPOINT|EXECPATH|SSE_PORT|SESSION_\w+|MESSAGING_\w+|CHILD_\w+)$/i,
+  /^CODEX_(SANDBOX\w*|THREAD_ID)$/i,
+];
+
 export function agentEnv(env = process.env) {
   const out = {};
   for (const [k, v] of Object.entries(env)) {
-    if (!/^TANGENCE_/i.test(k) && !/^T3CODE_THREAD_ID$/i.test(k) && v !== undefined) out[k] = v;
+    if (v !== undefined && !SESSION_VARS.some((re) => re.test(k))) out[k] = v;
   }
   return out;
 }
