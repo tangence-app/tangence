@@ -26,10 +26,14 @@ import {
 export const VERSION = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 /**
- * Adapter modules loaded by `connect` and `doctor`: [kind, module path, factory name]. 05 adds t3_code,
- * claude_code and codex here; each factory takes `{log, home, env}`.
+ * Adapter modules loaded by `connect` and `doctor`: [kind, module path, factory name]; each factory takes
+ * `{log, home, env}` and starts nothing until it is probed (t3_code: nothing at all until `tangence t3 login`).
  */
-export const ADAPTER_MODULES = [];
+export const ADAPTER_MODULES = Object.freeze([
+  ["claude_code", "./adapters/claude.mjs", "createClaudeAdapter"],
+  ["codex", "./adapters/codex.mjs", "createCodexAdapter"],
+  ["t3_code", "./adapters/t3code.mjs", "createT3Adapter"],
+]);
 
 export const USAGE = `tangence ${VERSION}: connect this computer to Tangence and run the work you send from the app or your phone.
 
@@ -48,7 +52,8 @@ Usage: tangence <command>
   config set <key> <value>        change one: ${CONFIG_KEYS.join(", ")}
   service install|uninstall|status|logs
                                   run the connector as a user service (Linux, macOS)
-  t3 login|logout                 sign in to T3 Code (comes with the T3 Code adapter)
+  t3 login [--pair-token <token>] sign in to T3 Code on this machine (a 30-day session tangence renews)
+  t3 logout                       revoke that session and delete its token
   --version, --help
 
 Files: ~/.tangence (TANGENCE_HOME moves it). Docs: https://tangence.app`;
@@ -415,6 +420,31 @@ async function runConnector(d, { asService, home, creds, relayUrl, log }) {
   return 0;
 }
 
+/** `tangence t3 login [--pair-token <token>]` · `tangence t3 logout` (R12 step 2). */
+async function cmdT3(d, args) {
+  const [sub, ...rest] = args;
+  const home = homeDir(d.env);
+  const t3 = await import("./adapters/t3code.mjs");
+  const exec = d.t3Exec ?? undefined;
+  if (sub === "login") {
+    let pairToken = null;
+    for (let i = 0; i < rest.length; i += 1) {
+      if (rest[i] === "--pair-token" && typeof rest[i + 1] === "string") pairToken = rest[++i];
+      else if (rest[i].startsWith("--pair-token=")) pairToken = rest[i].slice("--pair-token=".length);
+      else { d.out(`Unknown option: ${terminalSafe(rest[i], 40)}. Usage: tangence t3 login [--pair-token <token>]`); return 2; }
+    }
+    if (pairToken === null && typeof d.env.TANGENCE_T3_PAIR_TOKEN === "string" && d.env.TANGENCE_T3_PAIR_TOKEN) {
+      pairToken = d.env.TANGENCE_T3_PAIR_TOKEN;
+    }
+    let cfg = null;
+    try { cfg = loadConnector(home); } catch { cfg = null; }
+    return t3.t3Login({ home, env: d.env, cfg, fetch: d.fetch, ...(exec ? { exec } : {}), out: d.out, pairToken });
+  }
+  if (sub === "logout" && rest.length === 0) return t3.t3Logout({ home, env: d.env, ...(exec ? { exec } : {}), out: d.out });
+  d.out("Usage: tangence t3 login [--pair-token <token>] | tangence t3 logout");
+  return 2;
+}
+
 const COMMANDS = {
   connect: cmdConnect,
   pair: (d) => cmdPair(d),
@@ -424,8 +454,7 @@ const COMMANDS = {
   repo: cmdRepo,
   config: cmdConfig,
   service: cmdService,
-  // 05: `t3 login|logout`.
-  t3: (d) => { d.out("`tangence t3 login|logout` comes with the T3 Code adapter."); return 2; },
+  t3: cmdT3,
 };
 
 /** Runs one command. Returns its exit code. */

@@ -1,6 +1,6 @@
 // Run files (plan R15): runs/<run_id>.json holds what a restarted connector needs to pick a run up again, and
-// runs/<run_id>.out the agent's stdout and stderr. Both 0600 in a 0700 folder, written atomically, pruned after
-// 7 days, never uploaded.
+// runs/<run_id>.out the agent's stdout and stderr (runs/<run_id>.last: Codex's last message, `-o`). All 0600 in a
+// 0700 folder, written atomically, pruned together after 7 days, never uploaded.
 //
 // record {run_id, adapter, kind, plan_headless, detail_code, pid, pid_started, external, session_key, links,
 //         resume_command, status, final, offset, pending_events, orphaned, starting_queued, created_at, updated_at}
@@ -19,7 +19,7 @@ import { isAlive } from "./spawn.mjs";
 export const RUN_ID_RE = /^run_[0-9a-f]{24}$/;
 export const RETENTION_MS = 7 * 24 * 60 * 60_000;
 export const OUTPUT_TAIL_BYTES = 8 << 20;
-const FILE_RE = /^(run_[0-9a-f]{24})\.(json|out)$/;
+const FILE_RE = /^(run_[0-9a-f]{24})\.(json|out|last)$/;
 
 /**
  * The start time of `pid` as an opaque string, or null when it can't be read: Linux `/proc/<pid>/stat` field 22
@@ -128,7 +128,7 @@ export function createRunsStore({ dir, now = () => Date.now() }) {
     for (const [runId, mtime] of seen) if (mtime < cutoff) old.add(runId);
     let count = 0;
     for (const runId of old) {
-      for (const ext of ["json", "out"]) {
+      for (const ext of ["json", "out", "last"]) {
         try { fs.unlinkSync(path.join(dir, `${runId}.${ext}`)); count += 1; } catch { /* not there */ }
       }
     }

@@ -160,6 +160,24 @@ export async function runDoctor({
       line("info", `${p.kind}: off`, `Turn it on: tangence config set adapter.${p.kind} on`);
       continue;
     }
+    const own = byKind.get(p.kind)?.doctor;
+    if (typeof own === "function") {
+      // An adapter with its own checks (T3 Code: server, protocol, session) prints them instead.
+      let lines = [];
+      try { lines = await own({ cfg }); } catch { lines = [{ level: "warn", text: `${p.kind}: its checks failed to run.` }]; }
+      // Adapter text can carry what a server sent (a version, an origin, an id): no control characters reach the
+      // terminal (security review 05 #2).
+      for (const l of Array.isArray(lines) ? lines : []) {
+        line(MARK[l?.level] ? l.level : "info", terminalSafe(l?.text, 400),
+          ...(Array.isArray(l?.more) ? l.more.map((m) => terminalSafe(m, 400)) : []));
+      }
+      if (p.available) {
+        const n = Array.isArray(p.providers) ? p.providers.length : 0;
+        line(n ? "ok" : "warn", `${p.kind}: ${n} provider${n === 1 ? "" : "s"} ready`
+          + (n ? "" : " (enable one in T3 Code's settings)"));
+      }
+      continue;
+    }
     if (!p.available) {
       line("warn", `${p.kind}: not found on this machine.`);
       continue;
@@ -167,11 +185,11 @@ export async function runDoctor({
     if (p.tangence_mcp === false) {
       const raw = await Promise.resolve(byKind.get(p.kind)?.probe?.({ cfg })).catch(() => null);
       const setup = typeof raw?.setup_command === "string" ? raw.setup_command : MCP_SETUP[p.kind];
-      line("warn", `${p.kind} ${p.version ?? ""}`.trimEnd() + ": the Tangence MCP isn't set up for it.",
-        ...(setup ? [`Add it: ${setup}`] : []));
+      line("warn", `${p.kind} ${terminalSafe(p.version ?? "", 64)}`.trimEnd() + ": the Tangence MCP isn't set up for it.",
+        ...(setup ? [`Add it: ${terminalSafe(setup, 400)}`] : []));
       continue;
     }
-    line("ok", `${p.kind} ${p.version ?? ""}`.trimEnd());
+    line("ok", `${p.kind} ${terminalSafe(p.version ?? "", 64)}`.trimEnd());
   }
   for (const kind of ADAPTER_KINDS) {
     if (!byKind.has(kind)) line("info", `${kind}: not supported by this version yet.`);

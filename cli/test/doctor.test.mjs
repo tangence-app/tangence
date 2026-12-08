@@ -145,3 +145,20 @@ test("doctor doesn't open a socket (which would supersede it) while a connector 
     assert.match(text, /- {5}WebSocket not checked: a connector is running on this machine/);
   }
 });
+
+test("doctor strips control characters from what adapters and servers report (sec 05 #2)", async (t) => {
+  const { home } = setup(t);
+  saveConnector(home, { ...defaultConnector({ label: "Linux" }), adapters: { t3_code: true, claude_code: true, codex: true } });
+  const ESC = "\u001b";
+  const own = { ...createFakeAdapter({ kind: "t3_code" }),
+    doctor: async () => [{ level: "fail", text: `t3_code ${ESC}]0;pwned\u0007x`, more: [`${ESC}[2Jfix it‮`] }] };
+  const registry = createRegistry([own, createFakeAdapter({ kind: "codex", probe: { version: `1.0${ESC}[31m` } })]);
+  const lines = [];
+  await runDoctor({ home, api: null, registry, out: (l) => lines.push(l), nodeVersion: "24.1.0",
+    service: async () => ({ state: "not_installed" }) });
+  const text = lines.join("\n");
+  assert.ok(!/[\u0000-\u0009\u000b-\u001f\u007f‮]/.test(text), JSON.stringify(text));
+  assert.match(text, /t3_code \]0;pwnedx/);
+  assert.match(text, /fix it/);
+  assert.match(text, /ok {4}codex/, "a version that is not a version number is dropped before (manifest), never printed raw");
+});

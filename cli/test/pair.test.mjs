@@ -149,6 +149,7 @@ test("a desktop session opens the browser", async (t) => {
   await pair({
     api: createApi({ relayUrl: srvUrl }), home: path.join(s.home, "h2"), cliVersion: "2.1.0", platform: "darwin",
     arch: "arm64", env: {}, io: { isTTY: true, out() {}, confirm: async () => true }, sleep: async () => {},
+    now: () => Date.parse("2026-12-08T10:00:00Z"), // START expires at 10:10 that day: a fixed clock, as above
     open: (u) => { opened.push(u); return true; },
   });
   assert.deepEqual(opened, [START.verify_url]);

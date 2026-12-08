@@ -48,6 +48,9 @@ Call `list_tasks` with `project_id` and `route: ["inbox"]`, following `next_curs
 `get_tasks` (up to 20 ids per call) for full docs and files. If a result lists ids in `omitted` (left out
 to keep the result small), fetch those with `get_tasks`, fewer ids per call. If the inbox is empty, say so and stop.
 
+Given task ids (your prompt or the user names them), skip `list_tasks`: read those with `get_tasks` and skip any
+whose route is no longer `inbox` (routed, dropped or closed meanwhile); list them in your report as skipped.
+
 ## 3. Route each task
 
 Read the code each task touches: search for the screen, route, component, error text or behaviour it names, and

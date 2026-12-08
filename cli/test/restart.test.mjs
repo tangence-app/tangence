@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { createRunsStore, pidStartTime, sameProcess, RETENTION_MS } from "../src/runs-store.mjs";
 import { isAlive } from "../src/spawn.mjs";
@@ -263,3 +264,41 @@ test("macOS start time is read in the C locale, so a terminal's locale and the s
   assert.deepEqual(calls[0].args, ["-o", "lstart=", "-p", "4242"]);
   assert.equal(calls[0].opts.env.LC_ALL, "C");
 });
+
+test("a run's .last file (Codex's last message) is pruned with its run", (t) => {
+  const { dir, cleanup } = tempDir();
+  t.after(cleanup);
+  const store = createRunsStore({ dir, now: () => Date.now() });
+  const id = ids.run("e4");
+  store.create({ run_id: id, final: true });
+  const last = path.join(dir, `${id}.last`);
+  fs.writeFileSync(last, "plan\n");
+  const past = new Date(Date.now() - RETENTION_MS - 60_000);
+  for (const f of [store.file(id), last]) fs.utimesSync(f, past, past);
+  assert.equal(store.prune(), 2);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("a re-attached headless agent keeps its checkout: a run claimed after the restart for it is held (05 #2)",
+  { skip: process.platform === "win32" }, async (t) => {
+    const a = claimRun("5a");
+    const b = claimRun("5b");
+    const h = harness(t, { claims: [{ runs: [a] }, { runs: [b] }, { runs: [] }], script: (run) => (run.id === a.run_id
+      ? { lines: [{ line: { type: "status", status: "running" } }, { delay_ms: 700, line: { type: "result", ok: true } }] }
+      : { lines: [{ line: { type: "result", ok: true } }] }) });
+    const first = h.make({ exclusiveAdapters: ["fake"] });
+    await first.start();
+    await first.claim();
+    await until(() => types(h.posted).includes("running"), { what: "running" });
+    first.stop();
+    assert.equal(h.store.read(a.run_id).slot_id, a.slot_id, "the slot is in the run file");
+
+    const second = h.make({ exclusiveAdapters: ["fake"] });
+    t.after(() => second.stop());
+    await second.start();
+    await second.claim();
+    await until(() => h.sink.events().some((e) => e.event === "run_held" && e.run_id === b.run_id), { what: "b held" });
+    await second.idle();
+    const order = h.posted.map((p) => `${p.run_id === a.run_id ? "a" : "b"}:${p.type}`);
+    assert.ok(order.indexOf("a:succeeded") < order.indexOf("b:starting"), order.join(" "));
+  });

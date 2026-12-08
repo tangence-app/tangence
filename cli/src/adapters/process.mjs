@@ -22,7 +22,8 @@ export function parseLines(text) {
 
 /**
  * The default end rule. `exit` is `{code, signal}` when this connector saw the process exit, null when it only
- * saw the pid disappear (an adopted run). `result` is the last final event the lines mapped to.
+ * saw the pid disappear (an adopted run). `result` is the last final event the lines mapped to. An adapter's own
+ * rule also gets the `handle` (the state its `mapLine` kept).
  */
 export function defaultFinal({ exit, cancelled, result }) {
   if (cancelled) return { status: "cancelled" };
@@ -140,7 +141,7 @@ export function createProcessRuns({
         }
       } while (batch.length && done);
       if (done) {
-        const end = final({ exit: handle.exit, cancelled: handle.cancelled, result: handle.result });
+        const end = final({ exit: handle.exit, cancelled: handle.cancelled, result: handle.result, handle });
         yield cleanEvent({ ...end, offset: handle.offset });
         return;
       }
@@ -167,10 +168,13 @@ export function createProcessRuns({
     later("SIGTERM", graceMs, () => later("SIGKILL", graceMs));
   }
 
-  /** A dead run's end from its whole output: the last final event its lines map to, else null. */
-  function finishFromOutput(output) {
+  /**
+   * A dead run's end from its whole output: the last final event its lines map to, else null. `init` seeds the
+   * handle `mapLine` sees (an adapter's per-run state, e.g. plan mode).
+   */
+  function finishFromOutput(output, init = {}) {
     let result = null;
-    const handle = newHandle({ runId: null, pid: null, outPath: null });
+    const handle = { ...newHandle({ runId: null, pid: null, outPath: null }), ...init };
     for (const obj of parseLines(output)) {
       const ev = mapLine(obj, handle);
       if (ev && FINAL_STATUSES.includes(ev.status)) result = ev;

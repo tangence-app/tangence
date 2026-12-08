@@ -2,6 +2,28 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased (2.1.0)
+
+- New `tangence` CLI (`cli/`, on npm as `tangence`, Node.js 22.4 or later, no dependencies): the connector that
+  lets you send a batch or a triage from the Tangence app or your phone to your own computer. `tangence pair`
+  pairs the machine with a code you approve signed in to Tangence; `repo add|scan|list|remove` allows checkouts;
+  `connect` waits for work over the relay (`wss://relay.tangence.app/ws`) and reports each run; `service
+  install|uninstall|status|logs` keeps it running on Linux (systemd) and macOS (launchd); `doctor` and `status`
+  check the setup; `config` sets the label, `max-runs`, `max-autonomy` and which agents are on. Settings, tokens
+  and run records stay in `~/.tangence/`, owner-only; Tangence never receives a local path, the hostname, a prompt
+  or a transcript.
+- The connector starts three agents: a T3 Code thread in the T3 Code on the machine (`tangence t3 login` once; a
+  batch gets its own worktree), and headless Claude Code (`claude -p`) and Codex (`codex exec`) sessions. Each
+  takes the model, reasoning level, plan mode, subagents and autonomy you chose, capped by the machine's
+  `max-autonomy` (`auto` by default), and reports its progress and a way back into the session. A Claude Code run
+  whose session has no Tangence MCP fails at once with `tangence_mcp_missing`.
+- `/tangence:work`: new `skills/work/sent.md` for a batch Tangence sent: no one reads the session, so it asks
+  through Tangence and never waits for a chat reply; it claims only the batch id it was given and stops on a
+  conflict; it works where the session starts; in plan mode it plans read-only and ends with the plan.
+- `/tangence:triage`: given task ids, it reads only those and skips any that left the inbox.
+- `/tangence:tick`: a `start_batch` conflict with `status: reserved` is a batch sent to a machine; the tick leaves
+  it.
+
 ## 2.0.0 (2026-12-04)
 
 For the Tangence tool contract v2 (routes, reasons, asks, batches formed by Tangence). These skills need it; the

@@ -4,13 +4,57 @@
 import fs from "node:fs";
 import { spawn as nodeSpawn } from "node:child_process";
 
-/** The connector's environment without TANGENCE_* variables (they hold paths and lane settings). */
+/**
+ * The connector's environment without TANGENCE_* variables (they hold paths and lane settings), nor T3CODE_THREAD_ID:
+ * a connector started in a T3 Code terminal has it, and the work skill reads it as "T3 Code made this worktree"
+ * (review 05 #2), which a headless agent in the owner's checkout must never believe.
+ */
 export function agentEnv(env = process.env) {
   const out = {};
   for (const [k, v] of Object.entries(env)) {
-    if (!/^TANGENCE_/i.test(k) && v !== undefined) out[k] = v;
+    if (!/^TANGENCE_/i.test(k) && !/^T3CODE_THREAD_ID$/i.test(k) && v !== undefined) out[k] = v;
   }
   return out;
+}
+
+const SHIM_EXT = /\.(cmd|bat)$/i;
+const SCRIPT_EXT = /\.(c|m)?js$/i;
+
+/**
+ * What an npm `.cmd`/`.bat` shim on Windows runs, read from the shim itself: `{bin, args}` (a `.exe` target alone, a
+ * script target with `node`: the shim's own `node.exe` when one sits beside it, else this Node), or null when the
+ * shim names no target that exists. Node refuses to spawn a `.cmd` without a shell (EINVAL), and a shell would
+ * re-parse the arguments, so the connector starts the shim's target directly. The target path is the last quoted
+ * `%dp0%\…` (cmd-shim) or `%~dp0\…` (older shims) in the file that isn't `node.exe`.
+ */
+export function shimTarget(file, { readFile = fs.readFileSync, exists = fs.existsSync, execPath = process.execPath } = {}) {
+  let text;
+  try { text = String(readFile(file, "utf8")); } catch { return null; }
+  const cut = Math.max(file.lastIndexOf("/"), file.lastIndexOf("\\"));
+  if (cut <= 0) return null;
+  const dir = file.slice(0, cut);
+  const sep = file[cut];
+  const join = (rel) => [dir, ...rel.split(/[\\/]+/).filter(Boolean)].join(sep);
+  const rel = [...text.matchAll(/"%(?:dp0%|~dp0)([^"%]+)"/g)].map((m) => m[1])
+    .filter((r) => !/^[\\/]*node(\.exe)?$/i.test(r)).at(-1);
+  if (!rel) return null;
+  const target = join(rel);
+  if (!exists(target)) return null;
+  if (/\.exe$/i.test(target)) return { bin: target, args: [] };
+  if (!SCRIPT_EXT.test(target)) return null;
+  const ownNode = join("node.exe");
+  return { bin: exists(ownNode) ? ownNode : execPath, args: [target] };
+}
+
+/**
+ * The command to start for `bin args`, never through a shell: on Windows a `.cmd`/`.bat` shim becomes its target
+ * (`shimTarget`), or null when it can't be resolved (the caller then reports the agent unavailable). Anything else
+ * runs as is.
+ */
+export function launchCommand(bin, args = [], { platform = process.platform, ...shimOpts } = {}) {
+  if (platform !== "win32" || !SHIM_EXT.test(String(bin))) return { bin, args };
+  const t = shimTarget(bin, shimOpts);
+  return t ? { bin: t.bin, args: [...t.args, ...args] } : null;
 }
 
 /**
@@ -18,13 +62,19 @@ export function agentEnv(env = process.env) {
  * ChildProcess once it has started (it has a pid); rejects with `{code: "spawn_failed", cause}` when the binary
  * can't start. The caller keeps the child to watch its `exit`; the parent's copy of the output fd is closed.
  */
-export function spawnDetached({ bin, argv = [], cwd, input = "", outPath, env = process.env, spawn = nodeSpawn }) {
+export function spawnDetached({ bin, argv = [], cwd, input = "", outPath, env = process.env, spawn = nodeSpawn,
+  platform = process.platform }) {
   return new Promise((resolve, reject) => {
+    const cmd = launchCommand(bin, argv, { platform });
+    if (!cmd) {
+      reject(Object.assign(new Error("spawn_failed"), { code: "spawn_failed", cause: new Error("unresolved_shim") }));
+      return;
+    }
     const outFd = fs.openSync(outPath, "a", 0o600);
     try { fs.fchmodSync(outFd, 0o600); } catch { /* not supported everywhere */ }
     let child;
     try {
-      child = spawn(bin, argv, {
+      child = spawn(cmd.bin, cmd.args, {
         cwd, detached: true, stdio: ["pipe", outFd, outFd], env: agentEnv(env), shell: false, windowsHide: true,
       });
     } catch (cause) {
