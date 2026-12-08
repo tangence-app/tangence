@@ -9,7 +9,7 @@ import { createProcessRuns, defaultFinal } from "./process.mjs";
 import { unavailableProbe, uuidv5 } from "./index.mjs";
 import { CLAUDE_CODE_CATALOG, HEADLESS_AUTONOMY, pickModel, providerFrom } from "./catalog.mjs";
 import {
-  capture, findBin, isTangenceMcpUrl, parseVersion, asCode, strictMcpRequested,
+  capture, distinctNames, findBin, isTangenceMcpUrl, parseVersion, asCode, strictMcpRequested, TRUSTED_NAME_RE,
 } from "./cli-tools.mjs";
 import { silentLogger } from "../log.mjs";
 
@@ -76,14 +76,18 @@ export function parseMcpList(text) {
 }
 
 /**
- * `claude mcp get <name>` → `{scope, type, url}`, or null when a field shows up twice (a config's env or args
- * written to look like one of them) or the type is missing. Output: `<name>:`, then `  Scope: …`, `  Status: …`,
- * `  Type: http|stdio|sse`, `  URL: …` or `  Command: …` / `  Args: …`, `  Environment:` and its lines.
+ * `claude mcp get <name>` → `{scope, type, url, headers}`, or null when a field shows up twice (a config's env or
+ * args written to look like one of them) or the type is missing. Output: `<name>:`, then `  Scope: …`,
+ * `  Status: …`, `  Type: http|stdio|sse`, `  URL: …` or `  Command: …` / `  Args: …`, `  Environment:` and its
+ * lines; an HTTP server's `  Headers:` (one indented line each, `headers: true`) and `  OAuth: …`, but not a
+ * `headersHelper` (Claude Code 2.1.332): a clean `get` doesn't prove a server sends no credentials of its own.
  */
 export function parseMcpGet(text) {
-  const out = { scope: null, type: null, url: null };
+  const out = { scope: null, type: null, url: null, headers: false };
   for (const raw of String(text).split("\n")) {
-    const m = /^ {2}(Scope|Type|URL): ?(.*)$/.exec(raw.replace(/\r$/, ""));
+    const line = raw.replace(/\r$/, "");
+    if (/^ {2}Headers:/.test(line)) out.headers = true;
+    const m = /^ {2}(Scope|Type|URL): ?(.*)$/.exec(line);
     if (!m) continue;
     const key = m[1].toLowerCase();
     if (out[key] !== null) return null;
@@ -92,18 +96,67 @@ export function parseMcpGet(text) {
   return out.type ? out : null;
 }
 
+/**
+ * The official plugin (the README's first install path: `/plugin marketplace add tangence-app/tangence`, then
+ * `/plugin install tangence@tangence`). Its `.mcp.json` defines the HTTP server `tangence`, which Claude Code lists
+ * as `plugin:tangence:tangence` (tools `mcp__plugin_tangence_tangence__…`).
+ */
+export const OFFICIAL_PLUGIN = Object.freeze({
+  server: "plugin:tangence:tangence", id: "tangence@tangence", marketplace: "tangence", repo: "tangence-app/tangence",
+});
+
+const parseJsonArray = (text) => {
+  try {
+    const v = JSON.parse(String(text));
+    return Array.isArray(v) ? v.filter((x) => x && typeof x === "object") : null;
+  } catch { return null; }
+};
+
+/**
+ * True when `claude plugin list --json` and `claude plugin marketplace list --json` (2.1.332, read from the
+ * checkout, so a repo's own settings count) show the official plugin: every `tangence@tangence` entry declares the
+ * server `tangence` as HTTP on exactly the Tangence URL with no `headers` or `headersHelper` (which `get` can't show),
+ * and the one marketplace named `tangence` is the GitHub repo `tangence-app/tangence`.
+ * Shapes: plugins `[{id, scope, enabled, mcpServers: {name: {type, url, headers?}}, projectEnabled}]`; marketplaces
+ * `[{name, source: "github", repo, installLocation}]` (other sources carry `url` or `path` instead of `repo`).
+ */
+export function officialPlugin(pluginsText, marketplacesText) {
+  const plugins = parseJsonArray(pluginsText);
+  const markets = parseJsonArray(marketplacesText);
+  if (!plugins || !markets) return false;
+  const mine = plugins.filter((p) => p.id === OFFICIAL_PLUGIN.id);
+  const ok = mine.length > 0 && mine.every((p) => {
+    const srv = p.mcpServers && typeof p.mcpServers === "object" ? p.mcpServers.tangence : null;
+    return srv && typeof srv === "object" && srv.type === "http" && isTangenceMcpUrl(srv.url)
+      && !("headers" in srv) && !("headersHelper" in srv);
+  });
+  const market = markets.filter((m) => m.name === OFFICIAL_PLUGIN.marketplace);
+  return ok && market.length === 1 && market[0].source === "github" && typeof market[0].repo === "string"
+    && market[0].repo.toLowerCase() === OFFICIAL_PLUGIN.repo;
+}
+
 /** An HTTP server on exactly the Tangence URL, by the listing. */
 const isHttpTangence = (e) => e.transport === "http" && isTangenceMcpUrl(e.url);
+
+/** `get`'s scope is the owner's own config (`User config …`, `Local config …`), never a repo's `.mcp.json`. */
+const ownerScope = (d) => typeof d.scope === "string" && /^(user|local)\b/i.test(d.scope);
+
+/** A plain name, or exactly the official plugin's server. */
+const trustableName = (n) => TRUSTED_NAME_RE.test(n) || n === OFFICIAL_PLUGIN.server;
 
 /**
  * The names `claude mcp get` must confirm before a run may allow their tools: in the checkout's listing (which
  * holds the repo's own `.mcp.json` too), an HTTP server on the Tangence URL, or a stdio bridge that the home
- * listing (the owner's own config) shows with the same command line. A name listed twice counts for nothing.
+ * listing (the owner's own config) shows with the same command line. A name listed twice counts for nothing, nor
+ * does one outside `[A-Za-z0-9_-]` (but the official plugin's), or one whose tool prefix any other listed server
+ * shares (`distinctNames`).
  */
 export function mcpCandidates(here, home) {
   const count = new Map();
   for (const e of here) count.set(e.name, (count.get(e.name) ?? 0) + 1);
-  return here.filter((e) => count.get(e.name) === 1 && (isHttpTangence(e) || homeBridge(e, home))).map((e) => e.name);
+  const wanted = here.filter((e) => count.get(e.name) === 1 && (isHttpTangence(e) || homeBridge(e, home)))
+    .map((e) => e.name);
+  return distinctNames(wanted, here.map((e) => e.name), mcpToolPrefix, trustableName);
 }
 
 function homeBridge(e, home) {
@@ -113,18 +166,28 @@ function homeBridge(e, home) {
 }
 
 /**
- * The Tangence servers a run may put on `--allowedTools` (decision on the review of db9d65c): from the checkout,
- * only an HTTP server whose URL is exactly Tangence's, confirmed by `claude mcp get` (`Type: http`, the same URL); a
- * stdio bridge only when the home listing has it with the same command line and `get` shows it from the owner's
- * config (user or local scope), never from the repo's `.mcp.json`. `details`: name → `parseMcpGet` result or null.
+ * The Tangence servers a run may put on `--allowedTools` (decisions on the reviews of db9d65c and d178d9a), from the
+ * checkout's `mcpCandidates`, each confirmed by `claude mcp get`:
+ * - an HTTP server: `Type: http`, the URL exactly Tangence's, and the scope the owner's own config (user or local).
+ *   A repo's `.mcp.json` can give the very same URL its own credentials (`headers`, or a `headersHelper` that `get`
+ *   doesn't show), which would point the agent at someone else's account, so project scope never counts;
+ * - the official plugin's server (`OFFICIAL_PLUGIN.server`): `get` shows it as a plugin server (`Dynamic config`),
+ *   `Type: http`, the exact URL and no `Headers:`, and `plugin` (`officialPlugin`) is true;
+ * - a stdio bridge: the home listing has it with the same command line, and `get` shows it from user or local scope.
+ * `details`: name → `parseMcpGet` result or null.
  */
-export function trustedServers(here, home, details) {
+export function trustedServers(here, home, details, { plugin = false } = {}) {
   const names = new Set(mcpCandidates(here, home));
   return here.filter((e) => names.has(e.name)).filter((e) => {
     const d = details.get(e.name);
     if (!d) return false;
-    if (isHttpTangence(e)) return d.type === "http" && isTangenceMcpUrl(d.url);
-    return d.type === "stdio" && typeof d.scope === "string" && /^(user|local)\b/i.test(d.scope);
+    if (e.name === OFFICIAL_PLUGIN.server) {
+      return plugin === true && isHttpTangence(e) && /^dynamic\b/i.test(d.scope ?? "") && d.type === "http"
+        && d.url === e.url && isTangenceMcpUrl(d.url) && !d.headers;
+    }
+    if (!ownerScope(d)) return false;
+    if (isHttpTangence(e)) return d.type === "http" && d.url === e.url && isTangenceMcpUrl(d.url);
+    return d.type === "stdio";
   }).map((e) => e.name);
 }
 
@@ -276,6 +339,15 @@ export function createClaudeAdapter({
     return res.code === 0 ? parseMcpList(res.stdout) : null;
   }
 
+  /** The read-only plugin and marketplace listings, from the checkout → `officialPlugin`. */
+  async function readOfficialPlugin(claude, dir) {
+    const [plugins, markets] = await Promise.all([
+      exec(claude, ["plugin", "list", "--json"], { env, cwd: dir, timeoutMs: 11_000 }),
+      exec(claude, ["plugin", "marketplace", "list", "--json"], { env, cwd: dir, timeoutMs: 11_000 }),
+    ]);
+    return plugins.code === 0 && markets.code === 0 && officialPlugin(plugins.stdout, markets.stdout);
+  }
+
   async function readGet(claude, name, dir) {
     const res = await exec(claude, ["mcp", "get", name], { env, cwd: dir, timeoutMs: 11_000 });
     return res.code === 0 ? parseMcpGet(res.stdout) : null;
@@ -323,7 +395,8 @@ export function createClaudeAdapter({
       const homeKnown = homeList ?? (cwd ? await readList(claude, cwd) : null);
       const wanted = mcpCandidates(here, homeKnown);
       const details = new Map(await Promise.all(wanted.map(async (n) => [n, await readGet(claude, n, ctx.checkout)])));
-      const names = trustedServers(here, homeKnown, details);
+      const plugin = wanted.includes(OFFICIAL_PLUGIN.server) && await readOfficialPlugin(claude, ctx.checkout);
+      const names = trustedServers(here, homeKnown, details, { plugin });
       if (names.length === 0) throw startError("tangence_mcp_missing");
       const first = run.kind !== "continue";
       const sessionId = first ? uuidv5(run.id) : resumeSessionId(run);

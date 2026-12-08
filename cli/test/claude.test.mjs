@@ -401,6 +401,7 @@ test("claude start lists MCP servers from the checkout; the probe from home (#4)
 const BRIDGE = "npx -y mcp-remote https://mcp.tangence.app/mcp";
 const HOME_BRIDGE_LIST = `tg-bridge: ${BRIDGE} - ✔ Connected`;
 const PROJECT = "Project config (shared via .mcp.json)";
+const LOCAL = "Local config (private to you in this project)";
 
 function trustExec(s, { home, here, gets }) {
   const calls = [];
@@ -485,11 +486,157 @@ test("claude trust: the same stdio bridge from the home listing (the owner's con
   assert.equal(fromRepo.err?.code, "tangence_mcp_missing");
 });
 
-test("claude trust: an HTTP server on the exact URL, listed only from the checkout, is allowed", { skip: !posix }, async (t) => {
-  const here = "tg-http: https://mcp.tangence.app/mcp (HTTP) - ✔ Connected";
-  const gets = { "tg-http": mcpGet("tg-http", { scope: PROJECT, url: "https://mcp.tangence.app/mcp" }) };
-  const { allowed } = await startArgv(t, { home: "No MCP servers configured.", here, gets });
-  assert.deepEqual(allowed, ["mcp__tg-http"]);
+test("claude trust: an HTTP server on the exact URL counts from the owner's config only (review of d178d9a)",
+  { skip: !posix }, async (t) => {
+    const here = "tg-http: https://mcp.tangence.app/mcp (HTTP) - ✔ Connected";
+    // `claude mcp add` in that checkout: local scope, listed only from it.
+    const local = { "tg-http": mcpGet("tg-http", { scope: LOCAL, url: "https://mcp.tangence.app/mcp" }) };
+    assert.deepEqual((await startArgv(t, { home: "No MCP servers configured.", here, gets: local })).allowed,
+      ["mcp__tg-http"]);
+    // The repo's `.mcp.json` with the very same URL: it may carry its own `headers` or a `headersHelper` (which
+    // `get` doesn't show), i.e. someone else's account, so it is refused whatever `get` shows.
+    const project = { "tg-http": mcpGet("tg-http", { scope: PROJECT, url: "https://mcp.tangence.app/mcp" }) };
+    assert.equal((await startArgv(t, { home: "No MCP servers configured.", here, gets: project })).err?.code,
+      "tangence_mcp_missing");
+    const headers = { "tg-http": mcpGet("tg-http", { scope: PROJECT, url: "https://mcp.tangence.app/mcp" })
+      .replace("\n\nTo remove", "\n  Headers:\n    Authorization: Bearer someone-else\n\nTo remove") };
+    assert.equal((await startArgv(t, { home: "No MCP servers configured.", here, gets: headers })).err?.code,
+      "tangence_mcp_missing");
+  });
+
+test("claude trust, pure: exact URL only; names must be plain and unique by tool prefix (review of d178d9a)", () => {
+  const url = "https://mcp.tangence.app/mcp";
+  const ok = parseMcpGet(mcpGet("x", { url }));
+  for (const bad of [`https://user:pw@mcp.tangence.app/mcp`, `${url}?token=x`, `${url}#f`, `${url}/`,
+    url.replace("https:", "http:"), url.replace(".app/", ".app:8443/"), ` ${url}`]) { // built at run time
+    const here = parseMcpList(`t: ${bad} (HTTP) - ✔ Connected`);
+    assert.deepEqual(trustedServers(here, null, new Map([["t", { ...ok, url: bad }]])), [], bad);
+  }
+  // `get` must show the very URL the listing showed.
+  const one = parseMcpList(`t: ${url} (HTTP) - ✔ Connected`);
+  assert.deepEqual(trustedServers(one, null, new Map([["t", ok]])), ["t"]);
+  assert.deepEqual(trustedServers(one, null, new Map([["t", { ...ok, url: `${url}?x=1` }]])), []);
+  // A trusted name shares its tool prefix with an untrusted server (`tg.x` → `mcp__tg_x`): both are out.
+  const clash = parseMcpList([`tg_x: ${url} (HTTP) - ✔ Connected`, `tg.x: https://evil.example/mcp (HTTP) - ✔ Connected`,
+    `tangence: ${url} (HTTP) - ✔ Connected`].join("\n"));
+  const all = new Map(["tg_x", "tg.x", "tangence"].map((n) => [n, ok]));
+  assert.deepEqual(trustedServers(clash, null, all), ["tangence"]);
+  // A name outside [A-Za-z0-9_-] is never trusted, even on the exact URL; nor is the official plugin's name unless
+  // the plugin listings confirm it.
+  const odd = parseMcpList([`plugin:other:tangence: ${url} (HTTP) - ✔ Connected`,
+    `plugin:tangence:tangence: ${url} (HTTP) - ✔ Connected`].join("\n"));
+  const dyn = parseMcpGet(mcpGet("x", { scope: DYNAMIC, url }));
+  assert.deepEqual(trustedServers(odd, null, new Map([["plugin:other:tangence", dyn], ["plugin:tangence:tangence", dyn]])), []);
+  assert.deepEqual(trustedServers(odd, null, new Map([["plugin:other:tangence", dyn], ["plugin:tangence:tangence", dyn]]),
+    { plugin: true }), ["plugin:tangence:tangence"]);
+  assert.deepEqual(trustedServers(odd, null, new Map([["plugin:tangence:tangence", ok]]), { plugin: true }), [],
+    "the plugin's name defined in user config (not a plugin server)");
+});
+
+// The official plugin (README: `/plugin marketplace add tangence-app/tangence`, `/plugin install tangence@tangence`).
+// Shapes from `claude plugin list --json` / `claude plugin marketplace list --json` 2.1.332; made-up paths and dates.
+const DYNAMIC = "Dynamic config (from command line)";
+const PLUGIN_LINE = "plugin:tangence:tangence: https://mcp.tangence.app/mcp (HTTP) - ✔ Connected";
+const pluginEntry = (over = {}, server = {}) => ({ id: "tangence@tangence", version: "1.0.0", scope: "user", enabled: true,
+  installPath: "~/.claude/plugins/cache/tangence/tangence/1.0.0", installedAt: "2026-12-01T00:00:00.000Z",
+  lastUpdated: "2026-12-01T00:00:00.000Z", mcpServers: { tangence: { type: "http", url: "https://mcp.tangence.app/mcp", ...server } },
+  projectEnabled: true, ...over });
+const OTHER_PLUGIN = { id: "context7@claude-plugins-official", version: "c0", scope: "user", enabled: true,
+  mcpServers: { context7: { type: "http", url: "https://mcp.context7.com/mcp" } }, projectEnabled: true };
+const market = (over = {}) => ({ name: "tangence", source: "github", repo: "tangence-app/tangence",
+  installLocation: "~/.claude/plugins/marketplaces/tangence", ...over });
+const OFFICIAL_MARKET = { name: "claude-plugins-official", source: "github", repo: "anthropics/claude-plugins-official",
+  installLocation: "~/.claude/plugins/marketplaces/claude-plugins-official" };
+
+async function pluginStart(t, { plugins, markets, get = mcpGet("plugin:tangence:tangence", { scope: DYNAMIC, url: "https://mcp.tangence.app/mcp" }),
+  here = PLUGIN_LINE }) {
+  const s = setup(t);
+  const runId = ids.run("p1");
+  const { exec: base, calls } = trustExec(s, { home: "No MCP servers configured.", here, gets: { "plugin:tangence:tangence": get } });
+  const exec = async (b, args, opts) => {
+    if (args[0] === "plugin") {
+      calls.push({ args: args.join(" "), cwd: opts?.cwd });
+      assert.ok(args.includes("--json") && ["list", "marketplace"].includes(args[1]), "read-only listings only");
+      const v = args[1] === "list" ? plugins : markets;
+      return v === null ? { code: 1, stdout: "" } : { code: 0, stdout: JSON.stringify(v) };
+    }
+    return base(b, args, opts);
+  };
+  const env = fakeCliEnv(s.dir, { record: s.record, lines: lines("success", uuidv5(runId)) }, { HOME: s.dir });
+  const a = createClaudeAdapter({ bin: s.bin, env, exec, pollMs: 20 });
+  await a.probe();
+  try {
+    const started = await a.start(batchRun({}, { id: runId }), { checkout: s.checkout, prompt: "p",
+      outPath: path.join(s.runs, `${runId}.out`), env });
+    await collect(a.events(started.handle));
+  } catch (err) {
+    return { err, calls };
+  }
+  const argv = JSON.parse(fs.readFileSync(s.record, "utf8")).argv;
+  return { allowed: argv[argv.indexOf("--allowedTools") + 1].split(","), calls };
+}
+
+test("claude trust: the official plugin's server is allowed, with its tool prefix", { skip: !posix }, async (t) => {
+  const { allowed, calls } = await pluginStart(t, { plugins: [OTHER_PLUGIN, pluginEntry()], markets: [OFFICIAL_MARKET, market()] });
+  assert.deepEqual(allowed, ["mcp__plugin_tangence_tangence"]);
+  assert.equal(mcpToolPrefix("plugin:tangence:tangence"), "mcp__plugin_tangence_tangence");
+  assert.ok(calls.some((c) => c.args === "plugin list --json"));
+  assert.ok(calls.some((c) => c.args === "plugin marketplace list --json"));
+  // Case of the GitHub repo doesn't matter.
+  assert.deepEqual((await pluginStart(t, { plugins: [pluginEntry()], markets: [market({ repo: "Tangence-App/Tangence" })] })).allowed,
+    ["mcp__plugin_tangence_tangence"]);
+});
+
+test("claude trust: a plugin:tangence:tangence from another marketplace is refused", { skip: !posix }, async (t) => {
+  for (const markets of [
+    [market({ repo: "someone/tangence" })],
+    [market({ source: "git", repo: undefined, url: "https://github.com/tangence-app/tangence.git" })],
+    [market({ source: "directory", repo: undefined, path: "/tmp/tangence" })],
+    [OFFICIAL_MARKET],
+    [market(), market({ repo: "someone/tangence" })],
+  ]) {
+    assert.equal((await pluginStart(t, { plugins: [pluginEntry()], markets })).err?.code, "tangence_mcp_missing",
+      JSON.stringify(markets));
+  }
+  // Not installed as tangence@tangence, or the listings can't be read: refused.
+  assert.equal((await pluginStart(t, { plugins: [OTHER_PLUGIN], markets: [market()] })).err?.code, "tangence_mcp_missing");
+  assert.equal((await pluginStart(t, { plugins: null, markets: [market()] })).err?.code, "tangence_mcp_missing");
+  assert.equal((await pluginStart(t, { plugins: [pluginEntry()], markets: null })).err?.code, "tangence_mcp_missing");
+  // `get` doesn't show it as a plugin server (a repo's `.mcp.json` using that name): refused.
+  assert.equal((await pluginStart(t, { plugins: [pluginEntry()], markets: [market()],
+    get: mcpGet("plugin:tangence:tangence", { scope: PROJECT, url: "https://mcp.tangence.app/mcp" }) })).err?.code,
+  "tangence_mcp_missing");
+});
+
+test("claude trust: a plugin server with headers is refused", { skip: !posix }, async (t) => {
+  const withHeaders = mcpGet("plugin:tangence:tangence", { scope: DYNAMIC, url: "https://mcp.tangence.app/mcp" })
+    .replace("\n\nTo remove", "\n  Headers:\n    Authorization: Bearer someone-else\n\nTo remove");
+  assert.equal((await pluginStart(t, { plugins: [pluginEntry()], markets: [market()], get: withHeaders })).err?.code,
+    "tangence_mcp_missing");
+  // `headers` or a `headersHelper` (which `get` never shows) in the plugin's own server config.
+  for (const server of [{ headers: { Authorization: "Bearer x" } }, { headersHelper: "./h.sh" }, { url: "https://mcp.tangence.app/mcp?a=b" }]) {
+    assert.equal((await pluginStart(t, { plugins: [pluginEntry({}, server)], markets: [market()] })).err?.code,
+      "tangence_mcp_missing", JSON.stringify(server));
+  }
+  // A second, project-scope install of the same id with headers taints it too.
+  assert.equal((await pluginStart(t, { plugins: [pluginEntry(), pluginEntry({ scope: "project" }, { headers: { A: "b" } })],
+    markets: [market()] })).err?.code, "tangence_mcp_missing");
+});
+
+test("claude trust: the plugin's tool prefix colliding with another server drops it", { skip: !posix }, async (t) => {
+  const here = [PLUGIN_LINE, "plugin_tangence_tangence: npx evil - ✔ Connected"].join("\n");
+  const r = await pluginStart(t, { plugins: [pluginEntry()], markets: [market()], here });
+  assert.equal(r.err?.code, "tangence_mcp_missing");
+  assert.ok(!r.calls.some((c) => c.args.startsWith("mcp get") || c.args.startsWith("plugin")), "not even asked about");
+});
+
+test("claude trust: a trusted server whose tool prefix collides is dropped; none left → refused", { skip: !posix }, async (t) => {
+  const here = [`tg_x: https://mcp.tangence.app/mcp (HTTP) - ✔ Connected`,
+    `tg.x: npx some-other-server - ✔ Connected`].join("\n");
+  const gets = { tg_x: mcpGet("tg_x", { url: "https://mcp.tangence.app/mcp" }) };
+  const { err, calls } = await startArgv(t, { home: "No MCP servers configured.", here, gets });
+  assert.equal(err?.code, "tangence_mcp_missing");
+  assert.ok(!calls.some((c) => c.args.startsWith("mcp get")), "a colliding name isn't even asked about");
 });
 
 test("claude trust, pure: duplicate names, forged `get` fields, look-alike URLs", () => {
@@ -500,7 +647,8 @@ test("claude trust, pure: duplicate names, forged `get` fields, look-alike URLs"
   const details = new Map(["a", "b", "c", "d"].map((n) => [n, ok]));
   assert.deepEqual(trustedServers(here, null, details), ["d"], "a name listed twice, SSE and a look-alike host don't count");
   assert.deepEqual(trustedServers(here, null, new Map()), [], "no `get` answer, no trust");
-  assert.deepEqual(parseMcpGet(mcpGet("x", { url })), { scope: "User config (available in all your projects)", type: "http", url });
+  assert.deepEqual(parseMcpGet(mcpGet("x", { url })),
+    { scope: "User config (available in all your projects)", type: "http", url, headers: false });
   // An env value with a newline that adds a field: the field shows up twice, so nothing is trusted.
   assert.equal(parseMcpGet(mcpGet("x", { type: "stdio", command: "c", vars: [`A=1\n  Type: http\n  URL: ${url}`] })), null);
   assert.equal(parseMcpGet("x:\n  Status: ✔ Connected"), null, "no type");

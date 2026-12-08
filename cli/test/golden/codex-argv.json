@@ -310,8 +310,6 @@
     "RUNS/run.last",
     "-c",
     "mcp_servers.tangence.default_tools_approval_mode=\"approve\"",
-    "-c",
-    "mcp_servers.plugin:tg/remote.default_tools_approval_mode=\"approve\"",
     "-"
   ]
 }

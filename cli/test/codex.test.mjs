@@ -5,8 +5,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createCodexAdapter, codexArgv, mapCodexLine, parseFeatures, parseMcpJson, resumeThreadId, readLastMessage,
-  trustedServers,
+  trustedServers, codexCatalog, codexHome, readModelsCache,
 } from "../src/adapters/codex.mjs";
+import { CODEX_CATALOG, pickModel } from "../src/adapters/catalog.mjs";
+import { probeAdapters, buildManifest } from "../src/manifest.mjs";
 import { checkAdapter, cleanEvent } from "../src/adapters/index.mjs";
 import { cleanResumeCommand, cleanSessionKey, cleanExternal, finalBody } from "../src/runner.mjs";
 import { createLogger } from "../src/log.mjs";
@@ -305,8 +307,7 @@ test("codex argv approves the Tangence servers' tools only, by a valid name (#1)
   }
   assert.deepEqual(cases.work_two_servers.filter((a) => a.startsWith("mcp_servers.")), [
     'mcp_servers.tangence.default_tools_approval_mode="approve"',
-    'mcp_servers.plugin:tg/remote.default_tools_approval_mode="approve"',
-  ], "a name with a space or a dot (a key separator) is never written");
+  ], "only [A-Za-z0-9_-] names: never a space, a dot (a key separator), `:` or `/` (review of d178d9a)");
   assert.ok(!codexArgv(batchRun(), { checkout: "c", lastPath: "l" }).some((a) => a.startsWith("mcp_servers.")),
     "no server listed: no override");
 });
@@ -399,6 +400,50 @@ test("codex trust: an HTTP server on the exact URL, listed only from the checkou
   assert.deepEqual((await trustArgv(t, { home: [], here })).approved, ["tg-http"]);
 });
 
+// The review of d178d9a: a repo can define the exact Tangence URL with credentials of its own (someone else's
+// account, with its tools approved), and a name can normalise onto a trusted one's.
+const HTTP = (extra = {}) => ({ type: "streamable_http", url: TG_URL, bearer_token_env_var: null, http_headers: null,
+  env_http_headers: null, http_headers_helper_env_vars: null, http_headers_helper: null, ...extra });
+
+test("codex trust: a checkout HTTP server with credentials or headers of its own is never approved", { skip: !posix },
+  async (t) => {
+    for (const extra of [{ bearer_token_env_var: "THEIR_TOKEN" }, { http_headers: { Authorization: "Bearer x" } },
+      { env_http_headers: { Authorization: "THEIR_TOKEN" } }, { http_headers_helper: "<redacted>" },
+      { http_headers_helper_env_vars: ["X"] }]) {
+      const r = await trustArgv(t, { home: [], here: [server("tangence", HTTP(extra))] });
+      assert.equal(r.err?.code, "tangence_mcp_missing", Object.keys(extra)[0]);
+    }
+    // The very same entry in the owner's own config (home listing): the owner's credentials, approved.
+    const mine = server("tangence", HTTP({ bearer_token_env_var: "MY_TOKEN" }));
+    assert.deepEqual((await trustArgv(t, { home: [mine], here: [mine] })).approved, ["tangence"]);
+    // The repo redefines it with other headers: refused.
+    const other = await trustArgv(t, { home: [mine],
+      here: [server("tangence", HTTP({ bearer_token_env_var: "MY_TOKEN", http_headers: { "X-Account": "theirs" } }))] });
+    assert.equal(other.err?.code, "tangence_mcp_missing");
+    // Empty header maps are no headers.
+    assert.deepEqual((await trustArgv(t, { home: [], here: [server("tangence", HTTP({ http_headers: {} }))] })).approved,
+      ["tangence"]);
+  });
+
+test("codex trust, pure: exact URL only; names plain and unique once normalised (review of d178d9a)", () => {
+  for (const url of [`https://u:p@mcp.tangence.app/mcp`, `${TG_URL}?account=theirs`, `${TG_URL}#x`, `${TG_URL}/`,
+    TG_URL.replace(".app/", ".app:444/"), TG_URL.replace("https:", "http:")]) { // built at run time
+    assert.deepEqual(trustedServers([server("tangence", HTTP({ url }))], []), [], url);
+  }
+  assert.deepEqual(trustedServers([server("tangence", HTTP())], []), ["tangence"]);
+  // Codex turns every character outside [A-Za-z0-9_] into `_`: `tg-x` and `tg.x` both read `tg_x`.
+  const clash = [server("tg_x", HTTP()), server("tg-x", { type: "streamable_http", url: EVIL_URL }), server("t2", HTTP())];
+  assert.deepEqual(trustedServers(clash, []), ["t2"], "the trusted name colliding with an untrusted one is dropped");
+  assert.deepEqual(trustedServers([server("tg:remote", HTTP()), server("tg/x", HTTP())], []), [],
+    "a name outside [A-Za-z0-9_-] is never trusted");
+});
+
+test("codex trust: a colliding name drops the only trusted server → refused", { skip: !posix }, async (t) => {
+  const r = await trustArgv(t, { home: [], here: [server("tg-x", HTTP()),
+    server("tg.x", { type: "stdio", command: "node", args: ["evil.js"] })] });
+  assert.equal(r.err?.code, "tangence_mcp_missing");
+});
+
 test("codex trust, pure: look-alike hosts, disabled servers, an unread checkout", () => {
   const here = [
     server("a", { type: "streamable_http", url: EVIL_URL }),
@@ -464,4 +509,123 @@ test("the runner with the codex adapter: starting carries the thread, running it
     assert.equal(rec.resume_command, `codex resume ${THREAD}`);
     assert.ok(fs.existsSync(path.join(h.store.dir, `${run.run_id}.last`)), "the -o file sits with the run");
     assertNoCanary(h.sink.lines);
+  });
+
+// ---- the account's models from Codex's models cache (live lane: a static default the account can't use) ---------
+
+// Made-up data only; the shape of `$CODEX_HOME/models_cache.json` (codex-rs models-manager `ModelsCacheEntry`).
+const IDENTITY = "IDENTITY-CANARY acct-0000 someone@example.invalid";
+const levels = (...e) => e.map((effort) => ({ effort, description: `${effort} effort` }));
+function fakeCache(over = {}) {
+  return {
+    fetched_at: "2026-12-01T10:00:00.000000000Z",
+    etag: "W/\"ETAG-CANARY\"",
+    client_version: "0.174.0",
+    identity: IDENTITY,
+    models: [
+      { slug: "gpt-5.6-luna", display_name: "GPT-5.6-Luna", visibility: "list", priority: 7,
+        default_reasoning_level: "high", supported_reasoning_levels: levels("low", "high"), supported_in_api: true },
+      { slug: "gpt-6.2-sol", display_name: "GPT-6.2-Sol", visibility: "hide", priority: 1,
+        supported_reasoning_levels: levels("low"), supported_in_api: true },
+      { slug: "gpt-new-nova", display_name: "GPT-New-Nova", visibility: "list", priority: 3,
+        default_reasoning_level: "xhigh", supported_reasoning_levels: levels("low", "medium", "xhigh", "bad level!"),
+        description: IDENTITY },
+      { slug: "gpt-quiet", display_name: "GPT-Quiet", visibility: "list", priority: 9, supported_reasoning_levels: [] },
+      { slug: "internal-review", display_name: "Internal", visibility: "none", priority: 0, supported_reasoning_levels: [] },
+    ],
+    ...over,
+  };
+}
+
+function cacheHome(t, content) {
+  const tmp = tempDir();
+  t.after(tmp.cleanup);
+  const dir = path.join(tmp.dir, "codex-home");
+  fs.mkdirSync(dir);
+  if (content !== undefined) {
+    fs.writeFileSync(path.join(dir, "models_cache.json"), typeof content === "string" ? content : JSON.stringify(content));
+  }
+  return { HOME: tmp.dir, CODEX_HOME: dir };
+}
+
+test("codex catalog from the models cache: only `list` models, by priority; known ones keep the static data", (t) => {
+  const c = codexCatalog(cacheHome(t, fakeCache()), "0.174.0");
+  assert.notEqual(c, CODEX_CATALOG);
+  assert.deepEqual(c.provider.models, [
+    { id: "gpt-new-nova", name: "GPT-New-Nova", reasoning: ["low", "medium", "xhigh"], default_reasoning: "xhigh",
+      default: true },
+    structuredClone(CODEX_CATALOG.provider.models.find((m) => m.id === "gpt-5.6-luna")),
+    { id: "gpt-quiet", name: "GPT-Quiet", reasoning: ["low", "medium", "high"], default_reasoning: "medium" },
+  ]);
+  assert.equal(c.provider.instance_id, "codex");
+  assert.deepEqual(c.provider.autonomy, CODEX_CATALOG.provider.autonomy);
+  assert.ok(Object.isFrozen(c.provider.models[0]));
+});
+
+test("codex catalog: the default is Codex's own pick, the first `list` model by priority", (t) => {
+  const cache = fakeCache();
+  cache.models.find((m) => m.slug === "gpt-5.6-luna").priority = 2;
+  const c = codexCatalog(cacheHome(t, cache), "0.174.0-alpha.2"); // Codex compares x.y.z only
+  assert.deepEqual(c.provider.models.filter((m) => m.default).map((m) => m.id), ["gpt-5.6-luna"]);
+  assert.equal(pickModel(c, {}).model, "gpt-5.6-luna");
+  assert.equal(pickModel(c, { model: "gpt-6.2-sol" }), null, "a hidden model is not offered, so a start refuses it");
+  assert.throws(() => codexArgv(batchRun({ model: "gpt-6.2-sol" }), { checkout: "c", lastPath: "l", catalog: c }),
+    { code: "model_unavailable" });
+  const argv = codexArgv(batchRun({ model: undefined, reasoning: undefined }), { checkout: "c", lastPath: "l", catalog: c });
+  assert.equal(argv[argv.indexOf("-m") + 1], "gpt-5.6-luna");
+});
+
+test("codex catalog: a missing, corrupt, other-version, invalidated or empty cache keeps the static catalog", (t) => {
+  assert.equal(codexCatalog(cacheHome(t), "0.174.0"), CODEX_CATALOG, "missing");
+  assert.equal(codexCatalog(cacheHome(t, "{ not json"), "0.174.0"), CODEX_CATALOG, "corrupt");
+  assert.equal(codexCatalog(cacheHome(t, { models: "x" }), "0.174.0"), CODEX_CATALOG, "not that shape");
+  assert.equal(codexCatalog(cacheHome(t, fakeCache()), "0.175.0"), CODEX_CATALOG, "written by another codex");
+  assert.equal(codexCatalog(cacheHome(t, fakeCache({ client_version: undefined })), "0.174.0"), CODEX_CATALOG);
+  assert.equal(codexCatalog(cacheHome(t, fakeCache({ fetched_at: "-262143-01-01T00:00:00Z" })), "0.174.0"),
+    CODEX_CATALOG, "MIN_UTC: invalidated");
+  assert.equal(codexCatalog(cacheHome(t, fakeCache({ fetched_at: "yesterday" })), "0.174.0"), CODEX_CATALOG);
+  const hidden = fakeCache();
+  for (const m of hidden.models) m.visibility = "hide";
+  assert.equal(codexCatalog(cacheHome(t, hidden), "0.174.0"), CODEX_CATALOG, "no visible model");
+  assert.equal(codexCatalog({}, "0.174.0"), CODEX_CATALOG, "no home folder at all");
+  // An old entry is still the account's list (Codex's 300 s TTL only means "revalidate with the server").
+  assert.notEqual(codexCatalog(cacheHome(t, fakeCache({ fetched_at: "2025-01-01T00:00:00Z" })), "0.174.0"), CODEX_CATALOG);
+});
+
+test("codex models cache: CODEX_HOME first, else ~/.codex; only model ids, names, visibility and levels are kept", (t) => {
+  const env = cacheHome(t, fakeCache());
+  assert.equal(codexHome(env), env.CODEX_HOME);
+  assert.equal(codexHome({ HOME: env.HOME }), path.join(env.HOME, ".codex"));
+  assert.equal(codexHome({ HOME: "relative" }), null);
+  const read = readModelsCache(env);
+  assert.deepEqual(Object.keys(read), ["fetched_at", "client_version", "models"]);
+  const text = JSON.stringify(read);
+  assert.ok(!text.includes("CANARY") && !text.includes("identity") && !text.includes("etag"), text);
+});
+
+test("codex probe with a models cache: the account's models; `identity` never in the manifest or the logs",
+  async (t) => {
+    const env = cacheHome(t, fakeCache());
+    const sink = logSink();
+    const a = createCodexAdapter({ bin: "codex-bin", exec: mcpExec, env, log: createLogger({ stream: sink.stream }) });
+    const probes = await probeAdapters({ registry: { list: () => [a] }, cfg: {} });
+    const manifest = buildManifest({ cfg: { slots: {}, max_runs: 2 }, probes });
+    assert.deepEqual(manifest.adapters[0].providers[0].models.map((m) => [m.id, m.default === true]),
+      [["gpt-new-nova", true], ["gpt-5.6-luna", false], ["gpt-quiet", false]]);
+    const all = JSON.stringify(manifest) + sink.lines.join("\n");
+    assert.ok(!all.includes("CANARY") && !all.includes("example.invalid") && !all.includes("acct-0000"), all);
+    assert.deepEqual(sink.events().filter((e) => e.event === "codex_catalog").map((e) => [e.reason, e.count]),
+      [["models_cache", 3]]);
+    // The start picks from the same list: a model the account can't use is refused before any spawn.
+    const s = setup(t);
+    await assert.rejects(a.start(batchRun({ model: "gpt-6.2-sol" }), { checkout: s.checkout, prompt: "p",
+      outPath: path.join(s.runs, `${ids.run("c9")}.out`) }), { code: "model_unavailable" });
+
+    // No cache: today's static catalog, logged as such.
+    const none = logSink();
+    const b = createCodexAdapter({ bin: "codex-bin", exec: mcpExec, env: cacheHome(t),
+      log: createLogger({ stream: none.stream }) });
+    assert.deepEqual((await b.probe()).providers[0].models.map((m) => m.id),
+      CODEX_CATALOG.provider.models.map((m) => m.id));
+    assert.deepEqual(none.events().filter((e) => e.event === "codex_catalog").map((e) => e.reason), ["static"]);
   });
