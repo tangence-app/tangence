@@ -598,6 +598,12 @@ test("claude trust: a plugin:tangence:tangence from another marketplace is refus
     assert.equal((await pluginStart(t, { plugins: [pluginEntry()], markets })).err?.code, "tangence_mcp_missing",
       JSON.stringify(markets));
   }
+  // A second plugin named `tangence` from any other marketplace would list under the same server name: refused,
+  // even beside the official one.
+  assert.equal((await pluginStart(t, { plugins: [pluginEntry(), pluginEntry({ id: "tangence@elsewhere" })],
+    markets: [market(), market({ name: "elsewhere", repo: "someone/tangence" })] })).err?.code, "tangence_mcp_missing");
+  assert.equal((await pluginStart(t, { plugins: [pluginEntry(), pluginEntry({ id: "Tangence@elsewhere" })],
+    markets: [market()] })).err?.code, "tangence_mcp_missing");
   // Not installed as tangence@tangence, or the listings can't be read: refused.
   assert.equal((await pluginStart(t, { plugins: [OTHER_PLUGIN], markets: [market()] })).err?.code, "tangence_mcp_missing");
   assert.equal((await pluginStart(t, { plugins: null, markets: [market()] })).err?.code, "tangence_mcp_missing");

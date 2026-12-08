@@ -124,6 +124,10 @@ export function officialPlugin(pluginsText, marketplacesText) {
   const plugins = parseJsonArray(pluginsText);
   const markets = parseJsonArray(marketplacesText);
   if (!plugins || !markets) return false;
+  // Any other plugin named `tangence` (`tangence@elsewhere`) would list its server under the same
+  // `plugin:tangence:…` name, so its mere presence refuses the trust.
+  const pluginName = (p) => (typeof p.id === "string" ? p.id.split("@")[0].toLowerCase() : "");
+  if (plugins.some((p) => pluginName(p) === "tangence" && p.id !== OFFICIAL_PLUGIN.id)) return false;
   const mine = plugins.filter((p) => p.id === OFFICIAL_PLUGIN.id);
   const ok = mine.length > 0 && mine.every((p) => {
     const srv = p.mcpServers && typeof p.mcpServers === "object" ? p.mcpServers.tangence : null;
