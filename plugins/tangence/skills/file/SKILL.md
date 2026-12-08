@@ -37,8 +37,10 @@ the user asked.
 
 - **One task a fresh agent can act on.** Title: imperative and self-contained, about 80 characters at most.
   Doc (the task's `description`): `Why:` (what you saw, why it matters) · `What:` (the steps, exact commands, the plan file and
-  section) · `Done when:` (the check that proves it) · a checklist (`- [ ] …`, a line per step). `files`: the
-  repo-relative paths; a plan, PR or doc goes in `links`.
+  section) · `Done when:` (the check that proves it) · a checklist (`- [ ] …`, a line per step). In the text, name
+  another task as `[Title](<url>)` with its returned `url`, and a repo file as `@[File: path]`: Tangence relates the
+  task and links the file, and shows both as pills. `files`: the repo-relative paths; a plan, PR or doc goes in
+  `links`.
 - **File it under the work.** `discovered_from`: the task you were working on, when there is one. `parent_id`: when
   the new task is part of a bigger one. `related_to`: other tasks of the project it relates to (the link shows on
   both).
