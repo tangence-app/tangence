@@ -609,11 +609,14 @@ export function createRunner({
         }
       }
     }
-    if (ours) {
+    if (ours && rec.pid_started != null) {
       // Our agent is alive but can't be followed (its adapter is gone, or reattach failed): stop it rather than
-      // leave it working while the run is reported as ended.
+      // leave it working while the run is reported as ended. Only with a matching start time: without one, the pid
+      // may have been reused by an unrelated process, so it is never signalled.
       signalAgent(rec.pid, "SIGTERM");
       log.event("run_unadoptable_stopped", { run_id: rec.run_id, adapter: rec.adapter });
+    } else if (ours) {
+      log.event("run_unadoptable_unverified", { run_id: rec.run_id, adapter: rec.adapter });
     }
     let ev = null;
     if (adapter && (rec.pid || rec.external)) {

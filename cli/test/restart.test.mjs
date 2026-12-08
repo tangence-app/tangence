@@ -243,6 +243,19 @@ test("a reused pid is logged and never signalled (#6)", { skip: !linux }, async 
   assert.ok(h.sink.events().some((e) => e.event === "run_pid_reused" && e.run_id === runId));
 });
 
+test("a live pid with no recorded start time is never signalled: it may be reused", { skip: !linux }, async (t) => {
+  const runId = ids.run("e9");
+  const h = harness(t, { eventRoutes: { [runId]: [{ status: 200, body: {} }] } });
+  const signals = [];
+  writeRecord(h.store, { run_id: runId, pid: process.pid, pid_started: null, external: { session_id: "z" } });
+  const r = h.make({ registry: createRegistry([]), signalAgent: (pid, sig) => { signals.push([pid, sig]); return true; } });
+  t.after(() => r.stop());
+  await r.start();
+  await r.idle();
+  assert.deepEqual(signals, []);
+  assert.ok(h.sink.events().some((e) => e.event === "run_unadoptable_unverified" && e.run_id === runId));
+});
+
 test("macOS start time is read in the C locale, so a terminal's locale and the service's agree (#6)", () => {
   const calls = [];
   const execFile = (cmd, args, opts) => { calls.push({ cmd, args, opts }); return "Tue Dec  8 10:00:00 2026\n"; };
