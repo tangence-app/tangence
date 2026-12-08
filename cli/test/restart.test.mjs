@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { createRunsStore, pidStartTime, sameProcess, RETENTION_MS } from "../src/runs-store.mjs";
 import { isAlive } from "../src/spawn.mjs";
@@ -262,4 +263,18 @@ test("macOS start time is read in the C locale, so a terminal's locale and the s
   assert.equal(pidStartTime(4242, { platform: "darwin", execFile }), "Tue Dec  8 10:00:00 2026");
   assert.deepEqual(calls[0].args, ["-o", "lstart=", "-p", "4242"]);
   assert.equal(calls[0].opts.env.LC_ALL, "C");
+});
+
+test("a run's .last file (Codex's last message) is pruned with its run", (t) => {
+  const { dir, cleanup } = tempDir();
+  t.after(cleanup);
+  const store = createRunsStore({ dir, now: () => Date.now() });
+  const id = ids.run("e4");
+  store.create({ run_id: id, final: true });
+  const last = path.join(dir, `${id}.last`);
+  fs.writeFileSync(last, "plan\n");
+  const past = new Date(Date.now() - RETENTION_MS - 60_000);
+  for (const f of [store.file(id), last]) fs.utimesSync(f, past, past);
+  assert.equal(store.prune(), 2);
+  assert.deepEqual(fs.readdirSync(dir), []);
 });

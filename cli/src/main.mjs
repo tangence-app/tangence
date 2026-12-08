@@ -26,10 +26,13 @@ import {
 export const VERSION = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 /**
- * Adapter modules loaded by `connect` and `doctor`: [kind, module path, factory name]. 05 adds t3_code,
- * claude_code and codex here; each factory takes `{log, home, env}`.
+ * Adapter modules loaded by `connect` and `doctor`: [kind, module path, factory name]; each factory takes
+ * `{log, home, env}` and starts nothing until it is probed. (t3_code comes with the T3 Code adapter.)
  */
-export const ADAPTER_MODULES = [];
+export const ADAPTER_MODULES = Object.freeze([
+  ["claude_code", "./adapters/claude.mjs", "createClaudeAdapter"],
+  ["codex", "./adapters/codex.mjs", "createCodexAdapter"],
+]);
 
 export const USAGE = `tangence ${VERSION}: connect this computer to Tangence and run the work you send from the app or your phone.
 

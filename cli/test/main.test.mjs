@@ -162,16 +162,21 @@ test("connect without a pairing: a message, exit 0 under the service manager, 1 
 });
 
 test("defaultRegistry: the fake adapter only under TANGENCE_FAKE_ADAPTER and a loopback relay (#12)", async () => {
-  assert.deepEqual((await defaultRegistry({ env: {}, relayUrl: LANE_RELAY })).kinds(), []);
-  assert.deepEqual((await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "codex" }, relayUrl: LANE_RELAY })).kinds(), ["codex"]);
-  assert.deepEqual((await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "rm -rf" }, relayUrl: LANE_RELAY })).kinds(), []);
+  const real = ["claude_code", "codex"];
+  assert.deepEqual((await defaultRegistry({ env: {}, relayUrl: LANE_RELAY })).kinds(), real);
+  const swapped = await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "codex" }, relayUrl: LANE_RELAY });
+  assert.deepEqual(swapped.kinds(), real);
+  assert.equal((await swapped.get("codex").probe()).version, "0.0.0-fake", "the fake replaces the real codex adapter");
+  assert.deepEqual((await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "rm -rf" }, relayUrl: LANE_RELAY })).kinds(), real);
   for (const relayUrl of ["http://localhost:8787", "http://[::1]:8787", "ws://127.0.0.1/ws"]) {
-    assert.deepEqual((await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "fake" }, relayUrl })).kinds(), ["fake"], relayUrl);
+    assert.deepEqual((await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "fake" }, relayUrl })).kinds(), [...real, "fake"], relayUrl);
   }
   const sink = logSink();
   const log = (await import("../src/log.mjs")).createLogger({ stream: sink.stream });
   for (const relayUrl of [RELAY, "https://127.0.0.1.example.com", null]) {
-    assert.deepEqual((await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "claude_code" }, relayUrl, log })).kinds(), [], String(relayUrl));
+    const reg = await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "claude_code" }, relayUrl, log });
+    assert.deepEqual(reg.kinds(), real, String(relayUrl));
+    assert.equal((await reg.get("claude_code").probe()).available, false, "the real adapter (no claude on an empty PATH)");
   }
   assert.deepEqual(sink.events().map((e) => [e.event, e.code]), Array(3).fill(["fake_adapter_ignored", "relay_not_loopback"]));
   assert.equal(isLoopbackUrl("https://relay.tangence.app"), false);

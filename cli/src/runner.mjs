@@ -315,6 +315,8 @@ export function createRunner({
     if (Number.isInteger(ev.offset)) patch.offset = ev.offset;
     const sessionKey = cleanSessionKey(ev.session_key);
     if (sessionKey) patch.session_key = sessionKey;
+    const resumeCommand = cleanResumeCommand(ev.resume_command);
+    if (resumeCommand) patch.resume_command = resumeCommand;
     const external = cleanExternal(ev.external);
     if (external) patch.external = { ...(entry.record.external ?? {}), ...external };
     const key = `${ev.status}|${ev.detail_code ?? ""}`;

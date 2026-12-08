@@ -1,0 +1,367 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  createClaudeAdapter, claudeArgv, mapClaudeLine, parseMcpList, tangenceInInit, mcpToolPrefix, resumeSessionId,
+} from "../src/adapters/claude.mjs";
+import { checkAdapter, uuidv5, cleanEvent } from "../src/adapters/index.mjs";
+import { strictMcpRequested } from "../src/adapters/cli-tools.mjs";
+import { cleanResumeCommand, cleanSessionKey, cleanExternal, finalBody } from "../src/runner.mjs";
+import { createLogger } from "../src/log.mjs";
+import { tempDir, ids, logSink, assertNoCanary, CANARIES } from "../testkit/index.mjs";
+import { makeFakeCli, fakeCliEnv } from "../testkit/fake-cli.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const GOLDEN = path.join(HERE, "golden", "claude-argv.json");
+const RESUME = "3d9c8f2e-1b4a-4c6d-9e8f-0a1b2c3d4e5f";
+const posix = process.platform !== "win32";
+// A look-alike host, built at run time (the repo's URL check allows only the real server URL in tracked files).
+const EVIL_URL = "https://mcp.tangence" + ".app.evil.example/mcp";
+
+const MCP_LIST = [
+  "Checking MCP server health…",
+  "",
+  "claude.ai Gmail: https://gmailmcp.googleapis.com/mcp/v1 - ✔ Connected",
+  "plugin:context7:context7: https://mcp.context7.com/mcp?client=claude-code-plugin (HTTP) - ! Needs authentication",
+  "tangence: https://mcp.tangence.app/mcp (HTTP) - ✔ Connected",
+  "playwright: npx -y @playwright/mcp@0.0.86 --headless - ✔ Connected",
+].join("\n");
+
+function batchRun(target = {}, extra = {}) {
+  return {
+    id: ids.run("a1"), kind: "batch", project_id: ids.project(), batch_id: ids.batch(),
+    target: { adapter: "claude_code", model: "claude-opus-5-5", reasoning: "high", plan_mode: false,
+      use_subagents: true, autonomy: "auto", ...target },
+    ...extra,
+  };
+}
+
+/** Every argv the adapter builds, by case: the goldens of brief 05 (work at each autonomy, triage, plan, …). */
+function argvCases() {
+  const sessionId = uuidv5(ids.run("a1"));
+  const opts = { servers: ["tangence"], sessionId };
+  return {
+    work_edits: claudeArgv(batchRun({ autonomy: "edits" }), opts),
+    work_auto: claudeArgv(batchRun({ autonomy: "auto" }), opts),
+    work_full: claudeArgv(batchRun({ autonomy: "full" }), opts),
+    work_ask: claudeArgv(batchRun({ autonomy: "ask" }), opts),
+    work_subagents_off: claudeArgv(batchRun({ use_subagents: false }), opts),
+    triage: claudeArgv(batchRun({ use_subagents: false }, { kind: "triage", batch_id: null }), opts),
+    triage_subagents_on: claudeArgv(batchRun({ use_subagents: true }, { kind: "triage" }), opts),
+    plan: claudeArgv(batchRun({ plan_mode: true, use_subagents: false }), opts),
+    continue_approved: claudeArgv(batchRun({}, { kind: "continue", resume: { adapter: "claude_code", session_id: RESUME } }), opts),
+    continue_changes: claudeArgv(batchRun({ plan_mode: true }, { kind: "continue", session_key: `claude_code:${RESUME}` }), opts),
+    default_model: claudeArgv(batchRun({ model: undefined, reasoning: "ultra" }), opts),
+    plugin_server: claudeArgv(batchRun(), { ...opts, servers: ["plugin:tangence:tangence", "claude.ai Tangence"] }),
+    strict_mcp: claudeArgv(batchRun({ model: "claude-haiku-5-5", reasoning: "low" }), { ...opts, strict: true }),
+  };
+}
+
+test("claude argv per mode matches the goldens (R13)", () => {
+  const cases = argvCases();
+  if (process.env.UPDATE_GOLDEN === "1") fs.writeFileSync(GOLDEN, JSON.stringify(cases, null, 2) + "\n");
+  assert.deepEqual(cases, JSON.parse(fs.readFileSync(GOLDEN, "utf8")));
+});
+
+test("claude argv: invariants the goldens rely on", () => {
+  for (const [name, argv] of Object.entries(argvCases())) {
+    assert.ok(!argv.includes("--bare"), `${name}: never --bare`);
+    assert.deepEqual(argv.slice(0, 4), ["-p", "--output-format", "stream-json", "--verbose"], name);
+    assert.equal(argv[argv.indexOf("--permission-prompts") + 1], "none", name);
+    const resume = argv.includes("--resume");
+    assert.ok(resume !== argv.includes("--session-id"), `${name}: --resume alone, or --session-id alone`);
+    assert.ok(!argv.includes("--fork-session"), name);
+    assert.equal(argv.filter((a) => a === "--disallowedTools").length <= 1, true, `${name}: one deny list`);
+    assert.equal(argv.includes("--strict-mcp-config"), name === "strict_mcp", name);
+    assert.equal(argv.at(-1).startsWith("-") || /^[0-9a-f-]{36}$/.test(argv.at(-1)), true, `${name}: no prompt in argv`);
+  }
+  assert.throws(() => claudeArgv(batchRun({ model: "gpt-6.2-sol" }), { servers: ["tangence"], sessionId: RESUME }),
+    { code: "model_unavailable" });
+  assert.throws(() => claudeArgv(batchRun({}, { kind: "continue" }), { servers: ["tangence"] }), { code: "agent_error" });
+  assert.throws(() => claudeArgv(batchRun(), { servers: ["tangence"], sessionId: "--model" }), { code: "agent_error" });
+});
+
+test("claude mcp list: names with spaces and colons, the Tangence URL, connection status", () => {
+  const list = parseMcpList(MCP_LIST);
+  assert.deepEqual(list.map((s) => s.name), ["claude.ai Gmail", "plugin:context7:context7", "tangence", "playwright"]);
+  assert.deepEqual(list.filter((s) => s.tangence).map((s) => [s.name, s.connected]), [["tangence", true]]);
+  assert.equal(parseMcpList("x: https://mcp.tangence.app/mcp?x=1 (HTTP) - ✗ Failed to connect")[0].connected, false);
+  assert.equal(parseMcpList(`x: ${EVIL_URL} - ✔ Connected`)[0].tangence, false);
+  assert.equal(parseMcpList("x: npx -y mcp-remote https://mcp.tangence.app/mcp - ✔ Connected")[0].tangence, true);
+  assert.equal(mcpToolPrefix("claude.ai Tangence"), "mcp__claude_ai_Tangence");
+  assert.equal(mcpToolPrefix("plugin:tangence:tangence"), "mcp__plugin_tangence_tangence");
+});
+
+test("claude probe: version, the Tangence server, the catalog; no binary or no version → unavailable", async () => {
+  const calls = [];
+  const exec = async (bin, args) => {
+    calls.push(args.join(" "));
+    if (args[0] === "--version") return { code: 0, stdout: "2.1.332 (Claude Code)\n" };
+    return { code: 0, stdout: MCP_LIST };
+  };
+  const a = checkAdapter(createClaudeAdapter({ bin: "claude-bin", exec, env: {}, isRoot: () => false }));
+  const p = await a.probe();
+  assert.deepEqual(calls, ["--version", "mcp list"]);
+  assert.equal(p.kind, "claude_code");
+  assert.equal(p.version, "2.1.332");
+  assert.equal(p.available, true);
+  assert.equal(p.tangence_mcp, true);
+  assert.equal(p.providers.length, 1);
+  assert.equal(p.providers[0].instance_id, "claude_code");
+  assert.deepEqual(p.providers[0].autonomy, ["edits", "auto", "full"]);
+  assert.ok(p.providers[0].models.some((m) => m.default));
+
+  const root = await createClaudeAdapter({ bin: "c", exec, env: {}, isRoot: () => true }).probe();
+  assert.deepEqual(root.providers[0].autonomy, ["edits", "auto"], "bypassPermissions is refused as root");
+
+  const noMcp = await createClaudeAdapter({ bin: "c", env: {}, exec: async (b, args) => (args[0] === "--version"
+    ? { code: 0, stdout: "2.1.332" } : { code: 0, stdout: "No MCP servers configured." }) }).probe();
+  assert.equal(noMcp.tangence_mcp, false);
+  const slowMcp = await createClaudeAdapter({ bin: "c", env: {}, exec: async (b, args) => (args[0] === "--version"
+    ? { code: 0, stdout: "2.1.332" } : { code: null, stdout: "", timedOut: true }) }).probe();
+  assert.equal(slowMcp.tangence_mcp, null, "unknown, not missing");
+
+  assert.equal((await createClaudeAdapter({ bin: "c", env: {}, exec: async () => ({ code: 1, stdout: "" }) }).probe()).available, false);
+  assert.equal((await createClaudeAdapter({ env: { PATH: "" } }).probe()).available, false);
+});
+
+const lines = (name, session) => fs.readFileSync(path.join(HERE, "fixtures", "claude", `${name}.jsonl`), "utf8")
+  .split("\n").filter(Boolean).map((l) => JSON.parse(l.replaceAll("{{SESSION}}", session)));
+
+function mapAll(name, handle) {
+  return lines(name, RESUME).map((o) => mapClaudeLine(o, handle)).filter(Boolean);
+}
+
+test("claude stream fixtures map to run events: success, error result, plan text, missing MCP", () => {
+  const ok = mapAll("success", { mcpNames: ["tangence"] });
+  assert.deepEqual(ok, [
+    { status: "running", session_key: `claude_code:${RESUME}`, external: { session_id: RESUME } },
+    { status: "succeeded" },
+  ]);
+  assert.deepEqual(mapAll("error-result", { mcpNames: ["tangence"] }).at(-1),
+    { status: "failed", error_code: "agent_error", detail_code: "error_max_turns" });
+  const plan = mapAll("plan", { mcpNames: ["tangence"], planMode: true }).at(-1);
+  assert.equal(plan.status, "succeeded");
+  assert.match(plan.plan, /^## Plan\n\n1\. Fix the login redirect/);
+  assert.equal(finalBody({ plan_headless: true }, cleanEvent(plan)).type, "waiting");
+  assert.equal(finalBody({ plan_headless: true }, cleanEvent(plan)).reason, "plan");
+
+  let aborted = 0;
+  const h = { mcpNames: ["tangence"], onAbort: () => { aborted += 1; } };
+  assert.deepEqual(mapAll("missing-mcp", h), [{ status: "failed", error_code: "tangence_mcp_missing" }]);
+  assert.equal(aborted, 1);
+  assert.deepEqual(mapClaudeLine({ type: "result", subtype: "success", is_error: false, result: "x" }, h),
+    { status: "failed", error_code: "tangence_mcp_missing" }, "a later result can't hide it");
+});
+
+test("claude events: edge cases of the result and the init check", () => {
+  const plan = mapClaudeLine({ type: "result", subtype: "success", is_error: false, result: "  " },
+    { planMode: true, exitPlan: "From ExitPlanMode." });
+  assert.equal(plan.plan, "From ExitPlanMode.", "the denied ExitPlanMode's plan when the text is empty");
+  assert.deepEqual(mapClaudeLine({ type: "result", subtype: "success", is_error: true, terminal_reason: "prompt_too_long" }, {}),
+    { status: "failed", error_code: "agent_error", detail_code: "prompt_too_long" });
+  assert.deepEqual(mapClaudeLine({ type: "result", subtype: "success", is_error: true, terminal_reason: "Not A Code" }, {}),
+    { status: "failed", error_code: "agent_error", detail_code: "result_error" });
+  const huge = mapClaudeLine({ type: "result", subtype: "success", is_error: false, result: "p".repeat(20_000) }, { planMode: true });
+  assert.equal(cleanEvent(huge).plan.length, 10_000);
+  // Renamed since the probe: the server's tools still identify it.
+  assert.equal(tangenceInInit({ mcp_servers: [{ name: "tg", status: "connected" }], tools: ["mcp__tg__start_batch"] }, ["tangence"]), true);
+  assert.equal(tangenceInInit({ mcp_servers: [{ name: "tangence", status: "failed" }] }, ["tangence"]), false);
+  assert.equal(tangenceInInit({ mcp_servers: [{ name: "tangence", status: "needs-auth" }] }, ["tangence"]), false);
+  assert.equal(tangenceInInit({ mcp_servers: [{ name: "tangence", status: "pending" }] }, ["tangence"]), true);
+  assert.equal(resumeSessionId({ session_key: "codex:abc" }), null);
+  assert.equal(resumeSessionId({ resume: { session_id: "../x" } }), null);
+});
+
+test("what the claude adapter reports passes the runner's whitelist", () => {
+  const sid = uuidv5(ids.run("a1"));
+  assert.equal(cleanSessionKey(`claude_code:${sid}`), `claude_code:${sid}`);
+  assert.equal(cleanResumeCommand(`claude --resume ${sid}`), `claude --resume ${sid}`);
+  assert.deepEqual(cleanExternal({ session_id: sid }), { session_id: sid });
+});
+
+test("the strict-MCP switch: only with TANGENCE_TEST_STRICT_MCP=1 and a non-default TANGENCE_HOME", () => {
+  const HOME = "/srv/u";
+  assert.equal(strictMcpRequested({ TANGENCE_TEST_STRICT_MCP: "1", TANGENCE_HOME: "/srv/lane-home", HOME }), true);
+  assert.equal(strictMcpRequested({ TANGENCE_TEST_STRICT_MCP: "1", HOME }), false, "no TANGENCE_HOME");
+  assert.equal(strictMcpRequested({ TANGENCE_TEST_STRICT_MCP: "1", TANGENCE_HOME: "/srv/u/.tangence", HOME }), false, "the default home");
+  assert.equal(strictMcpRequested({ TANGENCE_TEST_STRICT_MCP: "1", TANGENCE_HOME: "/srv/u/.tangence/", HOME }), false);
+  assert.equal(strictMcpRequested({ TANGENCE_TEST_STRICT_MCP: "1", TANGENCE_HOME: "/x/.tangence", HOME },
+    () => "/x"), false, "os.homedir()'s default too");
+  assert.equal(strictMcpRequested({ TANGENCE_TEST_STRICT_MCP: "1", TANGENCE_HOME: "lane", HOME }), false, "relative");
+  assert.equal(strictMcpRequested({ TANGENCE_TEST_STRICT_MCP: "true", TANGENCE_HOME: "/srv/lane-home", HOME }), false);
+  assert.equal(strictMcpRequested({ TANGENCE_HOME: "/srv/lane-home", HOME }), false);
+});
+
+// ---- the adapter end to end, with a fake `claude` binary ---------------------------------------------------------
+
+function setup(t) {
+  const tmp = tempDir();
+  t.after(tmp.cleanup);
+  const checkout = path.join(tmp.dir, "repo");
+  fs.mkdirSync(checkout);
+  const runs = path.join(tmp.dir, "runs");
+  fs.mkdirSync(runs);
+  const bin = makeFakeCli(tmp.dir, "claude");
+  const record = path.join(tmp.dir, "record.json");
+  return { dir: tmp.dir, checkout, runs, bin, record };
+}
+
+async function collect(iter) {
+  const out = [];
+  for await (const ev of iter) out.push(ev);
+  return out;
+}
+
+const mcpExec = async (b, args) => (args[0] === "--version" ? { code: 0, stdout: "2.1.332" } : { code: 0, stdout: MCP_LIST });
+
+async function until(fn, ms = 5_000) {
+  const end = Date.now() + ms;
+  while (!fn()) {
+    if (Date.now() > end) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+test("claude start: argv, cwd, the prompt on stdin then closed, no TANGENCE_* for the agent, a run to success",
+  { skip: !posix }, async (t) => {
+    const s = setup(t);
+    const runId = ids.run("a1");
+    const sid = uuidv5(runId);
+    const script = { record: s.record, lines: lines("success", sid) };
+    const env = fakeCliEnv(s.dir, script, { TANGENCE_HOME: path.join(s.dir, "home"), HOME: s.dir });
+    const sink = logSink();
+    const a = createClaudeAdapter({ bin: s.bin, exec: mcpExec, env, pollMs: 20, log: createLogger({ stream: sink.stream }) });
+    await a.probe();
+    const spawned = [];
+    const started = await a.start(batchRun(), {
+      checkout: s.checkout, prompt: CANARIES.prompt, outPath: path.join(s.runs, `${runId}.out`), env,
+      onSpawn: (info) => spawned.push(info),
+    });
+    assert.equal(started.session_key, `claude_code:${sid}`);
+    assert.equal(started.resume_command, `claude --resume ${sid}`);
+    assert.deepEqual(started.external, { session_id: sid });
+    assert.deepEqual(started.links, []);
+    assert.deepEqual(spawned, [{ pid: started.pid, external: { session_id: sid } }]);
+    const events = await collect(a.events(started.handle));
+    assert.deepEqual(events.map((e) => e.status), ["running", "succeeded"]);
+    assert.equal(events[0].session_key, `claude_code:${sid}`);
+    const rec = JSON.parse(fs.readFileSync(s.record, "utf8"));
+    assert.deepEqual(rec.argv, claudeArgv(batchRun(), { servers: ["tangence"], sessionId: sid }));
+    assert.equal(fs.realpathSync(rec.cwd), fs.realpathSync(s.checkout));
+    assert.equal(rec.stdin_bytes, Buffer.byteLength(CANARIES.prompt), "the prompt arrived whole and stdin closed");
+    assert.equal(rec.tangence_env, 0);
+    assert.ok(!rec.argv.includes(CANARIES.prompt), "the prompt is never in argv");
+    assertNoCanary(sink.lines);
+  });
+
+test("claude continue: --resume the first session alone, and its session_key", { skip: !posix }, async (t) => {
+  const s = setup(t);
+  const runId = ids.run("b7");
+  const env = fakeCliEnv(s.dir, { record: s.record, lines: lines("success", RESUME) }, { HOME: s.dir });
+  const a = createClaudeAdapter({ bin: s.bin, exec: mcpExec, env, pollMs: 20 });
+  const run = { ...batchRun({ plan_mode: false }), id: runId, kind: "continue", resume: { adapter: "claude_code", session_id: RESUME } };
+  const started = await a.start(run, { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${runId}.out`), env });
+  assert.equal(started.session_key, `claude_code:${RESUME}`);
+  assert.equal(started.resume_command, `claude --resume ${RESUME}`);
+  await collect(a.events(started.handle));
+  const argv = JSON.parse(fs.readFileSync(s.record, "utf8")).argv;
+  assert.equal(argv[argv.indexOf("--resume") + 1], RESUME);
+  assert.ok(!argv.includes("--session-id"));
+});
+
+test("claude: system/init without the Tangence server cancels the agent (SIGINT) and fails tangence_mcp_missing",
+  { skip: !posix }, async (t) => {
+    const s = setup(t);
+    const runId = ids.run("c8");
+    const sid = uuidv5(runId);
+    // The lane's strict switch: the agent gets --strict-mcp-config and so no MCP server at all.
+    const script = { record: s.record, lines: lines("missing-mcp", sid), linger_ms: 30_000 };
+    const env = fakeCliEnv(s.dir, script, {
+      HOME: s.dir, TANGENCE_TEST_STRICT_MCP: "1", TANGENCE_HOME: path.join(s.dir, "lane-home"),
+    });
+    const a = createClaudeAdapter({ bin: s.bin, exec: mcpExec, env, pollMs: 20 });
+    const started = await a.start(batchRun(), { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${runId}.out`), env });
+    const t0 = Date.now();
+    const events = await collect(a.events(started.handle));
+    assert.deepEqual(events.map((e) => [e.status, e.error_code]), [["failed", "tangence_mcp_missing"]]);
+    assert.ok(Date.now() - t0 < 5_000, "within seconds");
+    assert.equal(fs.readFileSync(`${s.record}.signals`, "utf8"), "SIGINT\n");
+    const argv = JSON.parse(fs.readFileSync(s.record, "utf8")).argv;
+    assert.ok(argv.includes("--strict-mcp-config"), "the switch was on");
+  });
+
+test("claude: the strict switch is ignored without a non-default TANGENCE_HOME", { skip: !posix }, async (t) => {
+  const s = setup(t);
+  const runId = ids.run("c9");
+  const env = fakeCliEnv(s.dir, { record: s.record, lines: lines("success", uuidv5(runId)) },
+    { HOME: s.dir, TANGENCE_TEST_STRICT_MCP: "1" });
+  const a = createClaudeAdapter({ bin: s.bin, exec: mcpExec, env, pollMs: 20 });
+  const started = await a.start(batchRun(), { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${runId}.out`), env });
+  await collect(a.events(started.handle));
+  assert.ok(!JSON.parse(fs.readFileSync(s.record, "utf8")).argv.includes("--strict-mcp-config"));
+});
+
+test("claude cancel: SIGINT, then SIGTERM after the grace period; the run ends cancelled", { skip: !posix }, async (t) => {
+  const s = setup(t);
+  const runId = ids.run("d1");
+  const sid = uuidv5(runId);
+  const script = { record: s.record, lines: [lines("success", sid)[0]], linger_ms: 30_000, sigint: "ignore" };
+  const env = fakeCliEnv(s.dir, script, { HOME: s.dir });
+  const a = createClaudeAdapter({ bin: s.bin, exec: mcpExec, env, pollMs: 20, graceMs: 150 });
+  const started = await a.start(batchRun(), { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${runId}.out`), env });
+  const it = a.events(started.handle)[Symbol.asyncIterator]();
+  assert.equal((await it.next()).value.status, "running");
+  await a.cancel(started.handle);
+  const rest = [];
+  for (let r = await it.next(); !r.done; r = await it.next()) rest.push(r.value);
+  assert.deepEqual(rest.map((e) => e.status), ["cancelled"]);
+  assert.equal(fs.readFileSync(`${s.record}.signals`, "utf8"), "SIGINT\nSIGTERM\n");
+});
+
+test("claude start refuses: no binary, no Tangence server in `claude mcp list`, a model not in the catalog", async (t) => {
+  const s = setup(t);
+  const ctx = { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${ids.run("e1")}.out`) };
+  await assert.rejects(createClaudeAdapter({ env: { PATH: "" } }).start(batchRun(), ctx), { code: "adapter_unavailable" });
+  const none = createClaudeAdapter({ bin: s.bin, env: {}, exec: async (b, args) => ({ code: 0, stdout: args[0] === "--version" ? "2.1.332" : "" }) });
+  await none.probe();
+  await assert.rejects(none.start(batchRun(), ctx), { code: "tangence_mcp_missing" });
+  const a = createClaudeAdapter({ bin: s.bin, env: {}, exec: mcpExec });
+  await assert.rejects(a.start(batchRun({ model: "claude-unknown-9" }), ctx), { code: "model_unavailable" });
+  assert.ok(!fs.existsSync(ctx.outPath) || fs.readFileSync(ctx.outPath, "utf8") === "", "nothing was started");
+});
+
+test("claude reattach and finish: a restarted connector follows or closes the run from its output", { skip: !posix }, async (t) => {
+  const s = setup(t);
+  const runId = ids.run("f2");
+  const sid = uuidv5(runId);
+  const out = path.join(s.runs, `${runId}.out`);
+  const text = lines("plan", sid).map((l) => JSON.stringify(l)).join("\n") + "\n";
+  const a = createClaudeAdapter({ bin: s.bin, env: {}, exec: mcpExec, pollMs: 20 });
+  const end = a.finish({ run_id: runId, plan_headless: true }, text);
+  assert.equal(end.status, "succeeded");
+  assert.match(end.plan, /## Plan/);
+  assert.equal(a.finish({ run_id: runId, plan_headless: false }, text).plan, undefined);
+  assert.equal(a.finish({ run_id: runId }, ""), null);
+  // A dead pid: the adopted handle reads the output and ends from its result line.
+  fs.writeFileSync(out, text);
+  const handle = await a.reattach({ run_id: runId, pid: 2 ** 22 + 12345, offset: 0, plan_headless: true,
+    external: { session_id: sid } }, { outPath: out });
+  const events = await collect(a.events(handle));
+  assert.deepEqual(events.map((e) => e.status), ["running", "succeeded"]);
+  assert.match(events.at(-1).plan, /## Plan/);
+});
+
+test("claude start waits for no lines: the starting event is ready at once", { skip: !posix }, async (t) => {
+  const s = setup(t);
+  const runId = ids.run("f3");
+  const env = fakeCliEnv(s.dir, { lines: [{ delay_ms: 400 }, ...lines("success", uuidv5(runId))] }, { HOME: s.dir });
+  const a = createClaudeAdapter({ bin: s.bin, exec: mcpExec, env, pollMs: 20 });
+  const t0 = Date.now();
+  const started = await a.start(batchRun(), { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${runId}.out`), env });
+  assert.ok(Date.now() - t0 < 2_000);
+  await until(() => a.finish({ run_id: runId }, fs.readFileSync(path.join(s.runs, `${runId}.out`), "utf8")) !== null);
+  await collect(a.events(started.handle));
+});

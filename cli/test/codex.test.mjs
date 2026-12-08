@@ -1,0 +1,330 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  createCodexAdapter, codexArgv, mapCodexLine, parseFeatures, parseMcpJson, resumeThreadId, readLastMessage,
+} from "../src/adapters/codex.mjs";
+import { checkAdapter, cleanEvent } from "../src/adapters/index.mjs";
+import { cleanResumeCommand, cleanSessionKey, cleanExternal, finalBody } from "../src/runner.mjs";
+import { createLogger } from "../src/log.mjs";
+import { paths } from "../src/config.mjs";
+import { tempDir, ids, logSink, assertNoCanary, CANARIES } from "../testkit/index.mjs";
+import { makeFakeCli, fakeCliEnv } from "../testkit/fake-cli.mjs";
+import { harness, claimRun } from "../testkit/runner-harness.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const GOLDEN = path.join(HERE, "golden", "codex-argv.json");
+const THREAD = "019b3f2a-7c4d-7e10-9a2b-3c4d5e6f7a8b";
+const posix = process.platform !== "win32";
+// A look-alike host, built at run time (the repo's URL check allows only the real server URL in tracked files).
+const EVIL_URL = "https://mcp.tangence" + ".app.evil.example/mcp";
+
+// `codex features list` as 0.174 prints it (columns padded with spaces).
+const FEATURES = [
+  "apply_patch_freeform                 stable             true",
+  "multi_agent                          deprecated         true",
+  "multi_agent_v2                       stable             false",
+  "unified_exec                         experimental       false",
+  "old_thing                            removed            false",
+].join("\n");
+const MCP_JSON = JSON.stringify([
+  { name: "tangence", enabled: true, transport: { type: "streamable_http", url: "https://mcp.tangence.app/mcp" } },
+  { name: "tg-remote", enabled: true, transport: { type: "stdio", command: "npx", args: ["-y", "mcp-remote", "https://mcp.tangence.app/mcp"] } },
+  { name: "tg-off", enabled: false, transport: { type: "streamable_http", url: "https://mcp.tangence.app/mcp" } },
+  { name: "other", enabled: true, transport: { type: "streamable_http", url: EVIL_URL } },
+]);
+
+function batchRun(target = {}, extra = {}) {
+  return {
+    id: ids.run("a1"), kind: "batch", project_id: ids.project(), batch_id: ids.batch(),
+    target: { adapter: "codex", model: "gpt-6.2-sol", reasoning: "medium", plan_mode: false,
+      use_subagents: true, autonomy: "auto", ...target },
+    ...extra,
+  };
+}
+
+const ALL = new Set(["multi_agent", "multi_agent_v2", "apply_patch_freeform"]);
+
+/** The goldens (R14): a fixed checkout and -o path stand in for the slot and runs/<id>.last. */
+function argvCases() {
+  const o = { checkout: "CHECKOUT", lastPath: "RUNS/run.last", features: ALL };
+  return {
+    work_edits: codexArgv(batchRun({ autonomy: "edits" }), o),
+    work_auto: codexArgv(batchRun({ autonomy: "auto" }), o),
+    work_full: codexArgv(batchRun({ autonomy: "full" }), o),
+    work_ask: codexArgv(batchRun({ autonomy: "ask" }), o),
+    triage: codexArgv(batchRun({ autonomy: "full", use_subagents: false }, { kind: "triage" }), o),
+    plan: codexArgv(batchRun({ plan_mode: true, autonomy: "full" }), o),
+    subagents_off: codexArgv(batchRun({ use_subagents: false }), o),
+    subagents_off_v2_only: codexArgv(batchRun({ use_subagents: false }), { ...o, features: new Set(["multi_agent_v2"]) }),
+    subagents_off_no_list: codexArgv(batchRun({ use_subagents: false }), { ...o, features: new Set() }),
+    ultra_subagents_on: codexArgv(batchRun({ reasoning: "ultra" }), o),
+    ultra_subagents_off: codexArgv(batchRun({ reasoning: "ultra", use_subagents: false }), o),
+    default_model: codexArgv(batchRun({ model: undefined, reasoning: undefined }), o),
+    continue_approved: codexArgv(batchRun({}, { kind: "continue", resume: { adapter: "codex", thread_id: THREAD } }), o),
+    continue_changes: codexArgv(batchRun({ plan_mode: true }, { kind: "continue", session_key: `codex:${THREAD}` }), o),
+  };
+}
+
+test("codex argv per mode matches the goldens (R14)", () => {
+  const cases = argvCases();
+  if (process.env.UPDATE_GOLDEN === "1") fs.writeFileSync(GOLDEN, JSON.stringify(cases, null, 2) + "\n");
+  assert.deepEqual(cases, JSON.parse(fs.readFileSync(GOLDEN, "utf8")));
+});
+
+test("codex argv: invariants the goldens rely on", () => {
+  for (const [name, argv] of Object.entries(argvCases())) {
+    assert.equal(argv[0], "exec", name);
+    assert.equal(argv.at(-1), "-", `${name}: the prompt comes on stdin`);
+    assert.equal(argv[argv.indexOf("-o") + 1], "RUNS/run.last", name);
+    assert.ok(argv.includes('approval_policy="never"'), name);
+    const r = argv.indexOf("resume");
+    if (r >= 0) {
+      assert.ok(name.startsWith("continue"), name);
+      assert.ok(argv.indexOf("-s") < r && argv.indexOf("-C") < r, `${name}: -s and -C before resume`);
+      assert.equal(argv[r + 1], THREAD);
+    }
+    if (!name.startsWith("work_") && !name.startsWith("continue") && !name.startsWith("ultra") && name !== "default_model"
+      && !name.startsWith("subagents")) {
+      assert.equal(argv[argv.indexOf("-s") + 1], "read-only", `${name}: read-only`);
+    }
+  }
+  assert.throws(() => codexArgv(batchRun({ model: "claude-opus-5-5" }), { checkout: "c", lastPath: "l" }), { code: "model_unavailable" });
+  assert.throws(() => codexArgv(batchRun({}, { kind: "continue" }), { checkout: "c", lastPath: "l" }), { code: "agent_error" });
+  assert.throws(() => codexArgv(batchRun({}, { kind: "continue", resume: { thread_id: "--dangerously-bypass" } }),
+    { checkout: "c", lastPath: "l" }), { code: "agent_error" });
+  assert.equal(resumeThreadId({ resume: { session_id: THREAD } }), THREAD);
+  assert.equal(resumeThreadId({ session_key: `claude_code:${THREAD}` }), null);
+});
+
+test("codex features list and mcp list --json parse; only enabled servers on the Tangence URL count", () => {
+  const f = parseFeatures(FEATURES);
+  assert.deepEqual(f.get("multi_agent"), { stage: "deprecated", enabled: true });
+  assert.deepEqual(f.get("multi_agent_v2"), { stage: "stable", enabled: false });
+  assert.equal(f.size, 5);
+  assert.deepEqual(parseMcpJson(MCP_JSON), ["tangence", "tg-remote"]);
+  assert.deepEqual(parseMcpJson("[]"), []);
+  assert.equal(parseMcpJson("No MCP servers configured yet."), null);
+});
+
+test("codex probe: version, features, the Tangence server, the catalog; failures → unavailable or unknown", async () => {
+  const calls = [];
+  const exec = async (bin, args) => {
+    calls.push(args.join(" "));
+    if (args[0] === "--version") return { code: 0, stdout: "codex-cli 0.174.0\n" };
+    if (args[0] === "features") return { code: 0, stdout: FEATURES };
+    return { code: 0, stdout: MCP_JSON };
+  };
+  const a = checkAdapter(createCodexAdapter({ bin: "codex-bin", exec, env: {} }));
+  const p = await a.probe();
+  assert.deepEqual(calls, ["--version", "features list", "mcp list --json"]);
+  assert.deepEqual({ kind: p.kind, version: p.version, available: p.available, tangence_mcp: p.tangence_mcp },
+    { kind: "codex", version: "0.174.0", available: true, tangence_mcp: true });
+  assert.equal(p.providers[0].instance_id, "codex");
+  assert.deepEqual(p.providers[0].autonomy, ["edits", "auto", "full"]);
+
+  const none = await createCodexAdapter({ bin: "c", env: {}, exec: async (b, args) => (args[0] === "--version"
+    ? { code: 0, stdout: "codex-cli 0.174.0" } : { code: 0, stdout: args[0] === "mcp" ? "[]" : "" }) }).probe();
+  assert.equal(none.tangence_mcp, false);
+  const old = await createCodexAdapter({ bin: "c", env: {}, exec: async (b, args) => (args[0] === "--version"
+    ? { code: 0, stdout: "codex-cli 0.174.0" } : { code: 2, stdout: "" }) }).probe();
+  assert.equal(old.tangence_mcp, null, "an older codex without --json: unknown, not missing");
+  assert.equal((await createCodexAdapter({ bin: "c", env: {}, exec: async () => ({ code: null, stdout: "" }) }).probe()).available, false);
+  assert.equal((await createCodexAdapter({ env: { PATH: "" } }).probe()).available, false);
+});
+
+const lines = (name, thread = THREAD) => fs.readFileSync(path.join(HERE, "fixtures", "codex", `${name}.jsonl`), "utf8")
+  .split("\n").filter(Boolean).map((l) => JSON.parse(l.replaceAll("{{THREAD}}", thread)));
+const mapAll = (name, handle = {}) => lines(name).map((o) => mapCodexLine(o, handle)).filter(Boolean);
+
+test("codex event fixtures map to run events: success, turn.failed, no end, a retry error", () => {
+  assert.deepEqual(mapAll("success"), [
+    { status: "running", session_key: `codex:${THREAD}`, external: { thread_id: THREAD }, resume_command: `codex resume ${THREAD}` },
+    { status: "succeeded" },
+  ]);
+  assert.deepEqual(mapAll("turn-failed").at(-1), { status: "failed", error_code: "agent_error", detail_code: "turn_failed" });
+  assert.deepEqual(mapAll("exit-no-end").map((e) => e.status), ["running"]);
+  const h = { planMode: true };
+  const retry = mapAll("retry-error", h);
+  assert.deepEqual(retry.map((e) => e.status), ["running", "succeeded"], "an error line is not an end");
+  assert.equal(h.errors, 1);
+  assert.equal(retry.at(-1).plan, "## Plan\n\n1. Fix the login redirect.");
+  assert.deepEqual(cleanEvent(retry[0]).resume_command, `codex resume ${THREAD}`);
+  assert.equal(cleanSessionKey(`codex:${THREAD}`), `codex:${THREAD}`);
+  assert.equal(cleanResumeCommand(`codex resume ${THREAD}`), `codex resume ${THREAD}`);
+  assert.deepEqual(cleanExternal({ thread_id: THREAD }), { thread_id: THREAD });
+  assert.deepEqual(mapCodexLine({ type: "thread.started", thread_id: "../../etc" }, {}), { status: "running" });
+});
+
+// ---- the adapter end to end, with a fake `codex` binary ----------------------------------------------------------
+
+function setup(t) {
+  const tmp = tempDir();
+  t.after(tmp.cleanup);
+  const home = path.join(tmp.dir, "home");
+  fs.mkdirSync(paths(home).runs, { recursive: true });
+  const checkout = path.join(tmp.dir, "repo");
+  fs.mkdirSync(checkout);
+  return { dir: tmp.dir, home, runs: paths(home).runs, checkout, bin: makeFakeCli(tmp.dir, "codex"), record: path.join(tmp.dir, "record.json") };
+}
+
+const mcpExec = async (b, args) => {
+  if (args[0] === "--version") return { code: 0, stdout: "codex-cli 0.174.0" };
+  if (args[0] === "features") return { code: 0, stdout: FEATURES };
+  return { code: 0, stdout: MCP_JSON };
+};
+
+async function collect(iter) {
+  const out = [];
+  for await (const ev of iter) out.push(ev);
+  return out;
+}
+
+async function runFixture(t, s, { run = batchRun(), script, adapterOpts = {}, env: extraEnv = {} }) {
+  const env = fakeCliEnv(s.dir, { record: s.record, ...script }, { HOME: s.dir, ...extraEnv });
+  const a = createCodexAdapter({ bin: s.bin, exec: mcpExec, env, home: s.home, pollMs: 20, ...adapterOpts });
+  await a.probe();
+  const outPath = path.join(s.runs, `${run.id}.out`);
+  const spawned = [];
+  const started = await a.start(run, { checkout: s.checkout, prompt: CANARIES.prompt, outPath, env, onSpawn: (i) => spawned.push(i) });
+  const events = await collect(a.events(started.handle));
+  return { a, started, events, spawned, outPath, rec: JSON.parse(fs.readFileSync(s.record, "utf8")) };
+}
+
+test("codex start: the thread id before `starting`, the prompt on stdin then closed, no TANGENCE_*, success",
+  { skip: !posix }, async (t) => {
+    const s = setup(t);
+    const sink = logSink();
+    const { started, events, spawned, rec } = await runFixture(t, s, {
+      script: { lines: [{ delay_ms: 150 }, ...lines("success")] },
+      env: { TANGENCE_HOME: s.home }, adapterOpts: { log: createLogger({ stream: sink.stream }) },
+    });
+    assert.deepEqual(started.external, { thread_id: THREAD });
+    assert.equal(started.session_key, `codex:${THREAD}`);
+    assert.equal(started.resume_command, `codex resume ${THREAD}`);
+    assert.deepEqual(spawned, [{ pid: started.pid }, { pid: started.pid, external: { thread_id: THREAD } }]);
+    assert.deepEqual(events.map((e) => e.status), ["running", "succeeded"]);
+    assert.equal(events[0].resume_command, `codex resume ${THREAD}`);
+    const runId = batchRun().id;
+    assert.deepEqual(rec.argv, codexArgv(batchRun(), {
+      checkout: s.checkout, lastPath: path.join(s.runs, `${runId}.last`), features: new Set(["multi_agent", "multi_agent_v2", "apply_patch_freeform", "unified_exec"]),
+    }));
+    assert.equal(fs.realpathSync(rec.cwd), fs.realpathSync(s.checkout));
+    assert.equal(rec.stdin_bytes, Buffer.byteLength(CANARIES.prompt), "the whole prompt, then EOF");
+    assert.equal(rec.tangence_env, 0);
+    assert.equal(fs.statSync(path.join(s.runs, `${runId}.last`)).mode & 0o777, 0o600);
+    assertNoCanary(sink.lines);
+  });
+
+test("codex: turn.failed ends failed agent_error/turn_failed, even with a retry error before it", { skip: !posix }, async (t) => {
+  const s = setup(t);
+  const { events } = await runFixture(t, s, { script: { lines: lines("turn-failed"), exit_code: 1 } });
+  assert.deepEqual(events.at(-1), { status: "failed", error_code: "agent_error", detail_code: "turn_failed", offset: events.at(-1).offset });
+});
+
+test("codex: an exit without an end event fails agent_exit (or agent_error on exit 0)", { skip: !posix }, async (t) => {
+  const s = setup(t);
+  const one = await runFixture(t, s, { script: { lines: lines("exit-no-end"), exit_code: 1 } });
+  assert.equal(one.events.at(-1).error_code, "agent_exit");
+  const zero = await runFixture(t, s, { run: { ...batchRun(), id: ids.run("b2") }, script: { lines: lines("exit-no-end"), exit_code: 0 } });
+  assert.equal(zero.events.at(-1).error_code, "agent_error");
+});
+
+test("codex plan mode: the plan from the -o file wins over the last agent message; finalBody waits on it",
+  { skip: !posix }, async (t) => {
+    const s = setup(t);
+    const run = batchRun({ plan_mode: true });
+    const { events, rec } = await runFixture(t, s, {
+      run, script: { lines: lines("retry-error"), last_message: "## Plan\n\nFrom the -o file.\n" },
+    });
+    assert.equal(rec.argv[rec.argv.indexOf("-s") + 1], "read-only");
+    const end = events.at(-1);
+    assert.equal(end.status, "succeeded");
+    assert.equal(end.plan, "## Plan\n\nFrom the -o file.");
+    assert.deepEqual(finalBody({ plan_headless: true }, end), { type: "waiting", reason: "plan", plan: end.plan });
+  });
+
+test("codex continue: resume <thread> -, the thread known at once, no wait", { skip: !posix }, async (t) => {
+  const s = setup(t);
+  const run = { ...batchRun(), id: ids.run("c3"), kind: "continue", resume: { adapter: "codex", thread_id: THREAD } };
+  const { started, spawned, rec } = await runFixture(t, s, { run, script: { lines: [{ delay_ms: 300 }, ...lines("success")] } });
+  assert.deepEqual(spawned, [{ pid: started.pid, external: { thread_id: THREAD } }]);
+  assert.deepEqual(rec.argv.slice(-3), ["resume", THREAD, "-"]);
+});
+
+test("codex start: no thread.started within the wait → no session yet, the run still followed", { skip: !posix }, async (t) => {
+  const s = setup(t);
+  const { started, events } = await runFixture(t, s, {
+    script: { lines: [{ delay_ms: 400 }, ...lines("success")] }, adapterOpts: { threadWaitMs: 100 },
+  });
+  assert.equal(started.session_key, null);
+  assert.deepEqual(started.external, {});
+  assert.equal(events[0].session_key, `codex:${THREAD}`, "the running event reports it");
+  assert.equal(events.at(-1).status, "succeeded");
+});
+
+test("codex cancel: SIGINT (an interrupt: no end event), SIGTERM after the grace; ends cancelled", { skip: !posix }, async (t) => {
+  const s = setup(t);
+  const env = fakeCliEnv(s.dir, { record: s.record, lines: lines("exit-no-end"), linger_ms: 30_000, sigint: "ignore" }, { HOME: s.dir });
+  const a = createCodexAdapter({ bin: s.bin, exec: mcpExec, env, home: s.home, pollMs: 20, graceMs: 150 });
+  const run = batchRun();
+  const started = await a.start(run, { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${run.id}.out`), env });
+  const it = a.events(started.handle)[Symbol.asyncIterator]();
+  assert.equal((await it.next()).value.status, "running");
+  await a.cancel(started.handle);
+  const rest = [];
+  for (let r = await it.next(); !r.done; r = await it.next()) rest.push(r.value.status);
+  assert.deepEqual(rest, ["cancelled"]);
+  assert.equal(fs.readFileSync(`${s.record}.signals`, "utf8"), "SIGINT\nSIGTERM\n");
+});
+
+test("codex start refuses: no binary, no Tangence server in `codex mcp list`, a model not in the catalog", async (t) => {
+  const s = setup(t);
+  const ctx = { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${ids.run("e1")}.out`) };
+  await assert.rejects(createCodexAdapter({ env: { PATH: "" } }).start(batchRun(), ctx), { code: "adapter_unavailable" });
+  const none = createCodexAdapter({ bin: s.bin, env: {}, exec: async (b, args) => ({ code: 0, stdout: args[0] === "mcp" ? "[]" : "codex-cli 0.174.0" }) });
+  await none.probe();
+  await assert.rejects(none.start(batchRun(), ctx), { code: "tangence_mcp_missing" });
+  const a = createCodexAdapter({ bin: s.bin, env: {}, exec: mcpExec });
+  await assert.rejects(a.start(batchRun({ model: "gpt-0" }), ctx), { code: "model_unavailable" });
+  assert.ok(!fs.existsSync(ctx.outPath));
+});
+
+test("codex finish after a restart: the end from the output, the plan from runs/<id>.last", async (t) => {
+  const s = setup(t);
+  const runId = ids.run("f4");
+  const text = lines("retry-error").map((l) => JSON.stringify(l)).join("\n") + "\n";
+  const a = createCodexAdapter({ bin: s.bin, env: {}, exec: mcpExec, home: s.home });
+  assert.equal(a.finish({ run_id: runId, plan_headless: true }, text).plan, "## Plan\n\n1. Fix the login redirect.");
+  fs.writeFileSync(path.join(s.runs, `${runId}.last`), "## Plan\n\nSaved by -o.\n");
+  assert.equal(a.finish({ run_id: runId, plan_headless: true }, text).plan, "## Plan\n\nSaved by -o.");
+  assert.equal(a.finish({ run_id: runId, plan_headless: false }, text).plan, undefined);
+  assert.equal(a.finish({ run_id: runId }, lines("exit-no-end").map((l) => JSON.stringify(l)).join("\n")), null);
+  assert.equal(readLastMessage(path.join(s.runs, "missing.last")), "");
+});
+
+test("the runner with the codex adapter: starting carries the thread, running its session_key and resume_command",
+  { skip: !posix }, async (t) => {
+    const tmp = tempDir();
+    t.after(tmp.cleanup);
+    const bin = makeFakeCli(tmp.dir, "codex");
+    const env = fakeCliEnv(tmp.dir, { lines: lines("success") }, { HOME: tmp.dir });
+    const codex = createCodexAdapter({ bin, exec: mcpExec, env, pollMs: 10 });
+    const run = claimRun("a7", { target: { ...claimRun("a7").target, adapter: "codex", provider_instance_id: "codex", model: "gpt-6.2-sol" } });
+    const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapters: [codex] });
+    const runner = h.make({ env }); // the runner hands its env to start(): the fake's script must be in it
+    t.after(() => runner.stop());
+    await runner.start();
+    await runner.claim();
+    await runner.idle();
+    assert.deepEqual(h.posted.map((p) => p.type), ["starting", "running", "succeeded"]);
+    assert.deepEqual(h.posted[0].external, { thread_id: THREAD });
+    assert.equal(h.posted[1].session_key, `codex:${THREAD}`);
+    assert.equal(h.posted[1].resume_command, `codex resume ${THREAD}`);
+    const rec = h.store.read(run.run_id);
+    assert.equal(rec.resume_command, `codex resume ${THREAD}`);
+    assert.ok(fs.existsSync(path.join(h.store.dir, `${run.run_id}.last`)), "the -o file sits with the run");
+    assertNoCanary(h.sink.lines);
+  });

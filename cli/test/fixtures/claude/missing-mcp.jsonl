@@ -1,0 +1,1 @@
+{"type":"system","subtype":"init","cwd":"/work/demo","session_id":"{{SESSION}}","tools":["Task","Bash","Edit","Read"],"mcp_servers":[],"model":"claude-haiku-5-5","permissionMode":"auto","slash_commands":[],"apiKeySource":"none","claude_code_version":"2.1.332","output_style":"default","agents":[],"skills":[],"plugins":[],"uuid":"0f1e2d3c-4b5a-4968-8776-655443322111"}

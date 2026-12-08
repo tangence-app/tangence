@@ -25,6 +25,7 @@
 //          resume_command: string|null, handle: Handle, pid: number|null}
 // RunEvent {status: "running"|"waiting"|"succeeded"|"failed"|"cancelled", error_code?: string,
 //          detail_code?: string, plan?: string (≤ 10,000 chars), session_key?: string, external?: object,
+//          resume_command?: string (a progress event may bring it when `start` couldn't: Codex's thread id),
 //          offset?: number (bytes of runs/<id>.out consumed, for the run file)}
 // record   the run file (runs-store.mjs): {run_id, adapter, pid, pid_started, external, status, offset,
 //          pending_events}
@@ -85,6 +86,7 @@ export function cleanEvent(event) {
   }
   if (typeof event.plan === "string" && event.plan) out.plan = event.plan.slice(0, PLAN_MAX_CHARS);
   if (typeof event.session_key === "string") out.session_key = event.session_key;
+  if (typeof event.resume_command === "string") out.resume_command = event.resume_command;
   if (event.external && typeof event.external === "object") out.external = event.external;
   if (Number.isInteger(event.offset) && event.offset >= 0) out.offset = event.offset;
   return out;
