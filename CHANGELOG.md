@@ -2,6 +2,11 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.1.1 (2026-12-08)
+
+- `/tangence:file` names another task in a task's doc as `[Title](<url>)`, with its returned `url`, and a repo
+  file as `@[File: path]`. Tangence relates the task, links the file and shows both as pills.
+
 ## 2.1.0 (2026-12-08)
 
 - Every skill links each task it mentions as `[title](url)`, with the permanent `url` Tangence returns on every
