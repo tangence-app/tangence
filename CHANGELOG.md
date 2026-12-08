@@ -2,6 +2,17 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.1.0 (2026-12-08)
+
+- Every skill links each task it mentions as `[title](url)`, with the permanent `url` Tangence returns on every
+  task (`https://tangence.app/t/<id>`), never a URL built by the agent.
+- `/tangence:work` checks in at session start, before any task call, instead of after the claim, and passes the
+  check-in's `agent_id` on `get_tasks`, `create_tasks`, `update_tasks` and `complete_tasks`. Tangence links those
+  tasks to the session and adds it to their `url`, so you can step through a session's tasks in the app. After
+  the claim it checks in again with the batch. The procedure moved to `skills/work/check-in.md`.
+- `/tangence:triage` checks in the same way before reading the inbox.
+- `/tangence:file` sets `related_to` for related tasks of the project and passes `agent_id` when filing.
+
 ## 2.0.0 (2026-12-04)
 
 For the Tangence tool contract v2 (routes, reasons, asks, batches formed by Tangence). These skills need it; the
