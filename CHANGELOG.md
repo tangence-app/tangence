@@ -2,7 +2,7 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased (2.2.0)
+## 2.2.0 (2026-12-08)
 
 - New `tangence` CLI (`cli/`, on npm as `tangence`, Node.js 22.4 or later, no dependencies): the connector that
   lets you send a batch or a triage from the Tangence app or your phone to your own computer. `tangence pair`
