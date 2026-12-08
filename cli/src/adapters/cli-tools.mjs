@@ -10,11 +10,32 @@ import { agentEnv, launchCommand } from "../spawn.mjs";
 export const TANGENCE_MCP_URL = "https://mcp.tangence.app/mcp";
 const CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
 
-/** True when `value` is the Tangence MCP endpoint (https, that host, path /mcp; a trailing slash or query is fine). */
+/**
+ * True when `value` is exactly the Tangence MCP endpoint: https, that host, the default port, path `/mcp`, and no
+ * userinfo, query, fragment or trailing slash (a query or userinfo can carry someone else's credentials).
+ */
 export function isTangenceMcpUrl(value) {
+  if (typeof value !== "string" || /[\s@?#\\]/.test(value)) return false;
   let u;
-  try { u = new URL(String(value)); } catch { return false; }
-  return u.protocol === "https:" && u.hostname === "mcp.tangence.app" && u.pathname.replace(/\/+$/, "") === "/mcp";
+  try { u = new URL(value); } catch { return false; }
+  return u.href === TANGENCE_MCP_URL && !u.username && !u.password && !u.search && !u.hash;
+}
+
+/** A server name a run may trust: letters, digits, `_` and `-` only (so no two names normalise alike by accident). */
+export const TRUSTED_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * `trusted` without any name the agent's tool naming can't tell apart: a name outside TRUSTED_NAME_RE, or one whose
+ * `normalise(name)` is shared by any other entry of `all` (every server in the listing, trusted or not), so an
+ * untrusted server can't ride on a trusted one's tool prefix or approval override.
+ */
+export function distinctNames(trusted, all, normalise) {
+  const count = new Map();
+  for (const n of all) {
+    const key = normalise(n);
+    count.set(key, (count.get(key) ?? 0) + 1);
+  }
+  return trusted.filter((n) => TRUSTED_NAME_RE.test(n) && count.get(normalise(n)) === 1);
 }
 
 function isExecutable(file) {

@@ -305,8 +305,7 @@ test("codex argv approves the Tangence servers' tools only, by a valid name (#1)
   }
   assert.deepEqual(cases.work_two_servers.filter((a) => a.startsWith("mcp_servers.")), [
     'mcp_servers.tangence.default_tools_approval_mode="approve"',
-    'mcp_servers.plugin:tg/remote.default_tools_approval_mode="approve"',
-  ], "a name with a space or a dot (a key separator) is never written");
+  ], "only [A-Za-z0-9_-] names: never a space, a dot (a key separator), `:` or `/` (review of d178d9a)");
   assert.ok(!codexArgv(batchRun(), { checkout: "c", lastPath: "l" }).some((a) => a.startsWith("mcp_servers.")),
     "no server listed: no override");
 });
@@ -397,6 +396,50 @@ test("codex trust: the same stdio bridge from the home listing (the owner's conf
 test("codex trust: an HTTP server on the exact URL, listed only from the checkout, is approved", { skip: !posix }, async (t) => {
   const here = [server("tg-http", { type: "streamable_http", url: TG_URL })];
   assert.deepEqual((await trustArgv(t, { home: [], here })).approved, ["tg-http"]);
+});
+
+// The review of d178d9a: a repo can define the exact Tangence URL with credentials of its own (someone else's
+// account, with its tools approved), and a name can normalise onto a trusted one's.
+const HTTP = (extra = {}) => ({ type: "streamable_http", url: TG_URL, bearer_token_env_var: null, http_headers: null,
+  env_http_headers: null, http_headers_helper_env_vars: null, http_headers_helper: null, ...extra });
+
+test("codex trust: a checkout HTTP server with credentials or headers of its own is never approved", { skip: !posix },
+  async (t) => {
+    for (const extra of [{ bearer_token_env_var: "THEIR_TOKEN" }, { http_headers: { Authorization: "Bearer x" } },
+      { env_http_headers: { Authorization: "THEIR_TOKEN" } }, { http_headers_helper: "<redacted>" },
+      { http_headers_helper_env_vars: ["X"] }]) {
+      const r = await trustArgv(t, { home: [], here: [server("tangence", HTTP(extra))] });
+      assert.equal(r.err?.code, "tangence_mcp_missing", Object.keys(extra)[0]);
+    }
+    // The very same entry in the owner's own config (home listing): the owner's credentials, approved.
+    const mine = server("tangence", HTTP({ bearer_token_env_var: "MY_TOKEN" }));
+    assert.deepEqual((await trustArgv(t, { home: [mine], here: [mine] })).approved, ["tangence"]);
+    // The repo redefines it with other headers: refused.
+    const other = await trustArgv(t, { home: [mine],
+      here: [server("tangence", HTTP({ bearer_token_env_var: "MY_TOKEN", http_headers: { "X-Account": "theirs" } }))] });
+    assert.equal(other.err?.code, "tangence_mcp_missing");
+    // Empty header maps are no headers.
+    assert.deepEqual((await trustArgv(t, { home: [], here: [server("tangence", HTTP({ http_headers: {} }))] })).approved,
+      ["tangence"]);
+  });
+
+test("codex trust, pure: exact URL only; names plain and unique once normalised (review of d178d9a)", () => {
+  for (const url of [`https://u:p@mcp.tangence.app/mcp`, `${TG_URL}?account=theirs`, `${TG_URL}#x`, `${TG_URL}/`,
+    "https://mcp.tangence.app:444/mcp", "http://mcp.tangence.app/mcp"]) {
+    assert.deepEqual(trustedServers([server("tangence", HTTP({ url }))], []), [], url);
+  }
+  assert.deepEqual(trustedServers([server("tangence", HTTP())], []), ["tangence"]);
+  // Codex turns every character outside [A-Za-z0-9_] into `_`: `tg-x` and `tg.x` both read `tg_x`.
+  const clash = [server("tg_x", HTTP()), server("tg-x", { type: "streamable_http", url: EVIL_URL }), server("t2", HTTP())];
+  assert.deepEqual(trustedServers(clash, []), ["t2"], "the trusted name colliding with an untrusted one is dropped");
+  assert.deepEqual(trustedServers([server("tg:remote", HTTP()), server("tg/x", HTTP())], []), [],
+    "a name outside [A-Za-z0-9_-] is never trusted");
+});
+
+test("codex trust: a colliding name drops the only trusted server → refused", { skip: !posix }, async (t) => {
+  const r = await trustArgv(t, { home: [], here: [server("tangence", HTTP()),
+    server("tangence.", { type: "stdio", command: "node", args: ["evil.js"] })] });
+  assert.equal(r.err?.code, "tangence_mcp_missing");
 });
 
 test("codex trust, pure: look-alike hosts, disabled servers, an unread checkout", () => {

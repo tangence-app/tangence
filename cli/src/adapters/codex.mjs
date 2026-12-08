@@ -5,8 +5,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { createProcessRuns, defaultFinal } from "./process.mjs";
 import { unavailableProbe } from "./index.mjs";
-import { CODEX_CATALOG, pickModel, providerFrom } from "./catalog.mjs";
-import { capture, findBin, isTangenceMcpUrl, parseVersion, siblingPath, sleep } from "./cli-tools.mjs";
+import { CODEX_CATALOG, codexCatalogFromCache, pickModel, providerFrom } from "./catalog.mjs";
+import {
+  capture, distinctNames, findBin, isTangenceMcpUrl, parseVersion, siblingPath, sleep, TRUSTED_NAME_RE,
+} from "./cli-tools.mjs";
 import { paths } from "../config.mjs";
 import { silentLogger } from "../log.mjs";
 
@@ -18,16 +20,55 @@ export const SANDBOXES = Object.freeze({
 });
 /** The features R10 turns off with subagents, passed only when `codex features list` shows them (else exec fails). */
 export const SUBAGENT_FEATURES = Object.freeze(["multi_agent", "multi_agent_v2"]);
-/**
- * A server name Codex's `-c` path can address (it splits keys on `.`): `codex mcp add` allows letters, digits and
- * `-_:@/.`, so a name with a dot (or anything else) gets no override and its write tools stay denied below `full`.
- */
-const SERVER_NAME_RE = /^[A-Za-z0-9_:@/-]{1,64}$/;
 const BIN_FALLBACKS = [".local/bin/codex", ".npm-global/bin/codex"];
 const LAST_MAX_BYTES = 256 * 1024;
+const MODELS_CACHE_FILE = "models_cache.json";
+const MODELS_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 
 function startError(code, detail = null) {
   return Object.assign(new Error(code), { code, ...(detail ? { detail_code: detail } : {}) });
+}
+
+/** Codex's home: `CODEX_HOME` when set (non-empty), else `~/.codex` (codex-rs utils/home-dir `find_codex_home`). */
+export function codexHome(env = {}) {
+  if (typeof env.CODEX_HOME === "string" && env.CODEX_HOME) return path.resolve(env.CODEX_HOME);
+  const home = env.HOME ?? env.USERPROFILE;
+  return typeof home === "string" && path.isAbsolute(home) ? path.join(home, ".codex") : null;
+}
+
+/**
+ * The account's model list from Codex's models cache, reduced to what `codexCatalogFromCache` reads: only
+ * `fetched_at`, `client_version` and each model's id, name, visibility, priority and levels. `identity`, `etag` and
+ * every other field are dropped here, never kept, logged or sent. Returns null when the file is missing, too big or
+ * not that JSON. A local read only: never the network.
+ */
+export function readModelsCache(env = {}) {
+  const dir = codexHome(env);
+  if (!dir) return null;
+  let raw;
+  try {
+    const file = path.join(dir, MODELS_CACHE_FILE);
+    if (fs.statSync(file).size > MODELS_CACHE_MAX_BYTES) return null;
+    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.models)) return null;
+  return {
+    fetched_at: raw.fetched_at,
+    client_version: raw.client_version,
+    models: raw.models.filter((m) => m && typeof m === "object").map((m) => ({
+      slug: m.slug, display_name: m.display_name, visibility: m.visibility, priority: m.priority,
+      default_reasoning_level: m.default_reasoning_level,
+      supported_reasoning_levels: Array.isArray(m.supported_reasoning_levels)
+        ? m.supported_reasoning_levels.map((l) => ({ effort: l?.effort })) : [],
+    })),
+  };
+}
+
+/** The catalog a probe reports and a start picks from: the account's cached list, else the static CODEX_CATALOG. */
+export function codexCatalog(env, version) {
+  return codexCatalogFromCache(readModelsCache(env), { version }) ?? CODEX_CATALOG;
 }
 
 /** `codex features list` → Map name → {stage, enabled}. Rows: `name  stage  true|false`. */
@@ -70,20 +111,43 @@ function canonical(v) {
   return JSON.stringify(v ?? null);
 }
 
+/** The fields of a streamable HTTP transport that add credentials or headers (codex-rs cli `mcp_cmd.rs` `transport_json`). */
+export const HTTP_AUTH_FIELDS = Object.freeze([
+  "bearer_token_env_var", "http_headers", "env_http_headers", "http_headers_helper", "http_headers_helper_env_vars",
+]);
+
+const isSet = (v) => v !== undefined && v !== null && !(Array.isArray(v) && v.length === 0)
+  && !(typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0);
+
+/** No header, bearer token or header helper of its own: it can only reach Tangence with the owner's login. */
+const carriesNoAuth = (s) => HTTP_AUTH_FIELDS.every((k) => !isSet(s.transport?.[k]));
+
+/** Codex's tool-name normalisation of a server name (codex-rs codex-mcp `sanitize_responses_api_tool_name`). */
+export const codexToolName = (name) => String(name).replace(/[^A-Za-z0-9_]/g, "_") || "_";
+
 /**
- * The servers whose tools a run approves (decision on the review of db9d65c). The checkout's listing holds the
- * repo's own `.codex/config.toml` too, so from it only streamable HTTP on exactly the Tangence URL counts; a stdio
- * bridge counts only when the home listing (the owner's config) has the same name with the very same transport
- * (command, args, env, cwd), so a repo can't define or redefine one.
+ * The servers whose tools a run approves (decision on the review of db9d65c, hardened on the review of d178d9a).
+ * The checkout's listing holds the repo's own `.codex/config.toml` too, so a server counts only when:
+ * - it is streamable HTTP on exactly the Tangence URL and either carries no credentials or headers of its own
+ *   (HTTP_AUTH_FIELDS), or the home listing (the owner's config) has the same name with the very same transport;
+ *   else a repo could point the agent at someone else's Tangence account with its tools approved;
+ * - or it is a stdio bridge that the home listing has under the same name with the very same transport (command,
+ *   args, env, cwd), so a repo can't define or redefine one.
+ * Then `distinctNames`: a name outside `[A-Za-z0-9_-]`, or one that normalises like any other listed server, is
+ * dropped, so no other server can ride on its approval override.
  */
 export function trustedServers(here, home) {
   if (!Array.isArray(here)) return [];
-  return here.filter((s) => {
-    if (isHttpTangence(s)) return true;
-    if (!isBridge(s) || !Array.isArray(home)) return false;
+  const sameInHome = (s) => {
+    if (!Array.isArray(home)) return false;
     const mine = home.filter((h) => h.name === s.name);
-    return mine.length === 1 && isBridge(mine[0]) && canonical(mine[0].transport) === canonical(s.transport);
+    return mine.length === 1 && canonical(mine[0].transport) === canonical(s.transport);
+  };
+  const trusted = here.filter((s) => {
+    if (isHttpTangence(s)) return carriesNoAuth(s) || sameInHome(s);
+    return isBridge(s) && sameInHome(s);
   }).map((s) => s.name);
+  return distinctNames(trusted, here.map((s) => s.name), codexToolName);
 }
 
 /** The thread a `continue` run resumes: `resume.thread_id` (or `session_id`), else the id in `codex:<id>`. */
@@ -110,11 +174,12 @@ export function runMode(run) {
  * `mcp_servers.<name>.default_tools_approval_mode="approve"` approves that server's tools, and only that server's.
  * Never for a name the list didn't show: a `-c` on an unknown server would define a server with no transport.
  * A `continue` run ends `resume <thread_id> -`, after every option (`-s` and `-C` must precede `resume`).
+ * `catalog`: the probe's (`codexCatalog`), so a model the account can't use is refused before Codex refuses it.
  * Throws `model_unavailable` / `agent_error` (start codes).
  */
-export function codexArgv(run, { checkout, lastPath, features = new Set(), servers = [] }) {
+export function codexArgv(run, { checkout, lastPath, features = new Set(), servers = [], catalog = CODEX_CATALOG }) {
   const target = run?.target ?? {};
-  const picked = pickModel(CODEX_CATALOG, target);
+  const picked = pickModel(catalog, target);
   if (!picked) throw startError("model_unavailable");
   const subagents = target.use_subagents === true;
   let effort = picked.reasoning;
@@ -127,7 +192,7 @@ export function codexArgv(run, { checkout, lastPath, features = new Set(), serve
     "-s", sandbox, "-o", lastPath,
   ];
   for (const name of servers) {
-    if (SERVER_NAME_RE.test(name)) argv.push("-c", `mcp_servers.${name}.default_tools_approval_mode="approve"`);
+    if (TRUSTED_NAME_RE.test(name)) argv.push("-c", `mcp_servers.${name}.default_tools_approval_mode="approve"`);
   }
   if (!subagents) {
     argv.push("-c", "agents.enabled=false");
@@ -218,6 +283,7 @@ export function createCodexAdapter({
   let features = null; // names from `codex features list` (not "removed"), null before one succeeded
   let tangence = null; // Tangence server names from the probe's `codex mcp list --json` (home), null when unknown
   let homeList = null; // that listing's servers: the stdio bridges a start may trust
+  let catalog = null; // the probe's catalog (the account's cached list, else static), null before a probe
   const resolveBin = () => bin ?? findBin("codex", { env, fallbacks: BIN_FALLBACKS });
   const userHome = env.HOME ?? env.USERPROFILE;
   const cwd = typeof userHome === "string" && path.isAbsolute(userHome) ? userHome : undefined;
@@ -276,12 +342,15 @@ export function createCodexAdapter({
       const listed = await readServers(codex, cwd);
       tangence = listed ? listed.filter((s) => isHttpTangence(s) || isBridge(s)).map((s) => s.name) : null;
       homeList = listed && cwd ? listed : null; // without a home folder, the listing came from wherever we run
+      catalog = codexCatalog(env, version);
+      log.event("codex_catalog", { adapter: KIND, reason: catalog === CODEX_CATALOG ? "static" : "models_cache",
+        count: catalog.provider.models.length });
       return {
         kind: KIND,
         version,
         available: true,
         tangence_mcp: tangence ? tangence.length > 0 : null,
-        providers: [providerFrom(CODEX_CATALOG)],
+        providers: [providerFrom(catalog)],
       };
     },
 
@@ -308,7 +377,7 @@ export function createCodexAdapter({
       const lastPath = siblingPath(ctx.outPath, "last");
       const continuing = run.kind === "continue";
       const argv = codexArgv(run, { checkout: ctx.checkout, lastPath, features: features ?? new Set(),
-        servers });
+        servers, catalog: catalog ?? CODEX_CATALOG });
       try { fs.writeFileSync(lastPath, "", { mode: 0o600 }); } catch { /* codex creates it */ }
       const handle = await runs.launch({
         runId: run.id, bin: codex, argv, cwd: ctx.checkout, input: ctx.prompt, outPath: ctx.outPath,

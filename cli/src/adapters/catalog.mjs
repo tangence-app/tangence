@@ -54,6 +54,67 @@ export const CODEX_CATALOG = deepFreeze({
   },
 });
 
+const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const LEVEL_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const SAFE_LEVELS = Object.freeze(["low", "medium", "high"]);
+// Codex writes `DateTime::<Utc>::MIN_UTC` to mark an invalidated catalog; any time before this is not a fetch.
+const EARLIEST_FETCH_MS = Date.UTC(2020, 0, 1);
+
+/**
+ * The Codex catalog for this account from Codex's own models cache (`$CODEX_HOME/models_cache.json`), or null to
+ * keep CODEX_CATALOG. `cache` is the file's parsed JSON; only `fetched_at`, `client_version` and each model's
+ * `slug`, `display_name`, `visibility`, `priority`, `default_reasoning_level` and `supported_reasoning_levels[].effort`
+ * are read (never `identity` or `etag`). `version` is the installed codex's (`codex --version`).
+ *
+ * Codex's rules (codex-rs models-manager `cache.rs` `load_fresh_file`, `manager.rs` `try_load_cache`,
+ * protocol `openai_models.rs`): an entry counts only for the same client version (`x.y.z`) and a real `fetched_at`
+ * (MIN_UTC = invalidated). The picker shows `visibility: "list"` models sorted by `priority`; the default is the
+ * first of them (`mark_default_by_picker_visibility`). Codex's 300 s TTL is not applied: in Codex it only means
+ * "revalidate with the server" (ETag, usually the same list), so an older entry is still the account's list.
+ * A known model keeps the static entry's levels and names; an unknown one takes the cache's levels (or low/medium/high).
+ */
+export function codexCatalogFromCache(cache, { version } = {}) {
+  if (!cache || typeof cache !== "object" || !Array.isArray(cache.models)) return null;
+  const whole = /^(\d+\.\d+\.\d+)/.exec(String(version ?? ""))?.[1];
+  if (!whole || cache.client_version !== whole) return null;
+  const fetched = typeof cache.fetched_at === "string" ? Date.parse(cache.fetched_at) : NaN;
+  if (!Number.isFinite(fetched) || fetched < EARLIEST_FETCH_MS) return null;
+  const listed = cache.models
+    .filter((m) => m && typeof m === "object" && m.visibility === "list" && typeof m.slug === "string"
+      && MODEL_ID_RE.test(m.slug))
+    .map((m, i) => ({ m, i, p: Number.isInteger(m.priority) ? m.priority : Number.MAX_SAFE_INTEGER }))
+    .sort((a, b) => a.p - b.p || a.i - b.i)
+    .map(({ m }) => m);
+  const seen = new Set();
+  const models = [];
+  for (const m of listed) {
+    if (seen.has(m.slug)) continue;
+    seen.add(m.slug);
+    const known = CODEX_CATALOG.provider.models.find((k) => k.id === m.slug);
+    if (known) {
+      const { default: _d, ...rest } = structuredClone(known);
+      models.push(rest);
+      continue;
+    }
+    const efforts = Array.isArray(m.supported_reasoning_levels)
+      ? [...new Set(m.supported_reasoning_levels.map((l) => l?.effort).filter((e) => typeof e === "string" && LEVEL_RE.test(e)))]
+      : [];
+    const reasoning = efforts.length ? efforts.slice(0, 10) : [...SAFE_LEVELS];
+    const def = typeof m.default_reasoning_level === "string" && reasoning.includes(m.default_reasoning_level)
+      ? m.default_reasoning_level : reasoning.includes("medium") ? "medium" : reasoning[0];
+    const name = typeof m.display_name === "string" && /^[^\p{Cc}]{1,80}$/u.test(m.display_name.trim())
+      ? m.display_name.trim() : m.slug;
+    models.push({ id: m.slug, name, reasoning, default_reasoning: def });
+  }
+  if (models.length === 0) return null;
+  models[0].default = true;
+  return deepFreeze({
+    checked: CODEX_CATALOG.checked,
+    source: "the account's models cache ($CODEX_HOME/models_cache.json)",
+    provider: { ...structuredClone(CODEX_CATALOG.provider), models },
+  });
+}
+
 function deepFreeze(value) {
   if (value && typeof value === "object") {
     for (const v of Object.values(value)) deepFreeze(v);
