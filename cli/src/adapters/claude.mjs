@@ -4,6 +4,7 @@
 // Never `--bare` (it would drop the owner's Pro/Max login); never a shell; the prompt on stdin, then stdin closed.
 // The Tangence MCP must be live in the session: a `system/init` line without it cancels the run and fails it with
 // `tangence_mcp_missing`.
+import path from "node:path";
 import { createProcessRuns, defaultFinal } from "./process.mjs";
 import { unavailableProbe, uuidv5 } from "./index.mjs";
 import { CLAUDE_CODE_CATALOG, HEADLESS_AUTONOMY, pickModel, providerFrom } from "./catalog.mjs";
@@ -16,7 +17,12 @@ export const KIND = "claude_code";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** R10: the autonomy scale as Claude Code permission modes. `ask` has no one to approve: nothing beyond the allowlist. */
 export const PERMISSION_MODES = Object.freeze({ ask: "dontAsk", edits: "acceptEdits", auto: "auto", full: "bypassPermissions" });
-export const READ_ONLY_DENY = Object.freeze(["Edit", "Write", "NotebookEdit"]);
+/**
+ * Triage's deny list: no file tool and no shell. Under `dontAsk` the owner's own `allow` rules still apply (say
+ * `Bash(git:*)`), so Bash is denied outright; deny rules win over allow rules. Read, Grep, Glob and the Tangence tools
+ * stay usable.
+ */
+export const READ_ONLY_DENY = Object.freeze(["Edit", "Write", "NotebookEdit", "Bash"]);
 const DEFAULT_NAMES = Object.freeze(["tangence"]);
 export const SUBAGENT_TOOLS = Object.freeze(["Agent", "Task", "Workflow"]);
 /** `result.subtype` values Claude Code documents for a failed run; anything else is `result_error`. */
@@ -151,13 +157,25 @@ export function mapClaudeLine(obj, handle = {}) {
     if (handle.abort) return { status: "failed", error_code: handle.abort };
     if (obj.is_error !== true && obj.subtype === "success") {
       if (!handle.planMode) return { status: "succeeded" };
-      const text = typeof obj.result === "string" && obj.result.trim() ? obj.result : handle.exitPlan;
+      const text = planText(handle.exitPlan, obj.result);
       return { status: "succeeded", ...(typeof text === "string" && text.trim() ? { plan: text } : {}) };
     }
     const detail = RESULT_ERRORS.includes(obj.subtype) ? obj.subtype : asCode(obj.terminal_reason) ?? "result_error";
     return { status: "failed", error_code: "agent_error", detail_code: detail };
   }
   return null;
+}
+
+/**
+ * The plan a headless plan-mode run ends with: `ExitPlanMode`'s plan (denied in `-p`, so Claude often closes with a
+ * short line like "Plan ready above"), unless the final message is longer (a plan revised after the call).
+ */
+export function planText(exitPlan, result) {
+  const a = typeof exitPlan === "string" && exitPlan.trim() ? exitPlan : null;
+  const b = typeof result === "string" && result.trim() ? result : null;
+  if (!a) return b;
+  if (!b) return a;
+  return b.trim().length > a.trim().length ? b : a;
 }
 
 /** The end of a run: a missing Tangence server wins over the cancel it caused; else the default rule. */
@@ -179,20 +197,24 @@ export function createClaudeAdapter({
   const runs = createProcessRuns({ mapLine: mapClaudeLine, final: claudeFinal, pollMs, graceMs, log });
   let servers = null; // Tangence server names from the last `claude mcp list`, null before one succeeded
   const resolveBin = () => bin ?? findBin("claude", { env, fallbacks: BIN_FALLBACKS });
-  const cwd = typeof env.HOME === "string" && env.HOME.startsWith("/") ? env.HOME : undefined;
+  const home = env.HOME ?? env.USERPROFILE;
+  const cwd = typeof home === "string" && path.isAbsolute(home) ? home : undefined;
 
-  async function readMcp(claude) {
-    const res = await exec(claude, ["mcp", "list"], { env, cwd, timeoutMs: 11_000 });
+  /**
+   * `claude mcp list` → the Tangence servers, or null when it failed. From `dir` (the checkout at start) it also
+   * sees the servers added in local or project scope for that checkout, and its `.mcp.json`; the probe runs it from
+   * the home folder (user scope), and only the probe's answer is kept for later runs.
+   */
+  async function readMcp(claude, dir = cwd) {
+    const res = await exec(claude, ["mcp", "list"], { env, cwd: dir, timeoutMs: 11_000 });
     if (res.code !== 0) return null;
-    const found = parseMcpList(res.stdout).filter((s) => s.tangence);
-    servers = found.map((s) => s.name);
-    return found;
+    return parseMcpList(res.stdout).filter((s) => s.tangence);
   }
 
-  function prepare(handle, { planMode, sessionId }) {
+  function prepare(handle, { planMode, sessionId, names }) {
     handle.planMode = planMode;
     // Before any `mcp list` (a restarted connector): the name `claude mcp add` gives it; its tools also count.
-    handle.mcpNames = servers ?? DEFAULT_NAMES;
+    handle.mcpNames = names ?? servers ?? DEFAULT_NAMES;
     handle.sessionId = sessionId ?? null;
     handle.onAbort = () => { runs.cancel(handle).catch(() => {}); };
     return handle;
@@ -208,6 +230,7 @@ export function createClaudeAdapter({
       const version = v.code === 0 ? parseVersion(v.stdout) : null;
       if (!version) return unavailableProbe(KIND);
       const found = await readMcp(claude);
+      if (found) servers = found.map((s) => s.name);
       const autonomy = isRoot() ? HEADLESS_AUTONOMY.filter((l) => l !== "full") : undefined; // refused as root
       return {
         kind: KIND,
@@ -221,10 +244,11 @@ export function createClaudeAdapter({
     async start(run, ctx) {
       const claude = resolveBin();
       if (!claude) throw startError("adapter_unavailable");
-      if (servers === null) await readMcp(claude);
-      if (servers !== null && servers.length === 0) throw startError("tangence_mcp_missing");
-      // `mcp list` failed: try the name `claude mcp add` gives it; system/init decides.
-      const names = servers ?? DEFAULT_NAMES;
+      // Listed from the checkout: a server in local or project scope counts. `system/init` has the final word.
+      const here = await readMcp(claude, ctx.checkout);
+      if (here && here.length === 0) throw startError("tangence_mcp_missing");
+      // `mcp list` failed: the probe's names, else the name `claude mcp add` gives it; system/init decides.
+      const names = here ? here.map((s) => s.name) : servers ?? DEFAULT_NAMES;
       const first = run.kind !== "continue";
       const sessionId = first ? uuidv5(run.id) : resumeSessionId(run);
       const argv = claudeArgv(run, { servers: names, sessionId, strict: strictMcpRequested(env) });
@@ -232,7 +256,7 @@ export function createClaudeAdapter({
         runId: run.id, bin: claude, argv, cwd: ctx.checkout, input: ctx.prompt, outPath: ctx.outPath,
         env: ctx.env ?? env, spawn,
       });
-      prepare(handle, { planMode: runMode(run) === "plan", sessionId });
+      prepare(handle, { planMode: runMode(run) === "plan", sessionId, names });
       ctx.onSpawn?.({ pid: handle.pid, external: { session_id: sessionId } });
       return {
         external: { session_id: sessionId },

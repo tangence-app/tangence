@@ -107,7 +107,7 @@
     "--permission-mode",
     "dontAsk",
     "--disallowedTools",
-    "Edit,Write,NotebookEdit,Agent,Task,Workflow",
+    "Edit,Write,NotebookEdit,Bash,Agent,Task,Workflow",
     "--session-id",
     "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
   ],
@@ -127,7 +127,7 @@
     "--permission-mode",
     "dontAsk",
     "--disallowedTools",
-    "Edit,Write,NotebookEdit",
+    "Edit,Write,NotebookEdit,Bash",
     "--session-id",
     "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
   ],

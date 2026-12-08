@@ -2,13 +2,14 @@
 // (orchestration protocol 2) with a session the owner issued with `tangence t3 login`.
 //
 // 1. Find the server: `t3.url` in connector.json; else <T3CODE_HOME or ~/.t3>/userdata/server-runtime.json (its pid
-//    alive, its origin); else http://127.0.0.1:3773. `/.well-known/t3/environment` must say protocol 2; the
-//    environment id, not the port, identifies the server.
+//    alive, its origin); else http://127.0.0.1:3773. Plain http only on a loopback address. `/.well-known/t3/environment`
+//    must say protocol 2.
 // 2. Sign in: `t3 auth session issue` (re-issued below 7 days left, the old one revoked), or a pairing token
-//    exchanged at /oauth/token. Stored in ~/.tangence/t3-session.json (0600).
+//    exchanged at /oauth/token. Stored in ~/.tangence/t3-session.json (0600) with the origin and environment id it
+//    was issued for: the token goes to that exact origin only (the public environment id proves nothing alone).
 // 3. Socket: a ticket from /api/auth/websocket-ticket/rpc, then /ws?orchestrationProtocol=2&wsTicket=… (t3rpc.mjs).
 // 4. Catalog from `server.getConfig`, kept fresh by `subscribeServerConfig`.
-// 5. Project: the deepest T3 project whose root holds the checkout (unarchived, or created).
+// 5. Project: the T3 project whose root is the checkout itself (unarchived, or created).
 // 6. Launch: `orchestration.launchThread`, commandId = uuidv5(run_id), so a retry returns the same thread.
 // 7. Watch: `orchestration.subscribeThread`; the thread's last run maps to the run's status.
 // 8. Links: the hosted app, the machine's T3 web origin (only a local address), the t3code:// deep link.
@@ -23,7 +24,9 @@ import { unavailableProbe, uuidv5 } from "./index.mjs";
 import { connectRpc, T3RpcError } from "./t3rpc.mjs";
 import { capture, findBin, parseVersion } from "./cli-tools.mjs";
 import { loadConnector, paths, readJson, writeJsonAtomic, ensureDir } from "../config.mjs";
+import { runGit } from "../repos.mjs";
 import { isAlive } from "../spawn.mjs";
+import { terminalSafe } from "../pair.mjs";
 import { silentLogger } from "../log.mjs";
 
 export const KIND = "t3_code";
@@ -86,7 +89,7 @@ export function runtimeStatePath(env = process.env) {
   return home ? path.join(home, "userdata", "server-runtime.json") : null;
 }
 
-function urlOrigin(value) {
+export function urlOrigin(value) {
   try {
     const u = new URL(String(value));
     if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password) return null;
@@ -96,20 +99,34 @@ function urlOrigin(value) {
   }
 }
 
+/** True for https, or http on a loopback address: where a bearer token may go (security review 05 #1). */
+export function secureOrigin(origin) {
+  let u;
+  try { u = new URL(origin); } catch { return false; }
+  if (u.protocol === "https:") return true;
+  if (u.protocol !== "http:") return false;
+  const host = u.hostname.replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "::1" || (net.isIP(host) === 4 && host.split(".")[0] === "127");
+}
+
 /**
- * Where to look for the server, in order: `[{origin, source}]`. `t3.url` alone when it is set; else the runtime
- * file's origin when its pid is alive, then the default port.
+ * Where to look for the server, in order: `[{origin, source}]`. `t3.url` alone when it is set (plain http on a
+ * non-loopback host is refused: `t3_auth`/`insecure_origin`); else the runtime file's origin when its pid is alive
+ * and it is https or loopback, then the default port.
  */
 export function candidateOrigins({ env = process.env, cfg = null, alive = isAlive } = {}) {
   const configured = urlOrigin(cfg?.t3?.url);
-  if (configured) return [{ origin: configured, source: "config" }];
+  if (configured) {
+    if (!secureOrigin(configured)) throw new T3Error("t3_auth", "insecure_origin");
+    return [{ origin: configured, source: "config" }];
+  }
   const out = [];
   const file = runtimeStatePath(env);
   if (file) {
     let state = null;
     try { state = JSON.parse(fs.readFileSync(file, "utf8")); } catch { state = null; }
     const origin = urlOrigin(state?.origin);
-    if (origin && Number.isInteger(state?.pid) && alive(state.pid)) out.push({ origin, source: "runtime" });
+    if (origin && secureOrigin(origin) && Number.isInteger(state?.pid) && alive(state.pid)) out.push({ origin, source: "runtime" });
   }
   if (!out.some((c) => c.origin === DEFAULT_ORIGIN)) out.push({ origin: DEFAULT_ORIGIN, source: "default" });
   return out;
@@ -137,39 +154,58 @@ async function httpJson(fetchFn, origin, pathname, {
 }
 
 /**
- * Finds the server and reads its environment. `environmentId`: the signed-in session's; a server with another id
- * is skipped (and `t3_auth`/`environment_mismatch` is thrown when no other answers). Returns
- * `{origin, environmentId, serverVersion, source}`. Throws `t3_not_running`, or `t3_protocol`/`protocol_mismatch`.
+ * Finds the server and reads its environment (no token is sent). `environmentId` and `origin`: the signed-in
+ * session's; a server with another id, or at another origin, is skipped (and `t3_auth`/`environment_mismatch` or
+ * `origin_mismatch` is thrown when no other answers). Returns `{origin, environmentId, serverVersion, source}`.
+ * Throws `t3_not_running`, `t3_auth`/`insecure_origin`, or `t3_protocol`/`protocol_mismatch`.
  */
 export async function discover({ env = process.env, cfg = null, fetch: fetchFn = globalThis.fetch, environmentId = null,
-  alive = isAlive, timeoutMs = 3_000 } = {}) {
+  origin: pinned = null, alive = isAlive, timeoutMs = 3_000 } = {}) {
   let mismatch = null;
+  let moved = false;
   let protocol = null;
   for (const c of candidateOrigins({ env, cfg, alive })) {
     let res;
     try { res = await httpJson(fetchFn, c.origin, "/.well-known/t3/environment", { timeoutMs }); } catch { continue; }
     const d = res.body;
     if (res.status !== 200 || !d || typeof d.environmentId !== "string" || !OPAQUE.test(d.environmentId)) continue;
+    // Only a version number ever reaches a terminal or a log: the field is the server's text.
+    const serverVersion = typeof d.serverVersion === "string" ? parseVersion(d.serverVersion) ?? null : null;
     if (d.orchestrationProtocolVersion !== PROTOCOL) {
       protocol ??= { version: Number.isInteger(d.orchestrationProtocolVersion) ? d.orchestrationProtocolVersion : 1,
-        serverVersion: typeof d.serverVersion === "string" ? d.serverVersion : null };
+        serverVersion };
       continue;
     }
     if (environmentId && d.environmentId !== environmentId) {
       mismatch = d.environmentId;
       continue;
     }
-    return { origin: c.origin, environmentId: d.environmentId, source: c.source,
-      serverVersion: typeof d.serverVersion === "string" ? parseVersion(d.serverVersion) ?? null : null };
+    if (pinned && c.origin !== pinned) {
+      moved = true;
+      continue;
+    }
+    return { origin: c.origin, environmentId: d.environmentId, source: c.source, serverVersion };
   }
   if (protocol) throw Object.assign(new T3Error("t3_protocol", "protocol_mismatch"), protocol);
+  if (moved) throw new T3Error("t3_auth", "origin_mismatch");
   if (mismatch) throw new T3Error("t3_auth", "environment_mismatch");
   throw new T3Error("t3_not_running");
 }
 
+/**
+ * Finds the server a session was issued for: the same environment at the same origin, or throws (`t3_auth`
+ * `origin_unpinned` for a session stored without its origin, `origin_mismatch`, `environment_mismatch`). The token is
+ * only ever sent to the origin this returns.
+ */
+export function discoverFor(s, opts) {
+  const pinned = urlOrigin(s?.origin);
+  if (!pinned || !secureOrigin(pinned)) return Promise.reject(new T3Error("t3_auth", "origin_unpinned"));
+  return discover({ ...opts, environmentId: s.environment_id, origin: pinned });
+}
+
 // ---- the session -------------------------------------------------------------------------------------------------
 
-/** `{token, session_id, expires_at, environment_id, method: "cli"|"pair", issued_at}` or null. */
+/** `{token, session_id, expires_at, environment_id, origin, method: "cli"|"pair", issued_at}` or null. */
 export function loadSession(home) {
   let s;
   try { s = readJson(paths(home).t3Session); } catch { return null; }
@@ -339,8 +375,10 @@ export function launchChoice(catalog, run) {
       ? target.reasoning : m.defaultReasoning;
     if (value) options.push({ id: m.reasoningId, value });
   }
-  // The level asked (already capped to max_autonomy), else the highest one below it the provider supports.
-  const want = LEVELS.includes(target.autonomy) ? target.autonomy : "auto";
+  // The level asked (already capped to max_autonomy), else the highest one below it the provider supports. Triage
+  // only reads and routes: `ask` at most (review 05 #9), whatever the target says.
+  let want = LEVELS.includes(target.autonomy) ? target.autonomy : "auto";
+  if (run?.kind === "triage" && LEVELS.indexOf(want) > 0) want = "ask";
   const level = LEVELS.slice(0, LEVELS.indexOf(want) + 1).reverse().find((l) => p.autonomy.includes(l));
   if (!level) throw new T3Error("model_unavailable", "autonomy");
   const plan = run.kind !== "triage" && target.plan_mode === true;
@@ -359,23 +397,20 @@ function realpathOr(p, realpath) {
   try { return realpath(p); } catch { return null; }
 }
 
-function inside(child, root) {
-  if (child === root) return true;
-  const rel = path.relative(root, child);
-  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
-}
-
-/** The deepest live project whose real root holds the checkout's real path: `{project, archived}` or null. */
+/**
+ * The live project whose real root is the checkout's real path (the repo root: a slot's path is the git top level),
+ * `{project, archived}`, or null (one is created). A parent folder registered as a project (e.g. ~/Dev) never
+ * captures the checkout (review 05 #13). An unarchived match wins over an archived one.
+ */
 export function pickProject(projects, checkout, { realpath = fs.realpathSync } = {}) {
   const target = realpathOr(checkout, realpath) ?? checkout;
   let best = null;
   for (const p of Array.isArray(projects) ? projects : []) {
     if (!p || p.deletedAt || typeof p.id !== "string" || typeof p.workspaceRoot !== "string") continue;
-    const root = realpathOr(p.workspaceRoot, realpath);
-    if (!root || !inside(target, root)) continue;
-    if (!best || root.length > best.root.length) best = { project: p, root };
+    if (realpathOr(p.workspaceRoot, realpath) !== target) continue;
+    if (!best || (best.archivedAt && !p.archivedAt)) best = p;
   }
-  return best ? { project: best.project, archived: Boolean(best.project.archivedAt) } : null;
+  return best ? { project: best, archived: Boolean(best.archivedAt) } : null;
 }
 
 // ---- the thread --------------------------------------------------------------------------------------------------
@@ -410,13 +445,39 @@ export function threadLinks(origin, environmentId, threadId) {
   return links;
 }
 
-/** The launch payload (R12 step 6). */
+/** A branch name safe to put in a ref (`origin/<name>`), or null. */
+export function plainBranch(name) {
+  return typeof name === "string" && /^[A-Za-z0-9._/-]{1,200}$/.test(name) && !name.includes("..")
+    && !name.startsWith("-") ? name : null;
+}
+
+/**
+ * The checkout's default branch from git, for a slot that has none: `origin/HEAD`, else `origin/main` or
+ * `origin/master` when that remote branch exists. Null when none is known.
+ */
+export async function gitDefaultBranch(checkout, { git = runGit } = {}) {
+  const head = await git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], { cwd: checkout });
+  if (typeof head === "string" && head.startsWith("origin/")) {
+    const b = plainBranch(head.slice("origin/".length));
+    if (b) return b;
+  }
+  for (const b of ["main", "master"]) {
+    if (await git(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${b}`], { cwd: checkout })) return b;
+  }
+  return null;
+}
+
+/**
+ * The launch payload (R12 step 6). A batch's worktree starts from `origin/<default branch>`, never the checkout's
+ * current HEAD (a feature branch the owner is on isn't the batch's base, review 05 #13): without a default branch
+ * it throws `agent_error`/`default_branch_unknown`.
+ */
 export function launchPayload(run, { projectId, choice, prompt, defaultBranch = null, threadId }) {
-  const branch = typeof defaultBranch === "string" && /^[A-Za-z0-9._/-]{1,200}$/.test(defaultBranch)
-    && !defaultBranch.includes("..") ? defaultBranch : null;
+  const branch = plainBranch(defaultBranch);
+  if (run.kind !== "triage" && !branch) throw new T3Error("agent_error", "default_branch_unknown");
   const workspaceStrategy = run.kind === "triage"
     ? { type: "root" }
-    : branch ? { type: "worktree", baseRef: `origin/${branch}`, startFromOrigin: true } : { type: "worktree", baseRef: "HEAD" };
+    : { type: "worktree", baseRef: `origin/${branch}`, startFromOrigin: true };
   const title = run.kind === "triage" ? `Tangence triage ${run.project_id}` : `Tangence batch ${run.batch_id}`;
   return {
     commandId: uuidv5(run.id),
@@ -510,8 +571,8 @@ function isFinal(ev) {
 export function createT3Adapter({
   log = silentLogger, home = null, env = process.env, fetch: fetchFn = globalThis.fetch,
   WebSocket = globalThis.WebSocket, exec = capture, now = () => Date.now(), alive = isAlive,
-  settleMs = 5_000, cancelWaitMs = 30_000, reconnectMs = [1_000, 2_000, 5_000, 10_000, 30_000], pingMs = 10_000,
-  realpath = fs.realpathSync,
+  settleMs = 5_000, restartSettleMs = 60_000, cancelWaitMs = 30_000, reconnectMs = [1_000, 2_000, 5_000, 10_000, 30_000],
+  pingMs = 10_000, realpath = fs.realpathSync, git = runGit,
 } = {}) {
   let shared = null; // Promise<{client, conn}>
   let users = 0;
@@ -539,7 +600,8 @@ export function createT3Adapter({
       if (!bin) return old;
       try {
         const fresh = await issueWithCli({ exec, env, bin });
-        const next = { ...fresh, environment_id: old.environment_id, issued_at: new Date(now()).toISOString() };
+        const next = { ...fresh, environment_id: old.environment_id, origin: old.origin,
+          issued_at: new Date(now()).toISOString() };
         saveSession(home, next);
         log.event("t3_session_reissued", { adapter: KIND });
         if (old.session_id) await revokeWithCli({ exec, env, bin, sessionId: old.session_id }).catch(() => false);
@@ -554,7 +616,7 @@ export function createT3Adapter({
 
   async function openConnection() {
     const s = await session();
-    const conn = await discover({ env, cfg: cfg(), fetch: fetchFn, environmentId: s.environment_id, alive });
+    const conn = await discoverFor(s, { env, cfg: cfg(), fetch: fetchFn, alive });
     let res = await httpJson(fetchFn, conn.origin, "/api/auth/websocket-ticket/rpc", { method: "POST", token: s.token });
     if (res.status === 404) res = await httpJson(fetchFn, conn.origin, "/api/auth/websocket-ticket", { method: "POST", token: s.token });
     if (res.status === 401 || res.status === 403) throw new T3Error("t3_auth", "ticket_refused");
@@ -663,6 +725,9 @@ export function createT3Adapter({
   async function* follow(handle) {
     let failures = 0;
     let lastKey = null;
+    // After a dropped connection (T3 Code restarting), an ended run may be followed by its continuation: the settle
+    // window is longer until the thread is seen working again (review 05 #12).
+    let recovering = false;
     while (!handle.abandoned) {
       const state = { runs: new Map(), plans: new Map(), requests: new Map(), synced: false };
       let broken = null; // the stream's end: an error, or "ended"
@@ -686,24 +751,41 @@ export function createT3Adapter({
           (err) => { broken ??= err; handle.poke(); });
         let settleUntil = null;
         while (!handle.abandoned && !broken) {
-          if (handle.cancelRequested) {
+          if (handle.cancelRequested && state.synced) {
+            // `cancelled` only once T3 Code shows the run stopped (review 05 #12); a run that ended another way
+            // first reports how it ended; one still working after the wait is a failed stop.
             const run = lastRun(state.runs);
-            const settled = !run || !ACTIVE_RUN.has(run.status) || mapThread(state).detail_code === "plan_ready";
-            if (settled || now() - handle.cancelAt >= cancelWaitMs) {
+            const ev = mapThread(state);
+            let end = null;
+            if (!run || run.status === "cancelled" || run.status === "interrupted" || ev.detail_code === "plan_ready") {
+              end = { status: "cancelled" };
+            } else if (!ACTIVE_RUN.has(run.status) && isFinal(ev)) {
+              end = ev;
+            } else if (now() - handle.cancelAt >= cancelWaitMs) {
+              end = { status: "failed", error_code: "agent_error", detail_code: "t3_stop_failed" };
+            }
+            if (end) {
               sub.cancel();
               letGo();
-              yield { status: "cancelled" };
+              yield end;
               return;
             }
+          } else if (handle.cancelRequested && now() - handle.cancelAt >= cancelWaitMs) {
+            sub.cancel();
+            letGo();
+            yield { status: "failed", error_code: "agent_error", detail_code: "t3_stop_failed" };
+            return;
           }
           if (state.synced && changed) {
             changed = false;
             failures = 0;
             const ev = mapThread(state);
             if (isFinal(ev)) {
-              settleUntil ??= now() + settleMs; // a continuation run may follow; wait for a quiet moment
+              // A continuation run may follow; wait for a quiet moment (longer just after a reconnect).
+              settleUntil ??= now() + (recovering ? restartSettleMs : settleMs);
             } else {
               settleUntil = null;
+              recovering = false;
               if (ev.detail_code === "plan_ready") handle.planSince ??= now();
               else handle.planSince = null;
               const key = `${ev.status}|${ev.detail_code ?? ""}`;
@@ -729,7 +811,8 @@ export function createT3Adapter({
             yield { status: "failed", error_code: "plan_expired" };
             return;
           }
-          await handle.wait(settleUntil !== null ? Math.max(10, settleUntil - now()) : 60_000);
+          const cancelLeft = handle.cancelRequested ? Math.max(10, handle.cancelAt + cancelWaitMs - now()) : Infinity;
+          await handle.wait(Math.min(cancelLeft, settleUntil !== null ? Math.max(10, settleUntil - now()) : 60_000));
         }
         sub.cancel();
       } catch (err) {
@@ -750,6 +833,7 @@ export function createT3Adapter({
       // T3 Code restarting, the socket dropped, the server busy: follow again after a pause.
       const delay = reconnectMs[Math.min(failures, reconnectMs.length - 1)];
       failures += 1;
+      recovering = true;
       log.event("t3_watch_retry", { run_id: handle.runId, code: typeof code === "string" ? code : "error", delay_ms: delay });
       await handle.wait(delay);
     }
@@ -763,6 +847,8 @@ export function createT3Adapter({
     async probe() {
       if (!home || !loadSession(home)) return unavailableProbe(KIND);
       try {
+        // Every probe (5 min) renews a CLI session nearing its end, even while the socket stays open (review 05 #6).
+        await session();
         return await withClient(async (client, conn) => {
           const catalog = await readCatalog(client);
           watchConfig();
@@ -795,8 +881,9 @@ export function createT3Adapter({
           if (projects.status !== 200 || !Array.isArray(projects.body?.projects)) throw new T3Error("t3_protocol", "projects");
           const projectId = await ensureProject(conn, projects.body.projects, run, ctx.checkout);
           const slot = cfg()?.slots?.[run.slot_id];
-          const payload = launchPayload(run, { projectId, choice, prompt: ctx.prompt, threadId,
-            defaultBranch: slot?.default_branch ?? null });
+          const defaultBranch = run.kind === "triage" ? null
+            : plainBranch(slot?.default_branch) ?? await gitDefaultBranch(ctx.checkout, { git });
+          const payload = launchPayload(run, { projectId, choice, prompt: ctx.prompt, threadId, defaultBranch });
           ctx.onSpawn?.({ external: { thread_id: threadId } });
           let result;
           try {
@@ -817,13 +904,15 @@ export function createT3Adapter({
             resume_command: null,
             handle,
             pid: null,
+            // The provider lacks the runtime mode asked: a lower one was launched; the runner reports it.
+            ...(choice.lowered ? { detail_code: "autonomy_lowered" } : {}),
           };
         });
       } catch (err) {
         const code = startCode(err);
-        log.event("t3_start_failed", { run_id: run.id, adapter: KIND, code,
-          detail_code: typeof err?.detail === "string" ? err.detail : undefined });
-        throw Object.assign(new Error(code), { code });
+        const detail = typeof err?.detail === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(err.detail) ? err.detail : undefined;
+        log.event("t3_start_failed", { run_id: run.id, adapter: KIND, code, detail_code: detail });
+        throw Object.assign(new Error(code), { code, ...(detail ? { detail_code: detail } : {}) });
       }
     },
 
@@ -848,7 +937,8 @@ export function createT3Adapter({
     async reattach(record) {
       const threadId = record?.external?.thread_id;
       if (typeof threadId !== "string" || !OPAQUE.test(threadId)) throw new T3Error("agent_error", "no_thread");
-      const since = record.status === "waiting" ? Date.parse(record.updated_at ?? "") : NaN;
+      // When the plan started waiting, as the runner stored it; a record from before plan_since: its last write.
+      const since = record.status === "waiting" ? Date.parse(record.plan_since ?? record.updated_at ?? "") : NaN;
       return makeHandle({ runId: record.run_id, threadId, planSince: Number.isFinite(since) ? since : null });
     },
 
@@ -895,9 +985,15 @@ export async function t3DoctorLines({ home, env = process.env, cfg = null, fetch
   }
   let conn;
   try {
-    conn = await discover({ env, cfg, fetch: fetchFn, environmentId: s.environment_id, alive });
+    conn = await discoverFor(s, { env, cfg, fetch: fetchFn, alive });
   } catch (err) {
-    if (err.detail === "protocol_mismatch") {
+    if (err.detail === "insecure_origin") {
+      lines.push({ level: "fail", text: "t3_code: t3.url is plain http on an address that isn't this machine.",
+        more: ["Use https, or a loopback address: tangence config set t3.url <url>"] });
+    } else if (err.detail === "origin_mismatch" || err.detail === "origin_unpinned") {
+      lines.push({ level: "fail", text: "t3_code: T3 Code answers at another address than the one tangence signed in to.",
+        more: ["Sign in again: tangence t3 login"] });
+    } else if (err.detail === "protocol_mismatch") {
       lines.push({ level: "fail", text: `t3_code ${err.serverVersion ?? ""}`.trimEnd()
         + `: T3 Code speaks orchestration protocol ${err.version}; this tangence needs ${PROTOCOL}.`,
       more: ["Update T3 Code, or a tangence release that supports it."] });
@@ -946,12 +1042,16 @@ export async function t3DoctorLines({ home, env = process.env, cfg = null, fetch
  * works. Returns the exit code.
  */
 export async function t3Login({ home, env = process.env, cfg = null, fetch: fetchFn = globalThis.fetch, exec = capture,
-  out, pairToken = null, now = () => Date.now(), alive = isAlive }) {
+  out: rawOut, pairToken = null, now = () => Date.now(), alive = isAlive }) {
+  const out = (line) => rawOut(terminalSafe(line, 400)); // server text (a version, an id) is in some lines
   let conn;
   try {
     conn = await discover({ env, cfg, fetch: fetchFn, alive });
   } catch (err) {
-    if (err.detail === "protocol_mismatch") {
+    if (err.detail === "insecure_origin") {
+      out("t3.url is plain http on an address that isn't this machine: tangence won't send a session there.");
+      out("Use https, or a loopback address: tangence config set t3.url <url>");
+    } else if (err.detail === "protocol_mismatch") {
       out(`T3 Code ${err.serverVersion ?? ""} speaks orchestration protocol ${err.version}; this tangence needs ${PROTOCOL}.`.replace("  ", " "));
     } else {
       out("T3 Code isn't running on this machine. Start it, then run `tangence t3 login` again.");
@@ -985,7 +1085,9 @@ export async function t3Login({ home, env = process.env, cfg = null, fetch: fetc
     return 1;
   }
   const old = loadSession(home);
-  saveSession(home, { ...issued, environment_id: conn.environmentId, issued_at: new Date(now()).toISOString() });
+  // Pinned: the token is only ever sent back to this origin and this environment (security review 05 #1).
+  saveSession(home, { ...issued, environment_id: conn.environmentId, origin: conn.origin,
+    issued_at: new Date(now()).toISOString() });
   if (old?.session_id && old.session_id !== issued.session_id) await revokeWithCli({ exec, env, bin, sessionId: old.session_id }).catch(() => false);
   out(`Signed in to T3 Code ${conn.serverVersion ?? ""} (environment ${conn.environmentId}).`.replace("  ", " "));
   out(issued.method === "cli"

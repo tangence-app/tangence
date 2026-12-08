@@ -18,11 +18,16 @@ export const SANDBOXES = Object.freeze({
 });
 /** The features R10 turns off with subagents, passed only when `codex features list` shows them (else exec fails). */
 export const SUBAGENT_FEATURES = Object.freeze(["multi_agent", "multi_agent_v2"]);
+/**
+ * A server name Codex's `-c` path can address (it splits keys on `.`): `codex mcp add` allows letters, digits and
+ * `-_:@/.`, so a name with a dot (or anything else) gets no override and its write tools stay denied below `full`.
+ */
+const SERVER_NAME_RE = /^[A-Za-z0-9_:@/-]{1,64}$/;
 const BIN_FALLBACKS = [".local/bin/codex", ".npm-global/bin/codex"];
 const LAST_MAX_BYTES = 256 * 1024;
 
-function startError(code) {
-  return Object.assign(new Error(code), { code });
+function startError(code, detail = null) {
+  return Object.assign(new Error(code), { code, ...(detail ? { detail_code: detail } : {}) });
 }
 
 /** `codex features list` → Map name → {stage, enabled}. Rows: `name  stage  true|false`. */
@@ -63,10 +68,16 @@ export function runMode(run) {
 
 /**
  * The argv for a run (R14), pure. `features`: names `codex features list` showed (subagents off disables those of
- * SUBAGENT_FEATURES it has). A `continue` run ends `resume <thread_id> -`, after every option (`-s` and `-C` must
- * precede `resume`). Throws `model_unavailable` / `agent_error` (start codes).
+ * SUBAGENT_FEATURES it has). `servers`: the Tangence servers `codex mcp list --json` showed. Under
+ * `approval_policy="never"` Codex denies every MCP tool that needs approval (annotated destructive or open-world)
+ * unless the sandbox is `danger-full-access` (codex-rs `mcp_permission_prompt_is_auto_approved`), so Tangence's
+ * writes (`start_batch`, `complete_tasks`, `triage_tasks`…) would fail at `ask`, `edits` and `auto`:
+ * `mcp_servers.<name>.default_tools_approval_mode="approve"` approves that server's tools, and only that server's.
+ * Never for a name the list didn't show: a `-c` on an unknown server would define a server with no transport.
+ * A `continue` run ends `resume <thread_id> -`, after every option (`-s` and `-C` must precede `resume`).
+ * Throws `model_unavailable` / `agent_error` (start codes).
  */
-export function codexArgv(run, { checkout, lastPath, features = new Set() }) {
+export function codexArgv(run, { checkout, lastPath, features = new Set(), servers = [] }) {
   const target = run?.target ?? {};
   const picked = pickModel(CODEX_CATALOG, target);
   if (!picked) throw startError("model_unavailable");
@@ -80,6 +91,9 @@ export function codexArgv(run, { checkout, lastPath, features = new Set() }) {
     "-c", `model_reasoning_effort="${effort}"`, "-c", 'approval_policy="never"',
     "-s", sandbox, "-o", lastPath,
   ];
+  for (const name of servers) {
+    if (SERVER_NAME_RE.test(name)) argv.push("-c", `mcp_servers.${name}.default_tools_approval_mode="approve"`);
+  }
   if (!subagents) {
     argv.push("-c", "agents.enabled=false");
     for (const f of SUBAGENT_FEATURES) if (features.has(f)) argv.push("--disable", f);
@@ -169,7 +183,14 @@ export function createCodexAdapter({
   let features = null; // names from `codex features list` (not "removed"), null before one succeeded
   let tangence = null; // Tangence server names from `codex mcp list --json`, null when unknown
   const resolveBin = () => bin ?? findBin("codex", { env, fallbacks: BIN_FALLBACKS });
-  const cwd = typeof env.HOME === "string" && env.HOME.startsWith("/") ? env.HOME : undefined;
+  const userHome = env.HOME ?? env.USERPROFILE;
+  const cwd = typeof userHome === "string" && path.isAbsolute(userHome) ? userHome : undefined;
+
+  /** `codex mcp list --json` from `dir` (a project's `.codex/config.toml` counts there) → names, or null. */
+  async function readMcp(codex, dir = cwd) {
+    const res = await exec(codex, ["mcp", "list", "--json"], { env, cwd: dir, timeoutMs: 4_000 });
+    return res.code === 0 ? parseMcpJson(res.stdout) : null;
+  }
 
   async function readFeatures(codex) {
     const res = await exec(codex, ["features", "list"], { env, cwd, timeoutMs: 4_000 });
@@ -216,8 +237,7 @@ export function createCodexAdapter({
       const version = v.code === 0 ? parseVersion(v.stdout) : null;
       if (!version) return unavailableProbe(KIND);
       await readFeatures(codex);
-      const mcp = await exec(codex, ["mcp", "list", "--json"], { env, cwd, timeoutMs: 4_000 });
-      tangence = mcp.code === 0 ? parseMcpJson(mcp.stdout) : null;
+      tangence = await readMcp(codex);
       return {
         kind: KIND,
         version,
@@ -230,11 +250,23 @@ export function createCodexAdapter({
     async start(run, ctx) {
       const codex = resolveBin();
       if (!codex) throw startError("adapter_unavailable");
-      if (Array.isArray(tangence) && tangence.length === 0) throw startError("tangence_mcp_missing");
-      if (features === null && run.target?.use_subagents !== true) await readFeatures(codex);
+      // Listed from the checkout: a server in its project config counts. Unknown (an older codex): the probe's names.
+      const here = await readMcp(codex, ctx.checkout);
+      const servers = here ?? tangence;
+      if (Array.isArray(servers) && servers.length === 0) throw startError("tangence_mcp_missing");
+      if (run.target?.use_subagents !== true) {
+        // R10: subagents off must be enforced. `--disable` of a feature this codex doesn't know fails exec
+        // ("Unknown feature flag", codex-rs cli/src/main.rs `validate_feature`), so the list decides what to pass.
+        // Not read yet (the probe failed): read it now, once more on failure, and refuse the run when it still
+        // can't be read rather than start it with subagents possibly on.
+        if (features === null) await readFeatures(codex);
+        if (features === null) await readFeatures(codex);
+        if (features === null) throw startError("agent_error", "features_unknown");
+      }
       const lastPath = siblingPath(ctx.outPath, "last");
       const continuing = run.kind === "continue";
-      const argv = codexArgv(run, { checkout: ctx.checkout, lastPath, features: features ?? new Set() });
+      const argv = codexArgv(run, { checkout: ctx.checkout, lastPath, features: features ?? new Set(),
+        servers: servers ?? [] });
       try { fs.writeFileSync(lastPath, "", { mode: 0o600 }); } catch { /* codex creates it */ }
       const handle = await runs.launch({
         runId: run.id, bin: codex, argv, cwd: ctx.checkout, input: ctx.prompt, outPath: ctx.outPath,

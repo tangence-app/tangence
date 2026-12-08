@@ -8,11 +8,14 @@ Needs Node.js 22.4 or later. No dependencies.
 
 ```sh
 npm i -g tangence
-tangence connect          # pairs this machine on first run, then waits for work
+tangence pair             # pair this machine with your account
 tangence repo add         # allow the checkout you are in
 tangence doctor           # check the setup
 tangence service install  # keep it running as a user service (Linux systemd, macOS launchd)
 ```
+
+Last, because it runs until you stop it: `tangence service install` above, or `tangence connect` in a terminal
+(Windows, or to watch it work).
 
 Run `tangence --help` for every command.
 
@@ -51,13 +54,19 @@ the machine (see the [repository README](https://github.com/tangence-app/tangenc
   `t3` command and renews it before it ends. Without that command, it tells you how to get a pairing token for
   `tangence t3 login --pair-token <token>`; sign in again before that session ends (`tangence doctor` shows when).
   `tangence t3 logout` revokes it. If T3 Code listens somewhere else than its default address:
-  `tangence config set t3.url <url>`.
+  `tangence config set t3.url <url>` (https, or plain http on this machine only). The session only ever goes back to
+  the address and the T3 Code it was issued by: if T3 Code moves, sign in again.
+- **Claude Code and Codex work in your checkout itself**, one run at a time per checkout: a second run sent to the
+  same checkout waits until the first ends. If the checkout has uncommitted changes, the agent changes nothing and
+  hands the tasks back (route `delegate`), and it only switches branches from the default branch.
 - **Turn an agent off:** `tangence config set adapter.<t3_code|claude_code|codex> off`.
 - **Plan mode:** a T3 Code thread waits for your approval in T3 Code. Claude Code and Codex write the plan
   read-only and send it to you in Tangence; your answer starts the work in the same session.
 - **Autonomy** runs from `ask` (T3 Code only: someone approves each action there) through `edits` and `auto` to
   `full`. This machine caps it: `tangence config set max-autonomy <level>` (default `auto`; `full` asks you to type
-  it). Work sent above the cap runs at the cap, and the run says so.
+  it). Work sent above the cap, or above what the agent allows here (Claude Code as root has no `full`), runs at
+  the highest level below it, and the run says so. A triage only reads and routes: it runs read-only (`ask` in T3
+  Code) whatever you picked.
 - `tangence config set max-runs <n>` limits how many agents run at once; `label` renames the machine.
 
 Stopping the connector leaves running agents alone; the next `tangence connect` picks them up and reports how they

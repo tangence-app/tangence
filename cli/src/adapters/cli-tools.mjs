@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { agentEnv } from "../spawn.mjs";
+import { agentEnv, launchCommand } from "../spawn.mjs";
 
 export const TANGENCE_MCP_URL = "https://mcp.tangence.app/mcp";
 const CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
@@ -33,8 +33,10 @@ function isExecutable(file) {
  * The agent's binary: `name` on the environment's PATH, else one of `fallbacks` (paths under the user's home,
  * relative to `env.HOME`: a service manager's PATH often lacks ~/.local/bin). Null when none is there.
  */
-export function findBin(name, { env = process.env, fallbacks = [] } = {}) {
-  const exts = process.platform === "win32" ? (env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
+export function findBin(name, { env = process.env, fallbacks = [], platform = process.platform } = {}) {
+  // Windows: only what the connector can start without a shell (an .exe, or a .cmd/.bat shim it resolves).
+  const exts = platform === "win32"
+    ? (env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";").filter((e) => /^\.(exe|cmd|bat)$/i.test(e)) : [""];
   for (const dir of String(env.PATH ?? "").split(path.delimiter)) {
     if (!dir || !path.isAbsolute(dir)) continue;
     for (const ext of exts) {
@@ -45,22 +47,31 @@ export function findBin(name, { env = process.env, fallbacks = [] } = {}) {
   const home = env.HOME ?? env.USERPROFILE;
   if (home && path.isAbsolute(home)) {
     for (const rel of fallbacks) {
-      const file = path.join(home, rel);
-      if (isExecutable(file)) return file;
+      for (const ext of platform === "win32" ? ["", ...exts] : [""]) {
+        const file = path.join(home, rel + ext);
+        if (isExecutable(file)) return file;
+      }
     }
   }
   return null;
 }
 
 /**
- * Runs `bin args` (never a shell) and resolves `{code, stdout, stderr, timedOut}`; `code` is null when it couldn't
- * start or was killed. Output is capped at `maxBytes`. Never rejects.
+ * Runs `bin args` (never a shell; a Windows `.cmd` shim runs its target, see spawn.mjs `launchCommand`) and resolves
+ * `{code, stdout, stderr, timedOut}`; `code` is null when it couldn't start or was killed. Output is capped at
+ * `maxBytes`. Never rejects.
  */
-export function capture(bin, args, { env = process.env, cwd, timeoutMs = 12_000, maxBytes = 1 << 20 } = {}) {
+export function capture(bin, args, { env = process.env, cwd, timeoutMs = 12_000, maxBytes = 1 << 20,
+  platform = process.platform } = {}) {
   return new Promise((resolve) => {
+    const cmd = launchCommand(bin, args, { platform });
+    if (!cmd) {
+      resolve({ code: null, stdout: "", stderr: "", timedOut: false });
+      return;
+    }
     let child;
     try {
-      child = execFile(bin, args, {
+      child = execFile(cmd.bin, cmd.args, {
         env: agentEnv(env), cwd, timeout: timeoutMs, maxBuffer: maxBytes, windowsHide: true, shell: false,
         encoding: "utf8",
       }, (err, stdout, stderr) => {

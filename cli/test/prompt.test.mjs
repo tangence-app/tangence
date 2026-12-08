@@ -85,3 +85,13 @@ test("malformed ids and kinds are refused", () => {
   assert.throws(() => buildPrompt({ ...CASES.batch, kind: "deploy" }), { code: "bad_kind" });
   assert.throws(() => buildPrompt(null), { code: "bad_run" });
 });
+
+test("a headless batch (Claude Code, Codex) is told it runs in the owner's checkout; T3 Code and triage aren't (05 #2)", () => {
+  for (const name of ["batch", "batch-no-subagents", "batch-note", "continue-approved"]) {
+    assert.ok(buildPrompt(CASES[name]).includes(LINES.ownCheckout), name);
+  }
+  for (const name of ["batch-plan-t3", "triage", "triage-scoped", "batch-plan-headless", "continue-changes"]) {
+    assert.ok(!buildPrompt(CASES[name]).includes(LINES.ownCheckout), name);
+  }
+  assert.ok(!buildPrompt(batch({ adapter: "t3_code" })).includes(LINES.ownCheckout), "T3 Code works in its own worktree");
+});

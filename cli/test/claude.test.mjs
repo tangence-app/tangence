@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createClaudeAdapter, claudeArgv, mapClaudeLine, parseMcpList, tangenceInInit, mcpToolPrefix, resumeSessionId,
+  planText,
 } from "../src/adapters/claude.mjs";
 import { checkAdapter, uuidv5, cleanEvent } from "../src/adapters/index.mjs";
 import { strictMcpRequested } from "../src/adapters/cli-tools.mjs";
@@ -331,6 +332,48 @@ test("claude start refuses: no binary, no Tangence server in `claude mcp list`, 
   const a = createClaudeAdapter({ bin: s.bin, env: {}, exec: mcpExec });
   await assert.rejects(a.start(batchRun({ model: "claude-unknown-9" }), ctx), { code: "model_unavailable" });
   assert.ok(!fs.existsSync(ctx.outPath) || fs.readFileSync(ctx.outPath, "utf8") === "", "nothing was started");
+});
+
+test("claude triage denies Bash too; the Tangence tools stay allowed (#8)", () => {
+  const cases = argvCases();
+  for (const name of ["triage", "triage_subagents_on"]) {
+    const argv = cases[name];
+    const deny = argv[argv.indexOf("--disallowedTools") + 1].split(",");
+    assert.ok(["Edit", "Write", "NotebookEdit", "Bash"].every((tool) => deny.includes(tool)), name);
+    assert.ok(argv[argv.indexOf("--allowedTools") + 1].includes("mcp__tangence"), `${name}: Tangence tools allowed`);
+  }
+  const work = cases.work_auto;
+  assert.ok(!(work[work.indexOf("--disallowedTools") + 1] ?? "").split(",").includes("Bash"), "work runs keep Bash");
+});
+
+test("claude plan text: ExitPlanMode's plan over a short closing line, the longer of the two (#7)", () => {
+  const plan = "## Plan\n\n1. Fix the login redirect.\n2. Add a test.";
+  assert.equal(planText(plan, "Plan ready above."), plan);
+  assert.equal(planText("## Plan\n\n1. Short.", plan), plan, "a revised, longer final message wins");
+  assert.equal(planText(null, plan), plan);
+  assert.equal(planText(plan, "  "), plan);
+  assert.equal(planText(undefined, undefined), null);
+  const h = { planMode: true };
+  mapClaudeLine({ type: "assistant", message: { content: [{ type: "tool_use", name: "ExitPlanMode", input: { plan } }] } }, h);
+  assert.equal(mapClaudeLine({ type: "result", subtype: "success", result: "Plan ready above." }, h).plan, plan);
+});
+
+test("claude start lists MCP servers from the checkout; the probe from home (#4)", async (t) => {
+  const s = setup(t);
+  const calls = [];
+  const exec = async (b, args, opts) => {
+    calls.push({ args: args.join(" "), cwd: opts?.cwd });
+    if (args[0] === "--version") return { code: 0, stdout: "2.1.332" };
+    // A server added in local or project scope for this checkout: listed only from it.
+    return { code: 0, stdout: opts?.cwd === s.checkout ? MCP_LIST : "No MCP servers configured." };
+  };
+  const a = createClaudeAdapter({ bin: s.bin, env: { HOME: s.dir }, exec });
+  assert.equal((await a.probe()).tangence_mcp, false);
+  assert.equal(calls[1].cwd, s.dir);
+  const ctx = { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${ids.run("g1")}.out`) };
+  await assert.rejects(a.start(batchRun({ model: "claude-unknown-9" }), ctx), { code: "model_unavailable" },
+    "past the MCP check: it fails on the model, before any spawn");
+  assert.deepEqual(calls.at(-1), { args: "mcp list", cwd: s.checkout });
 });
 
 test("claude reattach and finish: a restarted connector follows or closes the run from its output", { skip: !posix }, async (t) => {

@@ -184,10 +184,10 @@ asking; the run's progress and a way back into the session show up in Tangence.
 
 ```sh
 npm i -g tangence
-tangence connect          # pairs this computer with your account on first run, then waits for work
+tangence pair             # pairs this computer with your account
 tangence repo add         # in each checkout agents may work in
-tangence service install  # keep it running (Linux systemd, macOS launchd)
 tangence doctor           # check the setup
+tangence service install  # keep it running (Linux systemd, macOS launchd); or `tangence connect` in a terminal
 ```
 
 - **Pairing** shows a code in the terminal; you approve it signed in to Tangence. `tangence unpair`, or removing the

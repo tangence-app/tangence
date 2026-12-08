@@ -49,7 +49,7 @@ const ALL = new Set(["multi_agent", "multi_agent_v2", "apply_patch_freeform"]);
 
 /** The goldens (R14): a fixed checkout and -o path stand in for the slot and runs/<id>.last. */
 function argvCases() {
-  const o = { checkout: "CHECKOUT", lastPath: "RUNS/run.last", features: ALL };
+  const o = { checkout: "CHECKOUT", lastPath: "RUNS/run.last", features: ALL, servers: ["tangence"] };
   return {
     work_edits: codexArgv(batchRun({ autonomy: "edits" }), o),
     work_auto: codexArgv(batchRun({ autonomy: "auto" }), o),
@@ -65,6 +65,7 @@ function argvCases() {
     default_model: codexArgv(batchRun({ model: undefined, reasoning: undefined }), o),
     continue_approved: codexArgv(batchRun({}, { kind: "continue", resume: { adapter: "codex", thread_id: THREAD } }), o),
     continue_changes: codexArgv(batchRun({ plan_mode: true }, { kind: "continue", session_key: `codex:${THREAD}` }), o),
+    work_two_servers: codexArgv(batchRun({ autonomy: "edits" }), { ...o, servers: ["tangence", "plugin:tg/remote", "bad name", "a.b"] }),
   };
 }
 
@@ -210,6 +211,7 @@ test("codex start: the thread id before `starting`, the prompt on stdin then clo
     const runId = batchRun().id;
     assert.deepEqual(rec.argv, codexArgv(batchRun(), {
       checkout: s.checkout, lastPath: path.join(s.runs, `${runId}.last`), features: new Set(["multi_agent", "multi_agent_v2", "apply_patch_freeform", "unified_exec"]),
+      servers: ["tangence", "tg-remote"],
     }));
     assert.equal(fs.realpathSync(rec.cwd), fs.realpathSync(s.checkout));
     assert.equal(rec.stdin_bytes, Buffer.byteLength(CANARIES.prompt), "the whole prompt, then EOF");
@@ -291,6 +293,66 @@ test("codex start refuses: no binary, no Tangence server in `codex mcp list`, a 
   await assert.rejects(a.start(batchRun({ model: "gpt-0" }), ctx), { code: "model_unavailable" });
   assert.ok(!fs.existsSync(ctx.outPath));
 });
+
+test("codex argv approves the Tangence servers' tools only, by a valid name (#1)", () => {
+  const cases = argvCases();
+  for (const [name, argv] of Object.entries(cases)) {
+    assert.ok(argv.includes('mcp_servers.tangence.default_tools_approval_mode="approve"'), name);
+    const approvals = argv.filter((a) => a.endsWith('default_tools_approval_mode="approve"'));
+    assert.ok(approvals.every((a) => argv[argv.indexOf(a) - 1] === "-c"), name);
+    assert.ok(argv.indexOf(approvals[0]) < (argv.includes("resume") ? argv.indexOf("resume") : argv.length - 1), name);
+  }
+  assert.deepEqual(cases.work_two_servers.filter((a) => a.startsWith("mcp_servers.")), [
+    'mcp_servers.tangence.default_tools_approval_mode="approve"',
+    'mcp_servers.plugin:tg/remote.default_tools_approval_mode="approve"',
+  ], "a name with a space or a dot (a key separator) is never written");
+  assert.ok(!codexArgv(batchRun(), { checkout: "c", lastPath: "l" }).some((a) => a.startsWith("mcp_servers.")),
+    "no server listed: no override");
+});
+
+test("codex start lists MCP servers from the checkout; the probe from home (#4)", async (t) => {
+  const s = setup(t);
+  const calls = [];
+  const exec = async (b, args, opts) => {
+    calls.push({ args: args.join(" "), cwd: opts?.cwd });
+    if (args[0] === "--version") return { code: 0, stdout: "codex-cli 0.174.0" };
+    if (args[0] === "features") return { code: 0, stdout: FEATURES };
+    // Home lists nothing; the checkout's project config adds the server.
+    return { code: 0, stdout: opts?.cwd === s.checkout ? MCP_JSON : "[]" };
+  };
+  const a = createCodexAdapter({ bin: s.bin, env: { HOME: s.dir }, exec, home: s.home });
+  const p = await a.probe();
+  assert.equal(p.tangence_mcp, false);
+  assert.equal(calls.find((c) => c.args === "mcp list --json").cwd, s.dir);
+  // The start goes past the MCP check (it fails later on the model, before any spawn).
+  await assert.rejects(a.start(batchRun({ model: "gpt-0" }), { checkout: s.checkout, prompt: "p",
+    outPath: path.join(s.runs, `${ids.run("g1")}.out`) }), { code: "model_unavailable" });
+  assert.equal(calls.at(-1).args, "mcp list --json");
+  assert.equal(calls.at(-1).cwd, s.checkout);
+  const none = createCodexAdapter({ bin: s.bin, env: { HOME: s.dir }, home: s.home,
+    exec: async (b, args, opts) => (args[0] === "mcp" ? { code: 0, stdout: "[]" } : exec(b, args, opts)) });
+  await none.probe();
+  await assert.rejects(none.start(batchRun(), { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, "x.out") }),
+    { code: "tangence_mcp_missing" });
+});
+
+test("codex start with subagents off refuses agent_error/features_unknown when the feature list can't be read (#10)",
+  async (t) => {
+    const s = setup(t);
+    let featureReads = 0;
+    const exec = async (b, args) => {
+      if (args[0] === "--version") return { code: 0, stdout: "codex-cli 0.174.0" };
+      if (args[0] === "features") { featureReads += 1; return { code: null, stdout: "" }; }
+      return { code: 0, stdout: MCP_JSON };
+    };
+    const a = createCodexAdapter({ bin: s.bin, env: {}, exec, home: s.home });
+    await a.probe();
+    const ctx = { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${ids.run("h1")}.out`) };
+    await assert.rejects(a.start(batchRun({ use_subagents: false }), ctx),
+      (e) => e.code === "agent_error" && e.detail_code === "features_unknown");
+    assert.equal(featureReads, 3, "the probe's read, then two more at start");
+    assert.ok(!fs.existsSync(ctx.outPath), "nothing spawned");
+  });
 
 test("codex finish after a restart: the end from the output, the plan from runs/<id>.last", async (t) => {
   const s = setup(t);

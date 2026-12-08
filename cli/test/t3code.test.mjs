@@ -12,7 +12,7 @@ import { uuidv5 } from "../src/adapters/index.mjs";
 import {
   createT3Adapter, discover, candidateOrigins, catalogFromConfig, pickProject, launchChoice, mapThread, threadLinks,
   localOrigin, launchPayload, threadIdFor, saveSession, loadSession, t3Login, t3Logout, t3DoctorLines, issueArgv,
-  DEFAULT_ORIGIN, PLAN_BACKSTOP_MS,
+  DEFAULT_ORIGIN, PLAN_BACKSTOP_MS, gitDefaultBranch, secureOrigin,
 } from "../src/adapters/t3code.mjs";
 import { failureError, connectRpc } from "../src/adapters/t3rpc.mjs";
 import { harness, claimRun } from "../testkit/runner-harness.mjs";
@@ -24,7 +24,7 @@ const guardFetch = (url, init) => (String(url).startsWith(DEFAULT_ORIGIN)
 const DAY = 86_400_000;
 const SLOT = "s_" + "ab".repeat(6);
 
-function setup(t, { session = true, method = "cli", expiresInMs = 30 * DAY, t3url = null, fake = null } = {}) {
+function setup(t, { session = true, method = "cli", expiresInMs = 30 * DAY, t3url = null, fake = null, origin } = {}) {
   const { dir, cleanup } = tempDir("tangence-t3-");
   t.after(cleanup);
   const home = path.join(dir, "tangence");
@@ -37,6 +37,7 @@ function setup(t, { session = true, method = "cli", expiresInMs = 30 * DAY, t3ur
     slots: { [SLOT]: { path: path.join(dir, "repo"), default_branch: "main" } } });
   if (session) {
     saveSession(home, { token: "t3-session-token", session_id: "sess-1", method, environment_id: "env-test-1",
+      origin: origin === undefined ? (t3url ?? fake?.url ?? null) : origin,
       expires_at: new Date(Date.now() + expiresInMs).toISOString(), issued_at: new Date().toISOString() });
   }
   return { dir, home, env, bin, userHome };
@@ -167,7 +168,7 @@ test("catalog: usable providers only; reasoning from the select descriptor; auto
   assert.throws(() => launchChoice(c, makeRun({ target: { provider_instance_id: "codex", model: "nope" } })), { code: "model_unavailable" });
 });
 
-test("project: the deepest live root holding the checkout's real path; archived ones are reported", (t) => {
+test("project: only one whose real root is the checkout itself; a parent folder never captures it (05 #13)", (t) => {
   const { dir, cleanup } = tempDir("tangence-t3p-");
   t.after(cleanup);
   const repo = path.join(dir, "code", "app");
@@ -176,12 +177,16 @@ test("project: the deepest live root holding the checkout's real path; archived 
   const projects = [
     { id: "p-code", workspaceRoot: path.join(dir, "code") },
     { id: "p-app", workspaceRoot: path.join(dir, "link"), archivedAt: "2026-11-01T00:00:00Z" },
-    { id: "p-deleted", workspaceRoot: path.join(repo, "sub"), deletedAt: "2026-11-01T00:00:00Z" },
+    { id: "p-deleted", workspaceRoot: repo, deletedAt: "2026-11-01T00:00:00Z" },
     { id: "p-other", workspaceRoot: path.join(dir, "code-other") },
+    { id: "p-sub", workspaceRoot: path.join(repo, "sub") },
   ];
-  assert.deepEqual(pickProject(projects, path.join(repo, "sub")), { project: projects[1], archived: true });
-  assert.equal(pickProject(projects.slice(0, 1), repo).project.id, "p-code");
-  assert.equal(pickProject(projects.slice(3), repo), null, "a sibling with a shared prefix doesn't count");
+  assert.deepEqual(pickProject(projects, repo), { project: projects[1], archived: true }, "the root by its real path");
+  assert.equal(pickProject(projects.slice(0, 1), repo), null, "a parent folder registered as a project doesn't count");
+  assert.equal(pickProject([projects[4]], repo), null, "nor a folder inside the checkout");
+  assert.equal(pickProject(projects.slice(3), repo), null, "nor a sibling with a shared prefix");
+  const live = { id: "p-live", workspaceRoot: repo };
+  assert.deepEqual(pickProject([projects[1], live], repo), { project: live, archived: false }, "an unarchived one wins");
 });
 
 test("status mapping: the thread's last run, a proposed plan, a pending request", () => {
@@ -330,7 +335,7 @@ test("start: triage at the project root; an archived project is unarchived; erro
   assert.deepEqual(launch.workspaceStrategy, { type: "root" });
   assert.equal(launch.projectId, "p1");
   assert.equal(launch.interactionMode, "default");
-  assert.equal(launch.runtimeMode, "full-access");
+  assert.equal(launch.runtimeMode, "approval-required", "triage: `ask` at most (05 #9)");
   assert.equal(launch.title, `Tangence triage ${run.project_id}`);
   assert.equal(t3.state.projects[0].archivedAt, null);
 
@@ -576,11 +581,15 @@ test("rpc: failures map to fixed codes; a request that times out is interrupted"
   await assert.rejects(connectRpc(`${t3.url.replace("http", "ws")}/ws?orchestrationProtocol=1&wsTicket=x`), { code: "t3_not_running" });
 });
 
-test("launchPayload: a default branch that isn't a plain ref falls back to HEAD", () => {
+test("launchPayload: never the checkout's HEAD; without a plain default branch a batch is refused (05 #13)", () => {
   const run = makeRun();
   const choice = { modelSelection: { instanceId: "codex", model: "m" }, runtimeMode: "auto", interactionMode: "default" };
-  assert.deepEqual(launchPayload(run, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "../x" }).workspaceStrategy,
-    { type: "worktree", baseRef: "HEAD" });
+  for (const bad of ["../x", null, "-x", ""]) {
+    assert.throws(() => launchPayload(run, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: bad }),
+      { code: "agent_error", detail: "default_branch_unknown" }, String(bad));
+  }
+  assert.deepEqual(launchPayload(makeRun({ kind: "triage" }), { projectId: "p", choice, prompt: "x", threadId: "t" }).workspaceStrategy,
+    { type: "root" });
   assert.deepEqual(launchPayload(run, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "release/2027" }).workspaceStrategy,
     { type: "worktree", baseRef: "origin/release/2027", startFromOrigin: true });
 });
@@ -592,7 +601,7 @@ test("the runner with the T3 adapter: starting carries the thread, running its l
   t.after(tmp.cleanup);
   const home = path.join(tmp.dir, "home");
   saveSession(home, { token: "t3-session-token", session_id: "sess-1", method: "pair", environment_id: "env-test-1",
-    expires_at: new Date(Date.now() + 30 * DAY).toISOString(), issued_at: new Date().toISOString() });
+    origin: t3.url, expires_at: new Date(Date.now() + 30 * DAY).toISOString(), issued_at: new Date().toISOString() });
   const env = { HOME: path.join(tmp.dir, "user"), PATH: path.join(tmp.dir, "bin") };
   const t3a = createT3Adapter({ home, env, fetch: guardFetch, settleMs: 20 });
   const base = claimRun("a7");
@@ -623,4 +632,214 @@ test("the runner with the T3 adapter: starting carries the thread, running its l
   assert.match(t3.threads.get(threadId).launches[0].initialMessage.text, /plan/i);
   assertNoCanary(h.sink.lines);
   await waitFor(() => t3.sockets() === 0);
+});
+
+// ---- review 05 and security review 05 ----------------------------------------------------------------------------------
+
+test("sec: the token goes only to the origin and environment it was issued for; else t3_auth (sec 05 #1)", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const other = await fakeT3(); // the same (public) environment id, at another origin
+  t.after(other.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  saveConnector(home, { ...defaultConnector({ label: "Test" }), t3: { url: other.url },
+    slots: { [SLOT]: { path: path.join(dir, "repo"), default_branch: "main" } } });
+  const sink = logSink();
+  const a = createT3Adapter({ home, env, fetch: guardFetch, log: createLogger({ stream: sink.stream }) });
+  await assert.rejects(a.start(makeRun(), { checkout: dir, prompt: "p" }), { code: "t3_auth", detail_code: "origin_mismatch" });
+  assert.equal((await a.probe()).available, false);
+  assert.ok(!other.calls.some((c) => c.headers.authorization), "no token sent to the other origin");
+  assert.ok(sink.events().some((e) => e.event === "t3_start_failed" && e.detail_code === "origin_mismatch"));
+  const lines = await t3DoctorLines({ home, env, cfg: { t3: { url: other.url } }, fetch: guardFetch });
+  assert.equal(lines[0].level, "fail");
+  assert.deepEqual(lines[0].more, ["Sign in again: tangence t3 login"]);
+  assert.ok(!other.calls.some((c) => c.headers.authorization), "doctor doesn't send it either");
+
+  // A session stored without its origin (before pinning) is refused the same way.
+  const old = setup(t, { fake: t3, origin: null });
+  const b = createT3Adapter({ home: old.home, env: old.env, fetch: guardFetch });
+  await assert.rejects(b.start(makeRun(), { checkout: old.dir, prompt: "p" }), { code: "t3_auth", detail_code: "origin_unpinned" });
+  assert.ok(!t3.calls.some((c) => c.key === "POST /api/auth/websocket-ticket/rpc"), "no ticket asked");
+});
+
+test("sec: plain http only on loopback: a non-loopback t3.url is refused, a runtime file's is skipped (sec 05 #1)", async (t) => {
+  for (const ok of ["https://t3.example.com", "http://127.0.0.1:3773", "http://127.8.0.1:1", "http://localhost:3773", "http://[::1]:1"]) {
+    assert.ok(secureOrigin(ok), ok);
+  }
+  for (const no of ["http://192.168.1.5:3773", "http://10.0.0.2", "http://t3.example.com", "http://localhost.evil.com"]) {
+    assert.ok(!secureOrigin(no), no);
+  }
+  assert.throws(() => candidateOrigins({ cfg: { t3: { url: "http://192.168.1.5:3773" } } }), { code: "t3_auth", detail: "insecure_origin" });
+  const { env, userHome, home } = setup(t, { session: false });
+  const state = path.join(userHome, ".t3", "userdata");
+  fs.mkdirSync(state, { recursive: true });
+  fs.writeFileSync(path.join(state, "server-runtime.json"), JSON.stringify({ pid: 4242, origin: "http://192.168.1.5:3773" }));
+  assert.deepEqual(candidateOrigins({ env, alive: () => true }).map((c) => c.source), ["default"]);
+  const out = [];
+  let fetched = 0;
+  assert.equal(await t3Login({ home, env, cfg: { t3: { url: "http://192.168.1.5:3773" } }, out: (l) => out.push(l),
+    fetch: async () => { fetched += 1; throw new Error("no"); } }), 1);
+  assert.equal(fetched, 0, "nothing sent, not even the well-known request");
+  assert.match(out[0], /plain http/);
+  assert.equal(loadSession(home), null);
+});
+
+test("sec: t3 login pins the origin; a server's version text never reaches the terminal raw (sec 05 #1, #2)", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const s = setup(t, { session: false, fake: t3 });
+  const out = [];
+  assert.equal(await t3Login({ home: s.home, env: s.env, cfg: { t3: { url: t3.url } }, fetch: guardFetch,
+    out: (l) => out.push(l), pairToken: "pair-token-ok" }), 0);
+  assert.equal(loadSession(s.home).origin, t3.url);
+  assert.equal(loadSession(s.home).environment_id, "env-test-1");
+
+  const evil = await fakeT3({ protocol: 1, serverVersion: "\u001b]0;pwned\u0007\u001b[2J9.9.9" });
+  t.after(evil.close);
+  await assert.rejects(discover({ cfg: { t3: { url: evil.url } }, fetch: guardFetch }),
+    (e) => e.detail === "protocol_mismatch" && /^\d+(\.\d+)+$/.test(e.serverVersion), "a version number, or nothing");
+  out.length = 0;
+  assert.equal(await t3Login({ home: s.home, env: s.env, cfg: { t3: { url: evil.url } }, fetch: guardFetch, out: (l) => out.push(l) }), 1);
+  assert.ok(out.every((l) => !/[\u0000-\u001f\u007f]/.test(l)), out.join("|"));
+  const lines = await t3DoctorLines({ home: s.home, env: s.env, cfg: { t3: { url: evil.url } }, fetch: guardFetch });
+  assert.ok(lines.every((l) => !/[\u0000-\u001f\u007f]/.test(l.text)));
+});
+
+test("probe renews a CLI session near its end even while the socket stays open (05 #6)", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, bin } = setup(t, { fake: t3, expiresInMs: 30 * DAY });
+  makeT3Cli(bin);
+  t3.tokens.add("fresh-token");
+  const { exec, calls } = recordingExec({
+    "auth session issue": { code: 0, stdout: JSON.stringify({ sessionId: "sess-2", token: "fresh-token",
+      expiresAt: new Date(Date.now() + 30 * DAY).toISOString() }) },
+    "auth session revoke": { code: 0, stdout: "" },
+  });
+  const a = createT3Adapter({ home, env, fetch: guardFetch, exec });
+  const off = a.onCatalogChange(() => {}); // the connector listens: the config stream keeps the socket open
+  t.after(off);
+  await a.probe();
+  await waitFor(() => t3.requests.some((r) => r.tag === "subscribeServerConfig"));
+  assert.equal(calls.length, 0);
+  const s = loadSession(home);
+  saveSession(home, { ...s, expires_at: new Date(Date.now() + 2 * DAY).toISOString() }); // days pass, no new socket
+  const upgrades = t3.calls.filter((c) => c.key === "UPGRADE /ws").length;
+  assert.equal((await a.probe()).available, true);
+  assert.equal(t3.calls.filter((c) => c.key === "UPGRADE /ws").length, upgrades, "the same socket");
+  assert.deepEqual(calls[0].slice(0, 3), ["auth", "session", "issue"]);
+  assert.equal(loadSession(home).token, "fresh-token");
+  assert.equal(loadSession(home).origin, t3.url, "the pin survives a re-issue");
+  off();
+  await waitFor(() => t3.sockets() === 0);
+});
+
+test("cancel: `cancelled` only once T3 shows the run stopped; a stop that doesn't take fails t3_stop_failed (05 #12)", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  const a = createT3Adapter({ home, env, fetch: guardFetch, cancelWaitMs: 150, settleMs: 20 });
+  t3.rpc["orchestration.dispatchCommand"] = (p, r) => r.exit({ sequence: 1 }); // accepted, but the run goes on
+  const r = await a.start(makeRun(), { checkout: dir, prompt: "p" });
+  const seen = [];
+  const done = (async () => { for await (const ev of a.events(r.handle)) seen.push(ev); })();
+  await waitFor(() => seen.length === 1);
+  await a.cancel(r.handle);
+  await new Promise((res) => setTimeout(res, 60));
+  assert.equal(seen.length, 1, "nothing reported before the wait is over");
+  await done;
+  assert.deepEqual(seen.at(-1), { status: "failed", error_code: "agent_error", detail_code: "t3_stop_failed" });
+
+  // The run completed while the stop was on its way: that is what's reported.
+  const r2 = await a.start(makeRun({ id: ids.run("b3") }), { checkout: dir, prompt: "p" });
+  const id2 = r2.external.thread_id;
+  const seen2 = [];
+  const done2 = (async () => { for await (const ev of a.events(r2.handle)) seen2.push(ev); })();
+  await waitFor(() => seen2.length === 1);
+  await a.cancel(r2.handle);
+  t3.event(id2, "run.updated", { id: `${id2}-run-1`, status: "completed" });
+  await done2;
+  assert.deepEqual(seen2.at(-1), { status: "succeeded" });
+  await waitFor(() => t3.sockets() === 0);
+});
+
+test("events: after a dropped socket an ended run waits the longer settle for its continuation (05 #12)", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  const a = createT3Adapter({ home, env, fetch: guardFetch, reconnectMs: [20], settleMs: 20, restartSettleMs: 1_000 });
+  const r = await a.start(makeRun(), { checkout: dir, prompt: "p" });
+  const id = r.external.thread_id;
+  const seen = [];
+  const done = (async () => { for await (const ev of a.events(r.handle)) seen.push(ev); })();
+  await waitFor(() => seen.length === 1);
+  t3.dropSockets(); // T3 Code restarting: its run is interrupted, a continuation comes after
+  t3.event(id, "run.updated", { id: `${id}-run-1`, status: "interrupted" });
+  await waitFor(() => t3.requests.filter((q) => q.tag === "orchestration.subscribeThread").length === 2);
+  await new Promise((res) => setTimeout(res, 150)); // well past settleMs
+  assert.equal(seen.length, 1, "not reported cancelled while T3 Code comes back");
+  t3.event(id, "run.created", { id: `${id}-run-2`, ordinal: 2, status: "running" });
+  t3.event(id, "run.updated", { id: `${id}-run-2`, status: "completed" });
+  await done;
+  assert.deepEqual(seen.map((e) => e.status), ["running", "succeeded"]);
+  await waitFor(() => t3.sockets() === 0);
+});
+
+test("start: the base is origin/<default branch>, from the slot or git; none known refuses the batch (05 #13)", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  saveConnector(home, { ...defaultConnector({ label: "Test" }), t3: { url: t3.url },
+    slots: { [SLOT]: { path: path.join(dir, "repo"), default_branch: null } } });
+  const answers = { head: null, main: null, master: "abc123" };
+  const gitCalls = [];
+  const git = async (args) => {
+    gitCalls.push(args.join(" "));
+    if (args[0] === "symbolic-ref") return answers.head;
+    return args.at(-1).endsWith("/main") ? answers.main : answers.master;
+  };
+  assert.equal(await gitDefaultBranch(dir, { git }), "master");
+  answers.head = "origin/develop";
+  assert.equal(await gitDefaultBranch(dir, { git }), "develop");
+  answers.head = "origin/-x";
+  answers.master = null;
+  assert.equal(await gitDefaultBranch(dir, { git }), null);
+
+  const a = createT3Adapter({ home, env, fetch: guardFetch, git });
+  await assert.rejects(a.start(makeRun(), { checkout: dir, prompt: "p" }),
+    { code: "agent_error", detail_code: "default_branch_unknown" });
+  answers.head = "origin/develop";
+  const r = await a.start(makeRun({ id: ids.run("c4") }), { checkout: dir, prompt: "p" });
+  assert.deepEqual(t3.threads.get(r.external.thread_id).launches[0].workspaceStrategy,
+    { type: "worktree", baseRef: "origin/develop", startFromOrigin: true });
+  r.handle.abandoned = true;
+});
+
+test("launch choice: triage at `ask` at most; a lowered mode is reported autonomy_lowered (05 #9, #13)", async (t) => {
+  const c = catalogFromConfig({ providers: [t3Provider(),
+    t3Provider({ instanceId: "full-only", supportedRuntimeModes: ["full-access"] }),
+    t3Provider({ instanceId: "no-edits", supportedRuntimeModes: ["approval-required", "full-access"] })] });
+  const triage = (over) => makeRun({ kind: "triage", batch_id: null, target: { ...makeRun().target, autonomy: "full", ...over } });
+  assert.equal(launchChoice(c, triage()).runtimeMode, "approval-required");
+  assert.throws(() => launchChoice(c, triage({ provider_instance_id: "full-only" })), { code: "model_unavailable", detail: "autonomy" });
+
+  const t3 = await fakeT3({ config: { providers: [t3Provider({ supportedRuntimeModes: ["approval-required", "full-access"] })] } });
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  const a = createT3Adapter({ home, env, fetch: guardFetch });
+  const r = await a.start(makeRun({ target: { ...makeRun().target, autonomy: "auto" } }), { checkout: dir, prompt: "p" });
+  assert.equal(r.detail_code, "autonomy_lowered");
+  assert.equal(t3.threads.get(r.external.thread_id).launches[0].runtimeMode, "approval-required");
+  r.handle.abandoned = true;
+});
+
+test("reattach: the plan deadline counts from the stored plan_since, not the record's last write (05 #13)", async () => {
+  const a = createT3Adapter({ home: null, env: {}, fetch: guardFetch });
+  const since = "2026-12-06T08:00:00.000Z";
+  const h = await a.reattach({ run_id: ids.run(), external: { thread_id: "th-1" }, status: "waiting", plan_since: since,
+    updated_at: new Date().toISOString() });
+  assert.equal(h.planSince, Date.parse(since));
+  const legacy = await a.reattach({ run_id: ids.run(), external: { thread_id: "th-1" }, status: "waiting",
+    updated_at: "2026-12-07T08:00:00.000Z" });
+  assert.equal(legacy.planSince, Date.parse("2026-12-07T08:00:00.000Z"));
 });

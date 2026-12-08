@@ -3,7 +3,9 @@
 // queued in the run file first, so a backend outage or a connector restart loses none of them.
 //
 // Claims: on connect (relay `onConnected`), on each `run.wake`, and every 5 minutes, with
-// `{max: max_runs - running, active: [run ids this connector still reports on]}`.
+// `{max: max_runs - running - held, active: [run ids this connector still reports on]}`. One live Claude Code or
+// Codex run per checkout (they work in the owner's checkout, review 05 #2): another one for it is held, claimed and
+// reported in `active`, until the first ends.
 // Per claimed run, within the 90 s lease: the slot exists (`repo_missing`), the adapter is on and available
 // (`adapter_unavailable`), the model is in its catalog (`model_unavailable`), the autonomy is lowered to
 // `max_autonomy` (`detail_code: autonomy_lowered`); then the prompt, `adapter.start`, `starting` with the external
@@ -36,6 +38,13 @@ const MAX_ATTEMPT = 30;
 /** How long a revoke waits for the cancelled agents to exit (SIGINT, SIGTERM and SIGKILL fit in it). */
 export const REVOKE_WAIT_MS = 25_000;
 const EXTERNAL_KEYS = ["thread_id", "session_id"];
+const LEVELS = ["ask", "edits", "auto", "full"];
+const CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
+/**
+ * Adapters whose agent works in the owner's checkout itself (no worktree of its own): at most one live run of these
+ * per checkout, so two agents never switch one folder between two branches. T3 Code makes a worktree per thread.
+ */
+export const CHECKOUT_EXCLUSIVE_ADAPTERS = Object.freeze(["claude_code", "codex"]);
 const OPAQUE_ID = /^[A-Za-z0-9._:-]{1,200}$/;
 
 const realClock = {
@@ -97,6 +106,28 @@ export function modelAvailable(probe, target = {}) {
   return pool.some((p) => Array.isArray(p?.models) && p.models.some((m) => m?.id === target.model));
 }
 
+/**
+ * The provider a run targets in a probe: by `provider_instance_id`, else the probe's only (or first) provider.
+ */
+function targetProvider(probe, target = {}) {
+  const providers = Array.isArray(probe?.providers) ? probe.providers : [];
+  if (target.provider_instance_id) return providers.find((p) => p?.instance_id === target.provider_instance_id) ?? null;
+  return providers[0] ?? null;
+}
+
+/**
+ * Lowers `level` to the highest level at or below it that the provider offers (R10: Claude Code as root has no
+ * `full`). `{level, lowered}`; unchanged when the provider lists no levels or none at or below `level` (the
+ * adapter then decides, e.g. `ask` on a headless agent).
+ */
+export function capToProvider(level, provider) {
+  const offered = Array.isArray(provider?.autonomy) ? provider.autonomy : null;
+  const i = LEVELS.indexOf(level);
+  if (!offered || i < 0 || offered.includes(level)) return { level, lowered: false };
+  const below = LEVELS.slice(0, i).reverse().find((l) => offered.includes(l));
+  return below ? { level: below, lowered: true } : { level, lowered: false };
+}
+
 /** The backend event for an adapter's final event (02's shapes). Headless plan mode ends `waiting` on the plan. */
 export function finalBody(record, ev) {
   if (ev.status === "succeeded") {
@@ -143,7 +174,7 @@ export function createRunner({
   api, home, registry, store, probes = () => new Map(), log = silentLogger, env = process.env, clock = realClock,
   random = Math.random, onLoad = () => {}, onRevoked = () => {}, claimIntervalMs = CLAIM_INTERVAL_MS,
   probeTimeoutMs = PROBE_TIMEOUT_MS, sameProcess = defaultSameProcess, pidStartTime = defaultPidStartTime,
-  isAlive = defaultIsAlive, signalAgent = defaultSignalAgent,
+  isAlive = defaultIsAlive, signalAgent = defaultSignalAgent, exclusiveAdapters = CHECKOUT_EXCLUSIVE_ADAPTERS,
 }) {
   /** run_id → {record, handle, adapter, live, cancelRequested, posting, task} */
   const tracked = new Map();
@@ -157,6 +188,8 @@ export function createRunner({
   let resolveStop;
   const stopSignal = new Promise((r) => { resolveStop = () => r(STOP); });
   const sleepers = new Set();
+  /** checkout (real path) → the run id of its live headless run; runs waiting for it are `held` (not live). */
+  const checkoutOwners = new Map();
 
   const iso = () => new Date(clock.now()).toISOString();
   const liveCount = () => [...tracked.values()].filter((e) => e.live).length;
@@ -262,6 +295,7 @@ export function createRunner({
   /** Asks the adapter to stop the agent (once a handle exists; before that, the launch checks `cancelRequested`). */
   function cancelAgent(entry) {
     entry.cancelRequested = true;
+    entry.wake?.(); // a run held for its checkout ends now
     if (!entry.handle || !entry.adapter || entry.record.final) return Promise.resolve();
     const runId = entry.record.run_id;
     return Promise.resolve().then(() => entry.adapter.cancel(entry.handle)).catch(() => {
@@ -277,6 +311,7 @@ export function createRunner({
     const runId = entry.record.run_id;
     log.event("run_ended_elsewhere", { run_id: runId, status: typeof status === "string" ? status : undefined });
     persist(entry, { orphaned: true, pending_events: [], ...(entry.live ? {} : { final: true }) });
+    entry.wake?.();
     if (entry.live) cancelAgent(entry); // the follow loop ends the record; nothing is posted (orphaned)
     else forgetIfDone(entry);
   }
@@ -290,6 +325,7 @@ export function createRunner({
   // ---- one run -----------------------------------------------------------------------------------------------
 
   function finishRun(entry, ev) {
+    releaseCheckout(entry);
     if (entry.record.final) {
       setLive(entry, false);
       return;
@@ -303,8 +339,10 @@ export function createRunner({
 
   function progressBody(entry, ev) {
     if (ev.status === "running") {
+      // `external` too: a Codex thread id that came after `starting` (review 05 #5) reaches the backend here.
+      const external = cleanExternal(entry.record.external);
       return { type: "running", session_key: entry.record.session_key ?? null, links: entry.record.links ?? [],
-        resume_command: entry.record.resume_command ?? null };
+        resume_command: entry.record.resume_command ?? null, ...(external ? { external } : {}) };
     }
     const reason = WAIT_REASONS.includes(ev.detail_code) ? ev.detail_code : "input_needed";
     return { type: "waiting", reason, ...(ev.plan ? { plan: ev.plan.slice(0, PLAN_MAX_CHARS) } : {}) };
@@ -319,6 +357,10 @@ export function createRunner({
     if (resumeCommand) patch.resume_command = resumeCommand;
     const external = cleanExternal(ev.external);
     if (external) patch.external = { ...(entry.record.external ?? {}), ...external };
+    // When a plan started waiting (T3 Code): kept in the run file so a restarted connector's 49-hour backstop counts
+    // from then, not from the file's last write.
+    if (ev.status === "waiting" && ev.detail_code === "plan_ready") patch.plan_since = entry.record.plan_since ?? iso();
+    else if (entry.record.plan_since) patch.plan_since = null;
     const key = `${ev.status}|${ev.detail_code ?? ""}`;
     if (key === entry.lastProgress) {
       persist(entry, patch);
@@ -364,9 +406,70 @@ export function createRunner({
     finishRun(entry, { status: "failed", error_code: "agent_error" }); // the events ended without a final one
   }
 
+  // ---- one checkout, one headless agent ------------------------------------------------------------------------
+
+  function checkoutKey(dir) {
+    try { return fs.realpathSync(dir); } catch { return dir; }
+  }
+
+  function wakeHeld(key) {
+    for (const e of tracked.values()) if (e.heldFor === key) e.wake?.();
+  }
+
+  function releaseCheckout(entry) {
+    const key = entry.checkoutKey;
+    if (!key) return;
+    entry.checkoutKey = null;
+    if (checkoutOwners.get(key) === entry.record.run_id) checkoutOwners.delete(key);
+    wakeHeld(key);
+  }
+
+  /**
+   * Takes the checkout for a headless run, waiting while another live headless run has it (review 05 #2). A held run
+   * stays claimed on the backend and listed in `active` (its lease and batch hold are renewed by every claim; a lapsed
+   * lease is taken back by its late `starting`), isn't counted as running, and starts when the checkout is free.
+   * False when it must not start: cancelled, ended elsewhere, or the connector is stopping.
+   */
+  async function takeCheckout(entry, key) {
+    const runId = entry.record.run_id;
+    for (;;) {
+      if (stopped || entry.cancelRequested || entry.record.final || entry.record.orphaned) return false;
+      const owner = checkoutOwners.get(key);
+      if (!owner || owner === runId || !tracked.has(owner)) {
+        checkoutOwners.set(key, runId);
+        entry.checkoutKey = key;
+        if (entry.heldFor) {
+          entry.heldFor = null;
+          setLive(entry, true);
+          log.event("run_checkout_free", { run_id: runId });
+        }
+        return true;
+      }
+      if (!entry.heldFor) {
+        entry.heldFor = key;
+        setLive(entry, false);
+        log.event("run_held", { run_id: runId, code: "checkout_busy" });
+      }
+      await new Promise((resolve) => {
+        entry.wake = () => { entry.wake = null; resolve(); };
+        if (stopped) entry.wake();
+      });
+    }
+  }
+
   async function startRun(entry, run) {
     const runId = run.id;
     const fail = (code, detail) => finishRun(entry, { status: "failed", error_code: code, ...(detail ? { detail_code: detail } : {}) });
+    const kind0 = run.target.adapter;
+    if (exclusiveAdapters.includes(kind0)) {
+      const slot0 = loadConnector(home).slots?.[run.slot_id];
+      if (slot0 && isDir(slot0.path) && !(await takeCheckout(entry, checkoutKey(slot0.path)))) {
+        entry.heldFor = null;
+        if (stopped) return; // still claimed: the next connector reports it
+        // Cancelled while held: posted. Ended elsewhere: the record is already closed and nothing is posted.
+        return finishRun(entry, { status: "cancelled" });
+      }
+    }
     const cfg = loadConnector(home);
     const kind = run.target.adapter;
     const slot = cfg.slots?.[run.slot_id];
@@ -388,6 +491,23 @@ export function createRunner({
       // A level this CLI doesn't know (or none): run at min(auto, cap), not at the cap, and say so only in the log.
       run.target = { ...run.target, autonomy: capped.level };
       log.event("run_autonomy_unknown", { run_id: runId, code: capped.level });
+    }
+    if (run.kind === "triage") {
+      // Triage only reads and routes: never above `ask` on any adapter (review 05 #9). Policy, not the owner's
+      // choice lowered, so the run doesn't say `autonomy_lowered`.
+      const t = capAutonomy(run.target.autonomy, "ask");
+      if (t.level !== run.target.autonomy) {
+        run.target = { ...run.target, autonomy: t.level };
+        log.event("run_autonomy_triage", { run_id: runId, code: t.level });
+      }
+    } else {
+      // What this machine's provider offers (Claude Code as root: no `full`): lowered and said, like the cap.
+      const offered = capToProvider(run.target.autonomy, targetProvider(probe, run.target));
+      if (offered.lowered) {
+        run.target = { ...run.target, autonomy: offered.level };
+        persist(entry, { detail_code: "autonomy_lowered" });
+        log.event("run_autonomy_lowered", { run_id: runId, code: offered.level });
+      }
     }
     if (entry.cancelRequested) return finishRun(entry, { status: "cancelled" });
     let prompt;
@@ -415,8 +535,9 @@ export function createRunner({
     } catch (err) {
       const code = START_ERROR_CODES.includes(err?.code) ? err.code
         : err?.code === "spawn_failed" ? "adapter_unavailable" : "agent_error";
-      log.event("run_start_failed", { run_id: runId, adapter: kind, code });
-      return fail(code);
+      const detail = typeof err?.detail_code === "string" && CODE_RE.test(err.detail_code) ? err.detail_code : undefined;
+      log.event("run_start_failed", { run_id: runId, adapter: kind, code, detail_code: detail });
+      return fail(code, detail);
     }
     const pid = Number.isInteger(started?.pid) && started.pid > 0 ? started.pid : null;
     entry.handle = started.handle;
@@ -432,6 +553,11 @@ export function createRunner({
       resume_command: cleanResumeCommand(started.resume_command),
       starting_queued: true,
     };
+    // An adapter may lower the run itself (T3 Code: a runtime mode the provider lacks) and say so.
+    if (started.detail_code === "autonomy_lowered" && !entry.record.detail_code) {
+      persist(entry, { detail_code: "autonomy_lowered" });
+      log.event("run_autonomy_lowered", { run_id: runId, code: "adapter" });
+    }
     log.event("run_started", { run_id: runId, adapter: kind, pid: pid ?? undefined });
     // Queued even when the connector is stopping: the next one posts it before anything else about this run.
     const detail = entry.record.detail_code;
@@ -462,6 +588,7 @@ export function createRunner({
       task: null, lastProgress: null };
     entry.record = store.create({
       run_id: run.id, adapter, kind: typeof run.kind === "string" ? run.kind : null,
+      slot_id: typeof run.slot_id === "string" ? run.slot_id : null,
       plan_headless: run.kind !== "triage" && run.target.plan_mode === true && !INTERACTIVE_PLAN_ADAPTERS.includes(adapter),
     });
     tracked.set(run.id, entry);
@@ -474,7 +601,9 @@ export function createRunner({
 
   async function claimOnce() {
     const cfg = loadConnector(home);
-    const max = Math.max(0, cfg.max_runs - liveCount());
+    // A run held for its checkout takes a place too: max_runs bounds the runs this machine takes off the queue.
+    const held = [...tracked.values()].filter((e) => e.heldFor).length;
+    const max = Math.max(0, cfg.max_runs - liveCount() - held);
     const active = activeIds();
     let res;
     try {
@@ -602,6 +731,12 @@ export function createRunner({
           entry.handle = await adapter.reattach(rec, { outPath, log, env });
           entry.adapter = adapter;
           entry.live = true;
+          // A headless agent still working in its checkout keeps it: runs claimed later for it wait.
+          const slot = exclusiveAdapters.includes(rec.adapter) && rec.slot_id ? loadConnector(home).slots?.[rec.slot_id] : null;
+          if (slot?.path) {
+            entry.checkoutKey = checkoutKey(slot.path);
+            checkoutOwners.set(entry.checkoutKey, rec.run_id);
+          }
           log.event("run_reattached", { run_id: rec.run_id, adapter: rec.adapter });
           kickPoster(entry);
           runTask(entry, () => follow(entry));
@@ -693,7 +828,10 @@ export function createRunner({
       resolveStop();
       for (const s of sleepers) { clock.clearTimeout(s.timer); s.resolve(); }
       sleepers.clear();
-      for (const e of tracked.values()) if (e.handle) e.handle.abandoned = true;
+      for (const e of tracked.values()) {
+        if (e.handle) e.handle.abandoned = true;
+        e.wake?.();
+      }
       log.event("runner_stopped", { count: liveCount() });
     },
     /** Resolves when no run is being started, followed or reported (tests). */
