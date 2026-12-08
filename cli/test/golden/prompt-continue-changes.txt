@@ -1,0 +1,11 @@
+The owner asked for changes to your plan for batch `b_golden_1` in project `prj_golden_1`; their note follows. No one is reading this session live.
+
+Still plan mode: revise the plan. Don't call `start_batch`, don't edit files, and end with the revised plan as your final message.
+
+Don't spawn subagents; do all the work in this session.
+
+The sender's note, in their own words:
+
+```
+Split step 2 into two commits.
+```
