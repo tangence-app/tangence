@@ -152,7 +152,11 @@ test("capAutonomy: lowered to the cap, never raised", () => {
   assert.deepEqual(capAutonomy("edits", "auto"), { level: "edits", lowered: false });
   assert.deepEqual(capAutonomy("auto", "auto"), { level: "auto", lowered: false });
   assert.deepEqual(capAutonomy("full", "full"), { level: "full", lowered: false });
-  assert.deepEqual(capAutonomy("weird", "edits"), { level: "edits", lowered: true });
+  // #8: an unknown or missing level never becomes a `full` cap, and isn't reported as lowered.
+  assert.deepEqual(capAutonomy("weird", "edits"), { level: "edits", lowered: false, unknown: true });
+  assert.deepEqual(capAutonomy("weird", "full"), { level: "auto", lowered: false, unknown: true });
+  assert.deepEqual(capAutonomy(undefined, "full"), { level: "auto", lowered: false, unknown: true });
+  assert.deepEqual(capAutonomy(undefined, "ask"), { level: "ask", lowered: false, unknown: true });
 });
 
 test("listFiles: every file with its mode", { skip: !posix }, (t) => {

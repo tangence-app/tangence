@@ -75,6 +75,7 @@ export function createFakeAdapter({
         runId: run.id, bin: node, argv: [agentPath, "--script", JSON.stringify(s), "--session", sessionId],
         cwd: ctx.checkout, input: ctx.prompt, outPath: ctx.outPath, env: ctx.env, spawn,
       });
+      ctx.onSpawn?.({ pid: handle.pid, external: { session_id: sessionId } });
       return {
         external: { session_id: sessionId },
         session_key: `${kind}:${sessionId}`,

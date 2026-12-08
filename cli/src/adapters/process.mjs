@@ -1,7 +1,7 @@
 // Shared machinery for adapters whose agent is a detached process writing NDJSON to runs/<id>.out (the fake
 // here; Claude Code and Codex in 05): launch, tail the output from a byte offset, map lines to run events, decide
-// the end from the last result line and the exit code, cancel with SIGINT then SIGTERM, adopt a live pid after a
-// connector restart.
+// the end from the last result line and the exit code, cancel with SIGINT, then SIGTERM, then SIGKILL, adopt a live
+// pid after a connector restart.
 import fs from "node:fs";
 import { spawnDetached, isAlive, signalAgent } from "../spawn.mjs";
 import { FINAL_STATUSES, cleanEvent } from "./index.mjs";
@@ -148,15 +148,23 @@ export function createProcessRuns({
     }
   }
 
-  /** SIGINT to the agent's process group, then SIGTERM after `graceMs` if it is still alive. */
+  /**
+   * SIGINT to the agent's process group, then SIGTERM after `graceMs` if it is still alive, then SIGKILL after
+   * another `graceMs`: an agent that ignores both must not keep its slot and its run open forever.
+   */
   async function cancel(handle) {
     handle.cancelled = true;
     if (exited(handle)) return;
     signalAgent(handle.pid, "SIGINT", { platform });
-    const timer = setTimeout(() => {
-      if (!exited(handle)) signalAgent(handle.pid, "SIGTERM", { platform });
-    }, graceMs);
-    timer.unref?.();
+    const later = (signal, ms, next) => {
+      const timer = setTimeout(() => {
+        if (exited(handle)) return;
+        signalAgent(handle.pid, signal, { platform });
+        next?.();
+      }, ms);
+      timer.unref?.();
+    };
+    later("SIGTERM", graceMs, () => later("SIGKILL", graceMs));
   }
 
   /** A dead run's end from its whole output: the last final event its lines map to, else null. */

@@ -6,7 +6,7 @@
 //   probe(ctx?): Promise<Probe>                    // R5: {kind, version, available, tangence_mcp, providers}
 //   start(run, ctx): Promise<StartResult>          // launches the agent; within the claim's 90 s lease
 //   events(handle): AsyncIterable<RunEvent>        // progress until one final event, then it ends
-//   cancel(handle): Promise<void>                  // run.cancel: SIGINT, SIGTERM after the grace period
+//   cancel(handle): Promise<void>                  // run.cancel: SIGINT, SIGTERM after the grace period, then SIGKILL
 //   reattach(record, ctx): Promise<Handle>         // a restarted connector adopts a live run from its run file
 //   finish(record, output): RunEvent | null        // a dead run's final event from its output, else null
 //   onCatalogChange?(cb): () => void               // optional: the adapter's catalog changed (re-send the manifest)
@@ -16,7 +16,11 @@
 //          target: {adapter, provider_instance_id, model, reasoning, plan_mode, use_subagents, autonomy},
 //          session_key?, external?}; `target.autonomy` is already capped to max_autonomy by the runner.
 // ctx      {checkout: string (absolute path), prompt: string, outPath: string (runs/<id>.out), env?: object,
-//          log?: Logger, runsDir?: string}
+//          log?: Logger, runsDir?: string, onSpawn?: ({pid?, external?}) => void}
+//          `onSpawn`: call it as soon as the agent exists, before `start` resolves, so the run file holds its pid
+//          (or external ids) even if the connector dies before `start` returns.
+// Only `external.{thread_id, session_id}`, an opaque `session_key` and a `resume_command` without a path
+//          (`/`, `\`, `~`) leave the machine; the runner drops anything else.
 // StartResult {external: {session_id?|thread_id?}, session_key: string|null, links: [{kind, url}],
 //          resume_command: string|null, handle: Handle, pid: number|null}
 // RunEvent {status: "running"|"waiting"|"succeeded"|"failed"|"cancelled", error_code?: string,
