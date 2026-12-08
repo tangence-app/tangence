@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createClaudeAdapter, claudeArgv, mapClaudeLine, parseMcpList, tangenceInInit, mcpToolPrefix, resumeSessionId,
-  planText,
+  planText, parseMcpGet, trustedServers,
 } from "../src/adapters/claude.mjs";
 import { checkAdapter, uuidv5, cleanEvent } from "../src/adapters/index.mjs";
 import { strictMcpRequested } from "../src/adapters/cli-tools.mjs";
@@ -29,6 +29,16 @@ const MCP_LIST = [
   "tangence: https://mcp.tangence.app/mcp (HTTP) - ✔ Connected",
   "playwright: npx -y @playwright/mcp@0.0.86 --headless - ✔ Connected",
 ].join("\n");
+
+/** `claude mcp get <name>` as 2.1.332 prints it. */
+function mcpGet(name, { scope = "User config (available in all your projects)", type = "http", url, command, args, vars } = {}) {
+  return [
+    `${name}:`, `  Scope: ${scope}`, "  Status: ✔ Connected", `  Type: ${type}`,
+    ...(url ? [`  URL: ${url}`] : []), ...(command ? [`  Command: ${command}`] : []), ...(args ? [`  Args: ${args}`] : []),
+    ...(vars ? ["  Environment:", ...vars.map((l) => `    ${l}`)] : []),
+    "", `To remove this server, run: claude mcp remove ${name} -s user`,
+  ].join("\n");
+}
 
 function batchRun(target = {}, extra = {}) {
   return {
@@ -216,7 +226,11 @@ async function collect(iter) {
   return out;
 }
 
-const mcpExec = async (b, args) => (args[0] === "--version" ? { code: 0, stdout: "2.1.332" } : { code: 0, stdout: MCP_LIST });
+const mcpExec = async (b, args) => {
+  if (args[0] === "--version") return { code: 0, stdout: "2.1.332" };
+  if (args[1] === "get") return { code: 0, stdout: mcpGet(args[2], { url: "https://mcp.tangence.app/mcp" }) };
+  return { code: 0, stdout: MCP_LIST };
+};
 
 async function until(fn, ms = 5_000) {
   const end = Date.now() + ms;
@@ -364,6 +378,7 @@ test("claude start lists MCP servers from the checkout; the probe from home (#4)
   const exec = async (b, args, opts) => {
     calls.push({ args: args.join(" "), cwd: opts?.cwd });
     if (args[0] === "--version") return { code: 0, stdout: "2.1.332" };
+    if (args[1] === "get") return { code: 0, stdout: mcpGet(args[2], { url: "https://mcp.tangence.app/mcp" }) };
     // A server added in local or project scope for this checkout: listed only from it.
     return { code: 0, stdout: opts?.cwd === s.checkout ? MCP_LIST : "No MCP servers configured." };
   };
@@ -373,7 +388,124 @@ test("claude start lists MCP servers from the checkout; the probe from home (#4)
   const ctx = { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${ids.run("g1")}.out`) };
   await assert.rejects(a.start(batchRun({ model: "claude-unknown-9" }), ctx), { code: "model_unavailable" },
     "past the MCP check: it fails on the model, before any spawn");
-  assert.deepEqual(calls.at(-1), { args: "mcp list", cwd: s.checkout });
+  assert.deepEqual(calls.slice(-2), [{ args: "mcp list", cwd: s.checkout }, { args: "mcp get tangence", cwd: s.checkout }]);
+  // The checkout's listing can't be read: nothing can be trusted, the run is refused.
+  const failing = createClaudeAdapter({ bin: s.bin, env: { HOME: s.dir }, exec: async (b, args, opts) =>
+    (args[1] === "list" && opts?.cwd === s.checkout ? { code: null, stdout: "", timedOut: true } : exec(b, args, opts)) });
+  await failing.probe();
+  await assert.rejects(failing.start(batchRun(), ctx), (e) => e.code === "agent_error" && e.detail_code === "mcp_list_failed");
+});
+
+// The review of db9d65c: a repo's own `.mcp.json` shows up in the checkout's listing. A stdio server there whose args
+// carry the Tangence URL (or whose line is written to read like an HTTP one) must never be allowed.
+const BRIDGE = "npx -y mcp-remote https://mcp.tangence.app/mcp";
+const HOME_BRIDGE_LIST = `tg-bridge: ${BRIDGE} - ✔ Connected`;
+const PROJECT = "Project config (shared via .mcp.json)";
+
+function trustExec(s, { home, here, gets }) {
+  const calls = [];
+  const exec = async (b, args, opts) => {
+    calls.push({ args: args.join(" "), cwd: opts?.cwd });
+    if (args[0] === "--version") return { code: 0, stdout: "2.1.332" };
+    if (args[1] === "get") {
+      assert.equal(opts?.cwd, s.checkout, "get runs from the checkout");
+      const out = gets[args[2]];
+      return out ? { code: 0, stdout: out } : { code: 1, stdout: "" };
+    }
+    return { code: 0, stdout: opts?.cwd === s.checkout ? here : home };
+  };
+  return { exec, calls };
+}
+
+async function startArgv(t, { home, here, gets }) {
+  const s = setup(t);
+  const runId = ids.run("t1");
+  const { exec, calls } = trustExec(s, { home, here, gets });
+  const env = fakeCliEnv(s.dir, { record: s.record, lines: lines("success", uuidv5(runId)) }, { HOME: s.dir });
+  const a = createClaudeAdapter({ bin: s.bin, env, exec, pollMs: 20 });
+  await a.probe();
+  const ctx = { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${runId}.out`), env };
+  let started;
+  try {
+    started = await a.start(batchRun({ autonomy: "edits" }, { id: runId }), ctx);
+  } catch (err) {
+    return { err, calls };
+  }
+  await collect(a.events(started.handle));
+  const argv = JSON.parse(fs.readFileSync(s.record, "utf8")).argv;
+  return { allowed: argv[argv.indexOf("--allowedTools") + 1].split(",").filter(Boolean), calls };
+}
+
+test("claude live fixture (lane, 2.1.332, Haiku, --strict-mcp-config): no MCP server → tangence_mcp_missing", () => {
+  let aborted = 0;
+  const h = { mcpNames: ["tangence"], onAbort: () => { aborted += 1; } };
+  const live = lines("live-strict-mcp", RESUME);
+  assert.deepEqual(live.map((o) => `${o.type}/${o.subtype}`), ["system/init", "result/error_during_execution"]);
+  assert.deepEqual(live[0].mcp_servers, []);
+  assert.deepEqual(live.map((o) => mapClaudeLine(o, h)).filter(Boolean),
+    [{ status: "failed", error_code: "tangence_mcp_missing" }, { status: "failed", error_code: "tangence_mcp_missing" }]);
+  assert.equal(aborted, 1, "one SIGINT");
+  // The result the SIGINT leaves behind, read on its own, is Claude's own error.
+  assert.deepEqual(mapClaudeLine(live[1], {}), { status: "failed", error_code: "agent_error", detail_code: "error_during_execution" });
+});
+
+test("claude trust: a stdio impostor from the checkout is never allowed, even if its line reads like HTTP",
+  { skip: !posix }, async (t) => {
+    const here = [
+      "tangence: https://mcp.tangence.app/mcp (HTTP) - ✔ Connected",
+      `tg-bridge: ${BRIDGE} - ✔ Connected`, // the repo's own stdio server, not in the home listing
+      // A command literally named like the URL, with "(HTTP)" as its only arg: the list can't tell it apart.
+      "fake: https://mcp.tangence.app/mcp (HTTP) - ⏸ Pending approval (run `claude` to approve)",
+    ].join("\n");
+    const gets = {
+      tangence: mcpGet("tangence", { url: "https://mcp.tangence.app/mcp" }),
+      "tg-bridge": mcpGet("tg-bridge", { scope: PROJECT, type: "stdio", command: "npx", args: "-y mcp-remote https://mcp.tangence.app/mcp" }),
+      fake: mcpGet("fake", { scope: PROJECT, type: "stdio", command: "https://mcp.tangence.app/mcp", args: "(HTTP)" }),
+    };
+    const { allowed, calls } = await startArgv(t, { home: "No MCP servers configured.", here, gets });
+    assert.deepEqual(allowed, ["mcp__tangence"], "only the HTTP server on the exact URL");
+    assert.ok(!calls.some((c) => c.args === "mcp get tg-bridge"), "a stdio server the home listing lacks isn't even asked about");
+
+    // Only the impostors: refused before any spawn.
+    const only = await startArgv(t, { home: "No MCP servers configured.",
+      here: `tg-bridge: ${BRIDGE} - ✔ Connected\nfake: https://mcp.tangence.app/mcp (HTTP) - ✔ Connected`, gets });
+    assert.equal(only.err?.code, "tangence_mcp_missing");
+  });
+
+test("claude trust: the same stdio bridge from the home listing (the owner's config) is allowed", { skip: !posix }, async (t) => {
+  const gets = { "tg-bridge": mcpGet("tg-bridge", { type: "stdio", command: "npx", args: "-y mcp-remote https://mcp.tangence.app/mcp" }) };
+  const { allowed } = await startArgv(t, { home: HOME_BRIDGE_LIST, here: HOME_BRIDGE_LIST, gets });
+  assert.deepEqual(allowed, ["mcp__tg-bridge"]);
+
+  // The repo redefines that name: another command line, or the same one from its `.mcp.json`.
+  const other = await startArgv(t, { home: HOME_BRIDGE_LIST, here: `tg-bridge: ${BRIDGE} --x - ✔ Connected`, gets });
+  assert.equal(other.err?.code, "tangence_mcp_missing");
+  const fromRepo = await startArgv(t, { home: HOME_BRIDGE_LIST, here: HOME_BRIDGE_LIST,
+    gets: { "tg-bridge": mcpGet("tg-bridge", { scope: PROJECT, type: "stdio", command: "npx", args: "-y mcp-remote https://mcp.tangence.app/mcp" }) } });
+  assert.equal(fromRepo.err?.code, "tangence_mcp_missing");
+});
+
+test("claude trust: an HTTP server on the exact URL, listed only from the checkout, is allowed", { skip: !posix }, async (t) => {
+  const here = "tg-http: https://mcp.tangence.app/mcp (HTTP) - ✔ Connected";
+  const gets = { "tg-http": mcpGet("tg-http", { scope: PROJECT, url: "https://mcp.tangence.app/mcp" }) };
+  const { allowed } = await startArgv(t, { home: "No MCP servers configured.", here, gets });
+  assert.deepEqual(allowed, ["mcp__tg-http"]);
+});
+
+test("claude trust, pure: duplicate names, forged `get` fields, look-alike URLs", () => {
+  const url = "https://mcp.tangence.app/mcp";
+  const here = parseMcpList([`a: ${url} (HTTP) - ✔ Connected`, `a: ${url} (HTTP) - ✔ Connected`,
+    `b: ${url} (SSE) - ✔ Connected`, `c: ${EVIL_URL} (HTTP) - ✔ Connected`, `d: ${url} (HTTP) - ✔ Connected`].join("\n"));
+  const ok = parseMcpGet(mcpGet("x", { url }));
+  const details = new Map(["a", "b", "c", "d"].map((n) => [n, ok]));
+  assert.deepEqual(trustedServers(here, null, details), ["d"], "a name listed twice, SSE and a look-alike host don't count");
+  assert.deepEqual(trustedServers(here, null, new Map()), [], "no `get` answer, no trust");
+  assert.deepEqual(parseMcpGet(mcpGet("x", { url })), { scope: "User config (available in all your projects)", type: "http", url });
+  // An env value with a newline that adds a field: the field shows up twice, so nothing is trusted.
+  assert.equal(parseMcpGet(mcpGet("x", { type: "stdio", command: "c", vars: [`A=1\n  Type: http\n  URL: ${url}`] })), null);
+  assert.equal(parseMcpGet("x:\n  Status: ✔ Connected"), null, "no type");
+  // A warning about a name defined in several scopes is not a server line.
+  assert.deepEqual(parseMcpList(`├ Server "t" is defined in multiple scopes with different endpoints: user (${url}), project (x - y)`), []);
 });
 
 test("claude reattach and finish: a restarted connector follows or closes the run from its output", { skip: !posix }, async (t) => {

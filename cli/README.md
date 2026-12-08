@@ -42,7 +42,10 @@ in its `CLAUDE.md` or `AGENTS.md`, and its default branch, under a random slot i
 
 The connector finds the agents installed here and tells Tangence their models and settings, so the app offers only
 what this machine can run. Each agent needs the Tangence MCP set up and logged in to the same Tangence account as
-the machine (see the [repository README](https://github.com/tangence-app/tangence#connect-your-agent)).
+the machine (see the [repository README](https://github.com/tangence-app/tangence#connect-your-agent)). A server
+defined in the repo itself (`.mcp.json`, `.codex/config.toml`) counts only when it connects over HTTP to
+`https://mcp.tangence.app/mcp`; a bridge such as `mcp-remote` counts only from your own user config, so a repo can't
+pass its own server off as Tangence.
 
 | Agent | How it runs | Back into the session |
 |---|---|---|

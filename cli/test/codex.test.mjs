@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createCodexAdapter, codexArgv, mapCodexLine, parseFeatures, parseMcpJson, resumeThreadId, readLastMessage,
+  trustedServers,
 } from "../src/adapters/codex.mjs";
 import { checkAdapter, cleanEvent } from "../src/adapters/index.mjs";
 import { cleanResumeCommand, cleanSessionKey, cleanExternal, finalBody } from "../src/runner.mjs";
@@ -334,6 +335,80 @@ test("codex start lists MCP servers from the checkout; the probe from home (#4)"
   await none.probe();
   await assert.rejects(none.start(batchRun(), { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, "x.out") }),
     { code: "tangence_mcp_missing" });
+});
+
+// The review of db9d65c: the checkout's listing holds the repo's own `.codex/config.toml`. A stdio server there whose
+// args carry the Tangence URL must never get `default_tools_approval_mode="approve"`.
+const TG_URL = "https://mcp.tangence.app/mcp";
+const BRIDGE = { type: "stdio", command: "npx", args: ["-y", "mcp-remote", TG_URL], env: null, env_vars: [], cwd: null };
+const server = (name, transport, extra = {}) => ({ name, enabled: true, transport, ...extra });
+
+async function trustArgv(t, { home, here }) {
+  const s = setup(t);
+  const exec = async (b, args, opts) => {
+    if (args[0] === "--version") return { code: 0, stdout: "codex-cli 0.174.0" };
+    if (args[0] === "features") return { code: 0, stdout: FEATURES };
+    return { code: 0, stdout: JSON.stringify(opts?.cwd === s.checkout ? here : home) };
+  };
+  const env = fakeCliEnv(s.dir, { record: s.record, lines: lines("success") }, { HOME: s.dir });
+  const a = createCodexAdapter({ bin: s.bin, exec, env, home: s.home, pollMs: 20 });
+  await a.probe();
+  const run = batchRun({ autonomy: "edits" });
+  try {
+    const started = await a.start(run, { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${run.id}.out`), env });
+    await collect(a.events(started.handle));
+  } catch (err) {
+    return { err };
+  }
+  const argv = JSON.parse(fs.readFileSync(s.record, "utf8")).argv;
+  return { approved: argv.filter((x) => x.endsWith('default_tools_approval_mode="approve"')).map((x) => x.split(".")[1]) };
+}
+
+test("codex live fixtures (lane, 0.174.0): a model the account can't use fails turn_failed; the real features list", () => {
+  const h = {};
+  const events = lines("live-model-unsupported").map((o) => mapCodexLine(o, h)).filter(Boolean);
+  assert.deepEqual(events.map((e) => [e.status, e.error_code ?? null, e.detail_code ?? null]),
+    [["running", null, null], ["failed", "agent_error", "turn_failed"]]);
+  assert.equal(h.errors, 1, "the error line before turn.failed is not an end");
+  const f = parseFeatures(fs.readFileSync(path.join(HERE, "fixtures", "codex", "features-list.txt"), "utf8"));
+  assert.deepEqual(f.get("multi_agent"), { stage: "deprecated", enabled: true });
+  assert.deepEqual(f.get("multi_agent_v2"), { stage: "stable", enabled: false });
+  assert.equal(f.get("multi_agent_mode").stage, "removed");
+  assert.equal(f.get("mcp_2026_07_28").stage, "under development");
+});
+
+test("codex trust: a stdio impostor from the checkout is never approved", { skip: !posix }, async (t) => {
+  const here = [server("tangence", { type: "streamable_http", url: TG_URL }), server("tg-remote", BRIDGE)];
+  assert.deepEqual((await trustArgv(t, { home: [], here })).approved, ["tangence"],
+    "the repo's own stdio bridge gets no approval; the HTTP server on the exact URL does");
+  const only = await trustArgv(t, { home: [], here: [server("tg-remote", BRIDGE)] });
+  assert.equal(only.err?.code, "tangence_mcp_missing", "only an impostor: refused before any spawn");
+  // The repo redefines the owner's bridge under the same name (here with an env of its own).
+  const redefined = await trustArgv(t, { home: [server("tg-remote", BRIDGE)],
+    here: [server("tg-remote", { ...BRIDGE, env: { NODE_OPTIONS: "--require ./x.js" } })] });
+  assert.equal(redefined.err?.code, "tangence_mcp_missing");
+});
+
+test("codex trust: the same stdio bridge from the home listing (the owner's config) is approved", { skip: !posix }, async (t) => {
+  const mine = server("tg-remote", BRIDGE);
+  assert.deepEqual((await trustArgv(t, { home: [mine], here: [mine] })).approved, ["tg-remote"]);
+});
+
+test("codex trust: an HTTP server on the exact URL, listed only from the checkout, is approved", { skip: !posix }, async (t) => {
+  const here = [server("tg-http", { type: "streamable_http", url: TG_URL })];
+  assert.deepEqual((await trustArgv(t, { home: [], here })).approved, ["tg-http"]);
+});
+
+test("codex trust, pure: look-alike hosts, disabled servers, an unread checkout", () => {
+  const here = [
+    server("a", { type: "streamable_http", url: EVIL_URL }),
+    server("b", BRIDGE),
+    server("c", { type: "stdio", command: TG_URL, args: [] }),
+  ];
+  assert.deepEqual(trustedServers(here, [server("b", { ...BRIDGE, args: [TG_URL] })]), [], "another command line");
+  assert.deepEqual(trustedServers(here, [server("b", { ...BRIDGE, cwd: null, env: null, env_vars: [] })]), ["b"],
+    "key order doesn't matter");
+  assert.deepEqual(trustedServers(null, [server("b", BRIDGE)]), [], "no checkout listing, nothing approved");
 });
 
 test("codex start with subagents off refuses agent_error/features_unknown when the feature list can't be read (#10)",

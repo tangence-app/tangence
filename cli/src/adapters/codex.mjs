@@ -40,15 +40,50 @@ export function parseFeatures(text) {
   return out;
 }
 
-/** `codex mcp list --json` → the enabled Tangence servers' names, or null when the output isn't that JSON. */
-export function parseMcpJson(text) {
+/** `codex mcp list --json` → the enabled servers `[{name, transport}]`, or null when the output isn't that JSON. */
+export function parseMcpServers(text) {
   let list;
   try { list = JSON.parse(String(text)); } catch { return null; }
   if (!Array.isArray(list)) return null;
-  return list.filter((s) => s && s.enabled !== false && (
-    isTangenceMcpUrl(s.transport?.url)
-    || (Array.isArray(s.transport?.args) && s.transport.args.some(isTangenceMcpUrl))
-  )).map((s) => String(s.name));
+  return list.filter((s) => s && typeof s.name === "string" && s.enabled !== false && s.transport
+    && typeof s.transport === "object").map((s) => ({ name: s.name, transport: s.transport }));
+}
+
+/** Streamable HTTP on exactly the Tangence URL. */
+const isHttpTangence = (s) => s.transport?.type === "streamable_http" && isTangenceMcpUrl(s.transport.url);
+/** A stdio bridge (`mcp-remote` and the like) with the Tangence URL among its args. */
+const isBridge = (s) => s.transport?.type === "stdio" && Array.isArray(s.transport.args)
+  && s.transport.args.some(isTangenceMcpUrl);
+
+/** `codex mcp list --json` → the enabled Tangence servers' names (HTTP or a bridge), or null (not that JSON). */
+export function parseMcpJson(text) {
+  const list = parseMcpServers(text);
+  return list ? list.filter((s) => isHttpTangence(s) || isBridge(s)).map((s) => s.name) : null;
+}
+
+/** JSON with sorted keys: two transports compare equal when every field (command, args, env, cwd…) is the same. */
+function canonical(v) {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v && typeof v === "object") {
+    return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+
+/**
+ * The servers whose tools a run approves (decision on the review of db9d65c). The checkout's listing holds the
+ * repo's own `.codex/config.toml` too, so from it only streamable HTTP on exactly the Tangence URL counts; a stdio
+ * bridge counts only when the home listing (the owner's config) has the same name with the very same transport
+ * (command, args, env, cwd), so a repo can't define or redefine one.
+ */
+export function trustedServers(here, home) {
+  if (!Array.isArray(here)) return [];
+  return here.filter((s) => {
+    if (isHttpTangence(s)) return true;
+    if (!isBridge(s) || !Array.isArray(home)) return false;
+    const mine = home.filter((h) => h.name === s.name);
+    return mine.length === 1 && isBridge(mine[0]) && canonical(mine[0].transport) === canonical(s.transport);
+  }).map((s) => s.name);
 }
 
 /** The thread a `continue` run resumes: `resume.thread_id` (or `session_id`), else the id in `codex:<id>`. */
@@ -68,7 +103,7 @@ export function runMode(run) {
 
 /**
  * The argv for a run (R14), pure. `features`: names `codex features list` showed (subagents off disables those of
- * SUBAGENT_FEATURES it has). `servers`: the Tangence servers `codex mcp list --json` showed. Under
+ * SUBAGENT_FEATURES it has). `servers`: the Tangence servers `trustedServers` kept. Under
  * `approval_policy="never"` Codex denies every MCP tool that needs approval (annotated destructive or open-world)
  * unless the sandbox is `danger-full-access` (codex-rs `mcp_permission_prompt_is_auto_approved`), so Tangence's
  * writes (`start_batch`, `complete_tasks`, `triage_tasks`…) would fail at `ask`, `edits` and `auto`:
@@ -181,15 +216,16 @@ export function createCodexAdapter({
 } = {}) {
   const runs = createProcessRuns({ mapLine: mapCodexLine, final: codexFinal, pollMs, graceMs, log });
   let features = null; // names from `codex features list` (not "removed"), null before one succeeded
-  let tangence = null; // Tangence server names from `codex mcp list --json`, null when unknown
+  let tangence = null; // Tangence server names from the probe's `codex mcp list --json` (home), null when unknown
+  let homeList = null; // that listing's servers: the stdio bridges a start may trust
   const resolveBin = () => bin ?? findBin("codex", { env, fallbacks: BIN_FALLBACKS });
   const userHome = env.HOME ?? env.USERPROFILE;
   const cwd = typeof userHome === "string" && path.isAbsolute(userHome) ? userHome : undefined;
 
-  /** `codex mcp list --json` from `dir` (a project's `.codex/config.toml` counts there) → names, or null. */
-  async function readMcp(codex, dir = cwd) {
+  /** `codex mcp list --json` from `dir` (a project's `.codex/config.toml` counts there) → servers, or null. */
+  async function readServers(codex, dir) {
     const res = await exec(codex, ["mcp", "list", "--json"], { env, cwd: dir, timeoutMs: 4_000 });
-    return res.code === 0 ? parseMcpJson(res.stdout) : null;
+    return res.code === 0 ? parseMcpServers(res.stdout) : null;
   }
 
   async function readFeatures(codex) {
@@ -237,7 +273,9 @@ export function createCodexAdapter({
       const version = v.code === 0 ? parseVersion(v.stdout) : null;
       if (!version) return unavailableProbe(KIND);
       await readFeatures(codex);
-      tangence = await readMcp(codex);
+      const listed = await readServers(codex, cwd);
+      tangence = listed ? listed.filter((s) => isHttpTangence(s) || isBridge(s)).map((s) => s.name) : null;
+      homeList = listed && cwd ? listed : null; // without a home folder, the listing came from wherever we run
       return {
         kind: KIND,
         version,
@@ -250,10 +288,14 @@ export function createCodexAdapter({
     async start(run, ctx) {
       const codex = resolveBin();
       if (!codex) throw startError("adapter_unavailable");
-      // Listed from the checkout: a server in its project config counts. Unknown (an older codex): the probe's names.
-      const here = await readMcp(codex, ctx.checkout);
-      const servers = here ?? tangence;
-      if (Array.isArray(servers) && servers.length === 0) throw startError("tangence_mcp_missing");
+      // Listed from the checkout, where the repo's own config shows up too: only what `trustedServers` keeps gets
+      // the approval override. Not listed (an older codex, an error): nothing is approved; with the probe's home
+      // listing showing no Tangence server at all, the run is refused as before.
+      const here = await readServers(codex, ctx.checkout);
+      const homeKnown = homeList ?? (cwd ? await readServers(codex, cwd) : null);
+      const servers = trustedServers(here, homeKnown);
+      if (here && servers.length === 0) throw startError("tangence_mcp_missing");
+      if (!here && Array.isArray(tangence) && tangence.length === 0) throw startError("tangence_mcp_missing");
       if (run.target?.use_subagents !== true) {
         // R10: subagents off must be enforced. `--disable` of a feature this codex doesn't know fails exec
         // ("Unknown feature flag", codex-rs cli/src/main.rs `validate_feature`), so the list decides what to pass.
@@ -266,7 +308,7 @@ export function createCodexAdapter({
       const lastPath = siblingPath(ctx.outPath, "last");
       const continuing = run.kind === "continue";
       const argv = codexArgv(run, { checkout: ctx.checkout, lastPath, features: features ?? new Set(),
-        servers: servers ?? [] });
+        servers });
       try { fs.writeFileSync(lastPath, "", { mode: 0o600 }); } catch { /* codex creates it */ }
       const handle = await runs.launch({
         runId: run.id, bin: codex, argv, cwd: ctx.checkout, input: ctx.prompt, outPath: ctx.outPath,

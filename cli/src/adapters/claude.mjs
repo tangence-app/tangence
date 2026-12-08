@@ -31,8 +31,8 @@ export const RESULT_ERRORS = Object.freeze([
 ]);
 const BIN_FALLBACKS = [".local/bin/claude", ".claude/local/claude", ".npm-global/bin/claude"];
 
-function startError(code) {
-  return Object.assign(new Error(code), { code });
+function startError(code, detail = null) {
+  return Object.assign(new Error(code), { code, ...(detail ? { detail_code: detail } : {}) });
 }
 
 /** The tool-name prefix Claude Code gives an MCP server's tools: `mcp__<name with other characters as _>`. */
@@ -41,8 +41,12 @@ export function mcpToolPrefix(name) {
 }
 
 /**
- * `claude mcp list` → `[{name, tangence, connected}]`. Lines look like `<name>: <url or command> [(HTTP)] - <status>`;
- * a name may hold spaces and colons (`claude.ai Gmail`, `plugin:tangence:tangence`), never ": ".
+ * `claude mcp list` → `[{name, target, transport, url, tangence, connected}]`. Lines look like
+ * `<name>: <url> (HTTP) - <status>` or `<name>: <command> <args…> - <status>`; a name may hold spaces and colons
+ * (`claude.ai Gmail`, `plugin:tangence:tangence`), never ": ". The text is not proof of anything: a stdio server's
+ * args are printed as they are (newlines as spaces), so a config can make its line read like an HTTP one.
+ * `transport` is `http`, `sse` or `stdio`; `tangence`: an HTTP server on the Tangence URL, or a stdio bridge
+ * (`mcp-remote` and the like) with that URL among its args.
  */
 export function parseMcpList(text) {
   const out = [];
@@ -52,15 +56,76 @@ export function parseMcpList(text) {
     const dash = line.lastIndexOf(" - ");
     if (sep <= 0 || dash <= sep) continue;
     const name = line.slice(0, sep);
+    if (/[\u0000-\u001f\u007f]/.test(name) || /^[├└│]/.test(name)) continue; // a warning's continuation
     const target = line.slice(sep + 2, dash);
     const status = line.slice(dash + 3);
+    const m = / \((HTTP|SSE)\)$/.exec(target);
+    const transport = m ? m[1].toLowerCase() : "stdio";
+    const url = m ? target.slice(0, m.index) : null;
     out.push({
       name,
-      tangence: target.split(/\s+/).some(isTangenceMcpUrl),
+      target,
+      transport,
+      url,
+      tangence: transport === "http" ? isTangenceMcpUrl(url)
+        : transport === "stdio" && target.split(/\s+/).some(isTangenceMcpUrl),
       connected: /\bconnected\b/i.test(status) && !/fail|not connected/i.test(status),
     });
   }
   return out;
+}
+
+/**
+ * `claude mcp get <name>` → `{scope, type, url}`, or null when a field shows up twice (a config's env or args
+ * written to look like one of them) or the type is missing. Output: `<name>:`, then `  Scope: …`, `  Status: …`,
+ * `  Type: http|stdio|sse`, `  URL: …` or `  Command: …` / `  Args: …`, `  Environment:` and its lines.
+ */
+export function parseMcpGet(text) {
+  const out = { scope: null, type: null, url: null };
+  for (const raw of String(text).split("\n")) {
+    const m = /^ {2}(Scope|Type|URL): ?(.*)$/.exec(raw.replace(/\r$/, ""));
+    if (!m) continue;
+    const key = m[1].toLowerCase();
+    if (out[key] !== null) return null;
+    out[key] = m[2].trim();
+  }
+  return out.type ? out : null;
+}
+
+/** An HTTP server on exactly the Tangence URL, by the listing. */
+const isHttpTangence = (e) => e.transport === "http" && isTangenceMcpUrl(e.url);
+
+/**
+ * The names `claude mcp get` must confirm before a run may allow their tools: in the checkout's listing (which
+ * holds the repo's own `.mcp.json` too), an HTTP server on the Tangence URL, or a stdio bridge that the home
+ * listing (the owner's own config) shows with the same command line. A name listed twice counts for nothing.
+ */
+export function mcpCandidates(here, home) {
+  const count = new Map();
+  for (const e of here) count.set(e.name, (count.get(e.name) ?? 0) + 1);
+  return here.filter((e) => count.get(e.name) === 1 && (isHttpTangence(e) || homeBridge(e, home))).map((e) => e.name);
+}
+
+function homeBridge(e, home) {
+  if (e.transport !== "stdio" || !Array.isArray(home)) return false;
+  const same = home.filter((h) => h.name === e.name);
+  return same.length === 1 && same[0].transport === "stdio" && same[0].tangence && same[0].target === e.target;
+}
+
+/**
+ * The Tangence servers a run may put on `--allowedTools` (decision on the review of db9d65c): from the checkout,
+ * only an HTTP server whose URL is exactly Tangence's, confirmed by `claude mcp get` (`Type: http`, the same URL); a
+ * stdio bridge only when the home listing has it with the same command line and `get` shows it from the owner's
+ * config (user or local scope), never from the repo's `.mcp.json`. `details`: name → `parseMcpGet` result or null.
+ */
+export function trustedServers(here, home, details) {
+  const names = new Set(mcpCandidates(here, home));
+  return here.filter((e) => names.has(e.name)).filter((e) => {
+    const d = details.get(e.name);
+    if (!d) return false;
+    if (isHttpTangence(e)) return d.type === "http" && isTangenceMcpUrl(d.url);
+    return d.type === "stdio" && typeof d.scope === "string" && /^(user|local)\b/i.test(d.scope);
+  }).map((e) => e.name);
 }
 
 /** True when `system/init` shows a live Tangence server: by the probed name, or any live server with its tools. */
@@ -195,20 +260,25 @@ export function createClaudeAdapter({
   isRoot = () => typeof process.getuid === "function" && process.getuid() === 0,
 } = {}) {
   const runs = createProcessRuns({ mapLine: mapClaudeLine, final: claudeFinal, pollMs, graceMs, log });
-  let servers = null; // Tangence server names from the last `claude mcp list`, null before one succeeded
+  let servers = null; // Tangence server names from the probe's `claude mcp list` (home), null before one succeeded
+  let homeList = null; // that listing's entries: the stdio bridges a start may trust
   const resolveBin = () => bin ?? findBin("claude", { env, fallbacks: BIN_FALLBACKS });
   const home = env.HOME ?? env.USERPROFILE;
   const cwd = typeof home === "string" && path.isAbsolute(home) ? home : undefined;
 
   /**
-   * `claude mcp list` → the Tangence servers, or null when it failed. From `dir` (the checkout at start) it also
-   * sees the servers added in local or project scope for that checkout, and its `.mcp.json`; the probe runs it from
-   * the home folder (user scope), and only the probe's answer is kept for later runs.
+   * `claude mcp list` from `dir` → its entries, or null when it failed. From the checkout it also shows the servers
+   * added in local or project scope for that checkout, and the repo's `.mcp.json`; the probe runs it from the home
+   * folder (the owner's config).
    */
-  async function readMcp(claude, dir = cwd) {
+  async function readList(claude, dir) {
     const res = await exec(claude, ["mcp", "list"], { env, cwd: dir, timeoutMs: 11_000 });
-    if (res.code !== 0) return null;
-    return parseMcpList(res.stdout).filter((s) => s.tangence);
+    return res.code === 0 ? parseMcpList(res.stdout) : null;
+  }
+
+  async function readGet(claude, name, dir) {
+    const res = await exec(claude, ["mcp", "get", name], { env, cwd: dir, timeoutMs: 11_000 });
+    return res.code === 0 ? parseMcpGet(res.stdout) : null;
   }
 
   function prepare(handle, { planMode, sessionId, names }) {
@@ -229,8 +299,10 @@ export function createClaudeAdapter({
       const v = await exec(claude, ["--version"], { env, cwd, timeoutMs: 3_000 });
       const version = v.code === 0 ? parseVersion(v.stdout) : null;
       if (!version) return unavailableProbe(KIND);
-      const found = await readMcp(claude);
+      const listed = await readList(claude, cwd);
+      const found = listed ? listed.filter((s) => s.tangence) : null;
       if (found) servers = found.map((s) => s.name);
+      homeList = listed && cwd ? listed : null; // without a home folder, the listing came from wherever we run
       const autonomy = isRoot() ? HEADLESS_AUTONOMY.filter((l) => l !== "full") : undefined; // refused as root
       return {
         kind: KIND,
@@ -244,11 +316,15 @@ export function createClaudeAdapter({
     async start(run, ctx) {
       const claude = resolveBin();
       if (!claude) throw startError("adapter_unavailable");
-      // Listed from the checkout: a server in local or project scope counts. `system/init` has the final word.
-      const here = await readMcp(claude, ctx.checkout);
-      if (here && here.length === 0) throw startError("tangence_mcp_missing");
-      // `mcp list` failed: the probe's names, else the name `claude mcp add` gives it; system/init decides.
-      const names = here ? here.map((s) => s.name) : servers ?? DEFAULT_NAMES;
+      // Listed from the checkout, where the repo's own `.mcp.json` shows up too: only what `trustedServers` keeps
+      // goes on the allow list. Not listed (an error, a timeout): nothing can be trusted, so the run is refused.
+      const here = await readList(claude, ctx.checkout);
+      if (!here) throw startError("agent_error", "mcp_list_failed");
+      const homeKnown = homeList ?? (cwd ? await readList(claude, cwd) : null);
+      const wanted = mcpCandidates(here, homeKnown);
+      const details = new Map(await Promise.all(wanted.map(async (n) => [n, await readGet(claude, n, ctx.checkout)])));
+      const names = trustedServers(here, homeKnown, details);
+      if (names.length === 0) throw startError("tangence_mcp_missing");
       const first = run.kind !== "continue";
       const sessionId = first ? uuidv5(run.id) : resumeSessionId(run);
       const argv = claudeArgv(run, { servers: names, sessionId, strict: strictMcpRequested(env) });
