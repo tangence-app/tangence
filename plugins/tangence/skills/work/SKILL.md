@@ -45,7 +45,7 @@ with why. Questions on the way go to the user through `ask`; findings outside th
 ## 2. Get the batch
 
 - Call `get_next_batch` with the `project_id` and `repos`: this checkout's github.com remotes as `owner/name` (step
-  1's rule), so you only get a batch for code that is here. A batch the user named: its `batch_id` is in `get_project`.
+  1), for code here only. A batch the user named is in `get_project`; one Tangence sent you: [`sent.md`](sent.md).
 - **Resume first.** `batch.resume: true` is a batch this connection already holds whose blocking asks are answered.
   Read `batch.answers`, then carry on where it stopped (step 3's `start_batch` returns your claim and extends it).
 - If `batch` is `null`, show what `pending` says is waiting: `proposed` batches wait on the user's tap in Tangence,
