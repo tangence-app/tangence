@@ -3,7 +3,8 @@
 // with delays, then exits with a chosen code. Usage: node fake-agent.mjs --script '<json>' --session <id>
 //
 // script: {lines: [{delay_ms?, line?: object, raw?: string, pad_bytes?: number}], exit_code?: 0, linger_ms?: 0,
-//          on_sigint?: "exit"|"ignore"}   (`pad_bytes`: one JSON line of about that many bytes, for tail limits)
+//          on_sigint?: "exit"|"ignore", on_sigterm?: "ignore"}   (`pad_bytes`: one JSON line of about that many
+//          bytes, for tail limits; `on_sigterm: "ignore"` makes only SIGKILL stop it)
 // It never echoes the prompt: it prints its length and SHA-256 so a test can check what arrived.
 import crypto from "node:crypto";
 
@@ -22,6 +23,8 @@ process.on("SIGINT", () => {
   print({ type: "interrupted" });
   process.exit(130);
 });
+
+if (script.on_sigterm === "ignore") process.on("SIGTERM", () => {});
 
 let prompt = "";
 process.stdin.setEncoding("utf8");

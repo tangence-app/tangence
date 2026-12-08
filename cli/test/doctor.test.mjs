@@ -10,6 +10,7 @@ import { createFakeAdapter } from "../src/adapters/fake.mjs";
 import { saveCredentials, defaultConnector, saveConnector } from "../src/config.mjs";
 import { repoAdd } from "../src/repos.mjs";
 import { tempDir, ids, CANARIES } from "../testkit/index.mjs";
+import { acquireLock } from "../src/lock.mjs";
 
 function setup(t) {
   const { dir, cleanup } = tempDir("tangence-doctor-");
@@ -73,7 +74,7 @@ test("doctor: not paired, revoked, old Node, and a 403 on the upgrade fail with 
   const run = async (over) => {
     const lines = [];
     const code = await runDoctor({ home, registry: createRegistry([]), out: (l) => lines.push(l), nodeVersion: "24.0.0",
-      service: async () => ({ state: "running" }), probe: async () => ({ status: 403 }), api: okApi(), ...over });
+      service: async () => ({ state: "running" }), connectorLive: () => false, probe: async () => ({ status: 403 }), api: okApi(), ...over });
     return { code, text: lines.join("\n") };
   };
   let r = await run({ nodeVersion: "22.3.0", api: null });
@@ -120,4 +121,27 @@ test("nodeVersionOk", () => {
   assert.equal(nodeVersionOk("22.3.9"), false);
   assert.equal(nodeVersionOk("24.0.0"), true);
   assert.equal(nodeVersionOk("18.20.0"), false);
+});
+
+test("doctor doesn't open a socket (which would supersede it) while a connector runs: service running, or its lock (#1)", async (t) => {
+  for (const variant of ["service", "lock"]) {
+    const { home } = setup(t);
+    saveCredentials(home, { machine_id: ids.machine(), token: CANARIES.token, relay_url: "https://relay.example.com",
+      label: "Linux", account_email: "m•••@e•••.com" });
+    let lock = null;
+    if (variant === "lock") lock = acquireLock(home); // this test process plays the running connector
+    t.after(() => lock?.release());
+    const lines = [];
+    const probed = [];
+    let tickets = 0;
+    const code = await runDoctor({ home, api: okApi({ ticket: async () => { tickets += 1; return { ticket: "T", ws_url: "wss://relay.example.com/ws" }; } }),
+      registry: createRegistry([]), out: (l) => lines.push(l), nodeVersion: "24.1.0",
+      service: async () => ({ state: variant === "service" ? "running" : "not_installed" }),
+      probe: async (url) => { probed.push(url); return { status: 101 }; } });
+    const text = lines.join("\n");
+    assert.equal(code, 0, text);
+    assert.deepEqual(probed, [], variant);
+    assert.equal(tickets, 0, "no ticket taken either");
+    assert.match(text, /- {5}WebSocket not checked: a connector is running on this machine/);
+  }
 });

@@ -3,11 +3,13 @@
 // 7 days, never uploaded.
 //
 // record {run_id, adapter, kind, plan_headless, detail_code, pid, pid_started, external, session_key, links,
-//         resume_command, status, final, offset, pending_events, orphaned, created_at, updated_at}
+//         resume_command, status, final, offset, pending_events, orphaned, starting_queued, created_at, updated_at}
 //   status          "claimed" | "starting" | the adapter's last RunEvent status
 //   final           true once the agent's run ended (its last event is queued in pending_events)
 //   pending_events  the backend events not posted yet, oldest first ({type, at, ...}, 02's shapes)
-//   orphaned        true once the backend said 404 for this run: nothing more is posted
+//   orphaned        true once the backend said 404 run_not_found, or listed the run in a claim's `ended`: nothing
+//                   more is posted
+//   starting_queued true once `starting` is queued (a restarted connector queues it for a started agent otherwise)
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -21,7 +23,7 @@ const FILE_RE = /^(run_[0-9a-f]{24})\.(json|out)$/;
 
 /**
  * The start time of `pid` as an opaque string, or null when it can't be read: Linux `/proc/<pid>/stat` field 22
- * (clock ticks since boot), macOS `ps -o lstart=`. Two different processes with the same pid never share it.
+ * (clock ticks since boot), macOS `LC_ALL=C ps -o lstart=`. Two different processes with the same pid never share it.
  */
 export function pidStartTime(pid, { platform = process.platform, readFile = fs.readFileSync, execFile = execFileSync } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
@@ -33,7 +35,10 @@ export function pidStartTime(pid, { platform = process.platform, readFile = fs.r
       return /^\d+$/.test(rest[19] ?? "") ? rest[19] : null;
     }
     if (platform === "darwin") {
-      const out = String(execFile("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 5000 })).trim();
+      // LC_ALL=C: `lstart` is printed in the locale's words, and the connector that reads it back (the launchd
+      // service, C locale) may not share the locale of the one that wrote it (a terminal in, say, fr_FR).
+      const out = String(execFile("ps", ["-o", "lstart=", "-p", String(pid)],
+        { encoding: "utf8", timeout: 5000, env: { ...process.env, LC_ALL: "C", LANG: "C" } })).trim();
       return out || null;
     }
   } catch { /* gone, or not readable */ }
@@ -83,7 +88,7 @@ export function createRunsStore({ dir, now = () => Date.now() }) {
     return write({
       adapter: null, kind: null, plan_headless: false, detail_code: null, pid: null, pid_started: null,
       external: null, session_key: null, links: [], resume_command: null, status: "claimed", final: false,
-      offset: 0, pending_events: [], orphaned: false, created_at: at, ...fields,
+      offset: 0, pending_events: [], orphaned: false, starting_queued: false, created_at: at, ...fields,
     });
   }
 

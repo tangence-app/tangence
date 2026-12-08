@@ -8,6 +8,7 @@ import { inspectCheckout, runGit } from "./repos.mjs";
 import { probeAdapters } from "./manifest.mjs";
 import { describeState } from "./service.mjs";
 import { terminalSafe } from "./pair.mjs";
+import { lockHolder } from "./lock.mjs";
 
 export const MIN_NODE = [22, 4];
 /** How to add the Tangence MCP to each agent (05's adapters may return their own `setup_command` in the probe). */
@@ -57,10 +58,12 @@ const MARK = { ok: "ok  ", warn: "warn", fail: "FAIL", info: "-   " };
  * @param {object} o.registry
  * @param {(line: string) => void} o.out
  * @param {() => Promise<{state: string, file: string|null}>} o.service
+ * @param {() => Promise<boolean>|boolean} [o.connectorLive]  a connector runs here (its lock, or the service running)
  */
 export async function runDoctor({
   home, api, registry, out, service, nodeVersion = process.versions.node, probe = upgradeProbe, git = runGit,
   probeTimeoutMs = 15_000,
+  connectorLive = async () => lockHolder(home) !== null || (await service().catch(() => null))?.state === "running",
 }) {
   let failed = false;
   const line = (level, text, ...more) => {
@@ -103,7 +106,13 @@ export async function runDoctor({
     } catch (err) {
       line("fail", `Relay ${host} doesn't answer (${err?.code ?? "error"}).`);
     }
-    if (paired) {
+    // A real ticket's socket supersedes this machine's live connector (the relay closes it with 4001, and it exits
+    // for good): with a connector running, its own socket is the check.
+    const live = paired ? await Promise.resolve().then(connectorLive).catch(() => false) : false;
+    if (live) {
+      line("info", "WebSocket not checked: a connector is running on this machine, and a second socket would replace it.",
+        "`tangence service logs` shows whether it is connected.");
+    } else if (paired) {
       let ticket = null;
       try { ticket = await api.ticket(); } catch (err) {
         line("fail", `Couldn't get a socket ticket (${err?.code ?? "error"}).`);

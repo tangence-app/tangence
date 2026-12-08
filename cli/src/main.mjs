@@ -16,7 +16,8 @@ import { createRunner } from "./runner.mjs";
 import { createRunsStore } from "./runs-store.mjs";
 import { createRegistry } from "./adapters/index.mjs";
 import { createFakeAdapter } from "./adapters/fake.mjs";
-import { createLogger } from "./log.mjs";
+import { createLogger, silentLogger } from "./log.mjs";
+import { acquireLock, LockError } from "./lock.mjs";
 import { runDoctor } from "./doctor.mjs";
 import {
   serviceInstall, serviceUninstall, serviceStatus, serviceStatusCommand, serviceLogs, describeState, defaultRun,
@@ -52,8 +53,18 @@ Usage: tangence <command>
 
 Files: ~/.tangence (TANGENCE_HOME moves it). Docs: https://tangence.app`;
 
-/** The adapters this build runs: ADAPTER_MODULES, and the fake one under `TANGENCE_FAKE_ADAPTER=<kind>` (lanes). */
-export async function defaultRegistry({ env = process.env, log, home } = {}) {
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
+/** True when `url` points at this machine (a local lane's relay). */
+export function isLoopbackUrl(url) {
+  try { return LOOPBACK.has(new URL(url).hostname); } catch { return false; }
+}
+
+/**
+ * The adapters this build runs: ADAPTER_MODULES, and the fake one under `TANGENCE_FAKE_ADAPTER=<kind>`, honoured
+ * only when the relay is on loopback (a local lane): against a real relay it would quietly replace a real agent with
+ * a fake that advertises `full` autonomy and made-up models.
+ */
+export async function defaultRegistry({ env = process.env, log = silentLogger, home, relayUrl = null } = {}) {
   const list = [];
   for (const [kind, mod, factory] of ADAPTER_MODULES) {
     const m = await import(mod);
@@ -61,7 +72,9 @@ export async function defaultRegistry({ env = process.env, log, home } = {}) {
     if (list.at(-1).kind !== kind) throw new Error(`adapter module for ${kind} built ${list.at(-1).kind}`);
   }
   const fakeKind = env.TANGENCE_FAKE_ADAPTER;
-  if (typeof fakeKind === "string" && (fakeKind === "fake" || ADAPTER_KINDS.includes(fakeKind))) {
+  if (fakeKind && !isLoopbackUrl(relayUrl)) {
+    log.event("fake_adapter_ignored", { code: "relay_not_loopback" });
+  } else if (typeof fakeKind === "string" && (fakeKind === "fake" || ADAPTER_KINDS.includes(fakeKind))) {
     const i = list.findIndex((a) => a.kind === fakeKind);
     const fake = createFakeAdapter({ kind: fakeKind, log });
     if (i >= 0) list[i] = fake; else list.push(fake);
@@ -79,7 +92,7 @@ function deps(given) {
   if (!("isTTY" in given)) d.isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY);
   if (!d.stdin && !(given.confirm && given.ask)) d.stdin = process.stdin;
   d.out = given.out ?? ((line) => d.stdout.write(`${line}\n`));
-  d.confirm = given.confirm ?? ((q) => terminalConfirm(q, { input: d.stdin, output: d.stdout }));
+  d.confirm = given.confirm ?? ((q) => terminalConfirm(q, { input: d.stdin, output: d.stdout, signals: d.signals }));
   d.ask = given.ask ?? (async (q) => {
     const readline = await import("node:readline/promises");
     const rl = readline.createInterface({ input: d.stdin, output: d.stdout });
@@ -173,13 +186,14 @@ async function cmdDoctor(d) {
   const creds = readCreds(home);
   d.out(`tangence doctor (tangence ${VERSION})`);
   let api = null;
+  let relayUrl = null;
   try {
-    api = createApi({ relayUrl: resolveRelayUrl({ env: d.env, stored: creds?.relay_url }), token: creds?.token ?? null,
-      fetch: d.fetch, userAgent });
+    relayUrl = resolveRelayUrl({ env: d.env, stored: creds?.relay_url });
+    api = createApi({ relayUrl, token: creds?.token ?? null, fetch: d.fetch, userAgent });
   } catch {
     d.out("  FAIL  The relay URL isn't https (TANGENCE_RELAY_URL or credentials.json).");
   }
-  const registry = d.registry ?? await defaultRegistry({ env: d.env, home });
+  const registry = d.registry ?? await defaultRegistry({ env: d.env, home, relayUrl });
   return runDoctor({ home, api, registry, out: d.out, ...(d.upgradeProbe ? { probe: d.upgradeProbe } : {}),
     service: () => serviceStatus({ platform: d.platform, env: d.env, home, run: d.run, homedir: d.homedir }) });
 }
@@ -297,6 +311,25 @@ async function cmdConnect(d, args) {
     return 1;
   }
   const log = d.log ?? createLogger({ stream: d.stderr });
+  // One connector per machine: a second one would report the first one's runs as connector_restarted.
+  let lock;
+  try {
+    lock = acquireLock(home);
+  } catch (err) {
+    if (!(err instanceof LockError)) throw err;
+    log.event("connector_exit", { reason: "connector_running", pid: err.pid ?? undefined });
+    d.out(`Another Tangence connector is already running on this machine${err.pid ? ` (pid ${err.pid})` : ""}, so this one didn't start.`);
+    if (!asService) d.out("Stop it first (Ctrl+C in its terminal, or `tangence service uninstall`).");
+    return asService ? 0 : 1;
+  }
+  try {
+    return await runConnector(d, { asService, home, creds, relayUrl, log });
+  } finally {
+    lock.release();
+  }
+}
+
+async function runConnector(d, { asService, home, creds, relayUrl, log }) {
   log.event("connector_start", { machine_id: creds.machine_id });
   let relay = null;
   let stopReason = null;
@@ -309,7 +342,7 @@ async function cmdConnect(d, args) {
   const api = createApi({ relayUrl, token: creds.token, fetch: d.fetch, log, userAgent, onRevoked: revokedBy });
   ensureDir(home);
   ensureDir(paths(home).runs);
-  const registry = d.registry ?? await defaultRegistry({ env: d.env, log, home });
+  const registry = d.registry ?? await defaultRegistry({ env: d.env, log, home, relayUrl });
   const sync = createManifestSync({ api, home, registry, log, ...(d.git ? { git: d.git } : {}) });
   const runner = createRunner({
     api, home, registry, store: createRunsStore({ dir: paths(home).runs }), probes: () => sync.probes(), log,
@@ -318,7 +351,9 @@ async function cmdConnect(d, args) {
 
   const cfg = loadConnector(home);
   d.out(`Tangence connector ${VERSION}`);
-  d.out(`  Machine "${terminalSafe(cfg.label, 60)}" on ${terminalSafe(creds.account_email, 120) || "your Tangence account"}`);
+  // Under the service manager stdout is the log (journald, or logs/connector.log): ids only, no label or email.
+  if (asService) d.out(`  Machine ${creds.machine_id}`);
+  else d.out(`  Machine "${terminalSafe(cfg.label, 60)}" on ${terminalSafe(creds.account_email, 120) || "your Tangence account"}`);
   try {
     await sync.start();
   } catch (err) {
@@ -353,21 +388,29 @@ async function cmdConnect(d, args) {
   signals.on("SIGINT", onSignal);
   signals.on("SIGTERM", onSignal);
   let result;
+  let reason;
+  let cancelled = 0;
   try {
     result = await relay.start();
+    reason = stopReason === "revoked" || stopReason === "unauthorized" ? stopReason : result.reason;
+    if (reason === "revoked" || reason === "unauthorized") {
+      // A revoke may mean a stolen token: the work this machine was doing stops too.
+      cancelled = await runner.cancelAll(d.revokeWaitMs !== undefined ? { waitMs: d.revokeWaitMs } : {});
+      log.event("agents_cancelled", { code: reason === "revoked" ? "machine_revoked" : "invalid_token", count: cancelled });
+    }
   } finally {
     signals.off("SIGINT", onSignal);
     signals.off("SIGTERM", onSignal);
     runner.stop();
     sync.stop();
   }
-  const reason = stopReason === "revoked" || stopReason === "unauthorized" ? stopReason : result.reason;
   if (reason === "revoked" || reason === "unauthorized") {
     try { markRevoked(home, reason === "revoked" ? "machine_revoked" : "invalid_token"); } catch { /* said below */ }
   }
   d.out(reason === "stopped"
     ? "Stopped. Agents already running keep going; the next `tangence connect` picks them up."
     : EXIT_MESSAGES[reason] ?? EXIT_MESSAGES.stopped);
+  if (cancelled) d.out(`The ${cancelled === 1 ? "agent it was running was" : `${cancelled} agents it was running were`} stopped.`);
   log.event("connector_exit", { reason });
   return 0;
 }
@@ -399,10 +442,12 @@ export async function main(argv = [], given = {}) {
     d.out(`Unknown command: ${terminalSafe(cmd, 40)}. Run \`tangence --help\`.`);
     return 2;
   }
+  const asService = cmd === "connect" && args.includes("--service");
   try {
     return await fn(d, args);
   } catch (err) {
-    if (err instanceof ConfigError) d.out(`${err.message} (in ${paths(homeDir(d.env)).home}).`);
+    // Under the service manager stdout is the log: codes only, no path.
+    if (err instanceof ConfigError) d.out(asService ? `tangence: config error (${err.code}).` : `${err.message} (in ${paths(homeDir(d.env)).home}).`);
     else if (err instanceof ApiError) d.out(`Tangence answered ${err.code}.`);
     else d.out(`tangence: unexpected error (${err?.code ?? err?.name ?? "error"}).`);
     return 1;

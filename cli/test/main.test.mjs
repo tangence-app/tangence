@@ -4,13 +4,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
-import { main, VERSION, USAGE, defaultRegistry } from "../src/main.mjs";
+import { main, VERSION, USAGE, defaultRegistry, isLoopbackUrl } from "../src/main.mjs";
+import { acquireLock, lockPath } from "../src/lock.mjs";
+import { isAlive } from "../src/spawn.mjs";
 import { saveCredentials, loadCredentials, loadConnector, saveConnector, defaultConnector } from "../src/config.mjs";
 import { repoAdd } from "../src/repos.mjs";
 import { tempDir, ids, CANARIES, fakeFetch, fakeSocketClass, logSink, assertNoCanary } from "../testkit/index.mjs";
 import { until, claimRun } from "../testkit/runner-harness.mjs";
 
 const RELAY = "https://relay.example.com";
+const LANE_RELAY = "http://127.0.0.1:8787"; // the fake adapter is honoured only on a loopback relay (#12)
 
 /** A temp TANGENCE_HOME and deps that never reach the real terminal, network, service manager or home folder. */
 function setup(t, { paired = false, routes = {}, isTTY = false, answers = {}, env: extraEnv = {} } = {}) {
@@ -158,10 +161,20 @@ test("connect without a pairing: a message, exit 0 under the service manager, 1 
   assert.equal(s.fetch.calls.length, 0);
 });
 
-test("defaultRegistry: the fake adapter only under TANGENCE_FAKE_ADAPTER", async () => {
-  assert.deepEqual((await defaultRegistry({ env: {} })).kinds(), []);
-  assert.deepEqual((await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "codex" } })).kinds(), ["codex"]);
-  assert.deepEqual((await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "rm -rf" } })).kinds(), []);
+test("defaultRegistry: the fake adapter only under TANGENCE_FAKE_ADAPTER and a loopback relay (#12)", async () => {
+  assert.deepEqual((await defaultRegistry({ env: {}, relayUrl: LANE_RELAY })).kinds(), []);
+  assert.deepEqual((await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "codex" }, relayUrl: LANE_RELAY })).kinds(), ["codex"]);
+  assert.deepEqual((await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "rm -rf" }, relayUrl: LANE_RELAY })).kinds(), []);
+  for (const relayUrl of ["http://localhost:8787", "http://[::1]:8787", "ws://127.0.0.1/ws"]) {
+    assert.deepEqual((await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "fake" }, relayUrl })).kinds(), ["fake"], relayUrl);
+  }
+  const sink = logSink();
+  const log = (await import("../src/log.mjs")).createLogger({ stream: sink.stream });
+  for (const relayUrl of [RELAY, "https://127.0.0.1.example.com", null]) {
+    assert.deepEqual((await defaultRegistry({ env: { TANGENCE_FAKE_ADAPTER: "claude_code" }, relayUrl, log })).kinds(), [], String(relayUrl));
+  }
+  assert.deepEqual(sink.events().map((e) => [e.event, e.code]), Array(3).fill(["fake_adapter_ignored", "relay_not_loopback"]));
+  assert.equal(isLoopbackUrl("https://relay.tangence.app"), false);
 });
 
 /** The connect integration: manifest, socket, claim on connect, a fake agent run to the end, then a close. */
@@ -169,10 +182,10 @@ function connectSetup(t) {
   const runId = ids.run("7a");
   const posted = [];
   const s = setup(t, {
-    paired: true, env: { TANGENCE_FAKE_ADAPTER: "fake" },
+    paired: true, env: { TANGENCE_FAKE_ADAPTER: "fake", TANGENCE_RELAY_URL: LANE_RELAY },
     routes: {
       "PUT /machine/capabilities": { body: { accepted: true, changed: true, manifest_hash: "h" } },
-      "POST /machine/ticket": { body: { ticket: "tk", ws_url: "wss://relay.example.com/ws", expires_at: "2026-12-08T10:01:00Z" } },
+      "POST /machine/ticket": { body: { ticket: "tk", ws_url: "ws://127.0.0.1:8787/ws", expires_at: "2026-12-08T10:01:00Z" } },
       "POST /machine/runs/claim": { body: { runs: [] } },
       [`POST /machine/runs/${runId}/events`]: (req) => { posted.push(req.body); return { status: 200, body: { ok: true } }; },
     },
@@ -201,7 +214,7 @@ test("connect: manifest, socket, claim, a run to the end, then a 4003 close exit
   const exit = main(["connect"], s.d);
   await until(() => s.d.WebSocket.instances.length === 1, { what: "socket" });
   const sock = s.d.WebSocket.instances[0];
-  assert.equal(sock.url, "wss://relay.example.com/ws?ticket=tk");
+  assert.equal(sock.url, "ws://127.0.0.1:8787/ws?ticket=tk");
   sock.open();
   await until(() => s.posted.some((e) => e.type === "succeeded"), { what: "run end" });
   assert.deepEqual(s.posted.map((e) => e.type), ["starting", "running", "succeeded"]);
@@ -257,4 +270,79 @@ test("doctor through main: the stored token and relay, the injected probe, no re
   assert.match(s.text(), /ok {4}WebSocket to the relay opens/);
   assert.deepEqual(probed, ["wss://relay.example.com/ws?ticket=tk"]);
   assert.ok(!s.text().includes(CANARIES.token));
+});
+
+// ---- 04.R ---------------------------------------------------------------------------------------------------------
+
+test("connect --service prints ids and codes only: no label, no email, no home path on a config error (#11)", async (t) => {
+  const s = connectSetup(t);
+  const exit = main(["connect", "--service"], s.d);
+  await until(() => s.d.WebSocket.instances.length === 1, { what: "socket" });
+  s.d.WebSocket.instances[0].open();
+  await until(() => s.lines.some((l) => l.includes("Connected.")), { what: "connected" });
+  s.d.signals.emit("SIGINT");
+  assert.equal(await exit, 0);
+  const machineId = loadCredentials(s.home).machine_id;
+  assert.ok(s.lines.includes(`  Machine ${machineId}`), s.text());
+  assert.ok(!s.text().includes(CANARIES.label) && !s.text().includes("m•••@e•••.com"), s.text());
+
+  fs.writeFileSync(path.join(s.home, "connector.json"), "{ not json");
+  s.lines.length = 0;
+  assert.equal(await main(["connect", "--service"], s.d), 1);
+  assert.ok(!s.text().includes(s.home), s.text());
+  assert.match(s.text(), /^tangence: config error \(corrupt\)\.$/m);
+  assert.equal(fs.existsSync(lockPath(s.home)), false, "the lock is released on the way out");
+});
+
+test("a second connect refuses while one runs (its lock); a stale lock is taken over (#10)", async (t) => {
+  const s = connectSetup(t);
+  const held = acquireLock(s.home); // this test process plays the running connector
+  assert.equal(await main(["connect"], s.d), 1);
+  assert.match(s.text(), new RegExp(`Another Tangence connector is already running on this machine \\(pid ${process.pid}\\)`));
+  assert.equal(await main(["connect", "--service"], s.d), 0, "exit 0 under the service manager: no restart loop");
+  assert.equal(s.fetch.calls.length, 0, "refused before any request or recovery");
+  held.release();
+  assert.equal(fs.existsSync(lockPath(s.home)), false);
+
+  // A lock left by a dead process is taken over.
+  fs.writeFileSync(lockPath(s.home), JSON.stringify({ pid: 2 ** 22 + 12345, pid_started: "1" }), { mode: 0o600 });
+  const exit = main(["connect"], s.d);
+  await until(() => s.d.WebSocket.instances.length === 1, { what: "socket" });
+  assert.equal(JSON.parse(fs.readFileSync(lockPath(s.home), "utf8")).pid, process.pid);
+  s.d.signals.emit("SIGINT");
+  assert.equal(await exit, 0);
+  assert.equal(fs.existsSync(lockPath(s.home)), false);
+});
+
+test("a revoke (4003) cancels the agents the connector tracks before it exits, with a fixed code (#15)", { skip: process.platform === "win32" }, async (t) => {
+  const s = connectSetup(t);
+  const checkout = gitRepo(path.join(s.dir, "CANARY-checkout"), "git@github.com:acme/app.git");
+  const { slot_id } = await repoAdd({ home: s.home, dir: checkout });
+  const claim = claimRun("7a", { slot_id });
+  const pids = [];
+  const fake = (await import("../src/adapters/fake.mjs")).createFakeAdapter({ pollMs: 10, graceMs: 100,
+    script: { lines: [{ line: { type: "status", status: "running" } }], linger_ms: 30_000 } });
+  s.d.registry = (await import("../src/adapters/index.mjs")).createRegistry([{ ...fake,
+    start: async (r, ctx) => { const st = await fake.start(r, ctx); pids.push(st.pid); return st; } }]);
+  t.after(() => { for (const pid of pids) { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } } });
+  let claims = 0;
+  const routesFetch = s.d.fetch;
+  s.d.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/machine/runs/claim" && claims++ === 0) {
+      return new Response(JSON.stringify({ runs: [claim] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return routesFetch(url, init);
+  };
+  const exit = main(["connect"], s.d);
+  await until(() => s.d.WebSocket.instances.length === 1, { what: "socket" });
+  const sock = s.d.WebSocket.instances[0];
+  sock.open();
+  await until(() => s.posted.some((e) => e.type === "running"), { what: "running" });
+  assert.ok(isAlive(pids[0]));
+  sock.serverClose(4003, "machine_revoked");
+  assert.equal(await exit, 0);
+  assert.ok(!isAlive(pids[0]), "the agent was stopped");
+  assert.match(s.text(), /The agent it was running was stopped\./);
+  assert.ok(s.sink.events().some((e) => e.event === "agents_cancelled" && e.code === "machine_revoked" && e.count === 1));
+  assertNoCanary(s.sink.lines);
 });

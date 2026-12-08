@@ -2,7 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { pair, PairError, verifyUrl, isDesktopSession, terminalSafe, openBrowser } from "../src/pair.mjs";
+import { PassThrough } from "node:stream";
+import { EventEmitter } from "node:events";
+import { pair, PairError, verifyUrl, isDesktopSession, terminalSafe, openBrowser, terminalConfirm } from "../src/pair.mjs";
 import { createApi } from "../src/api.mjs";
 import { loadCredentials, loadConnector, paths } from "../src/config.mjs";
 import { createLogger } from "../src/log.mjs";
@@ -17,7 +19,7 @@ const START = {
 };
 const APPROVED = { status: "approved", machine_id: machineId, token, label: "Linux", account_email: "m•••@g•••.com" };
 
-async function setup(t, poll, { answer = true, isTTY = true, onDelete } = {}) {
+async function setup(t, poll, { answer = true, isTTY = true, onDelete, confirm } = {}) {
   const srv = await fakeServer({
     "POST /machine/pairings": { status: 201, body: START },
     "POST /machine/pairings/poll": poll,
@@ -32,7 +34,7 @@ async function setup(t, poll, { answer = true, isTTY = true, onDelete } = {}) {
   const opened = [];
   const run = () => pair({
     api: createApi({ relayUrl: srv.url }), home: home.dir, cliVersion: "2.1.0", platform: "linux", arch: "x64",
-    env: {}, io: { isTTY, out: (l) => out.push(l), confirm: async (q) => { questions.push(q); return answer; } },
+    env: {}, io: { isTTY, out: (l) => out.push(l), confirm: confirm ?? (async (q) => { questions.push(q); return answer; }) },
     sleep: async (ms) => { sleeps.push(ms); }, now: () => Date.parse("2026-12-08T10:00:00Z"),
     open: (u) => { opened.push(u); return true; }, log: createLogger({ stream: sink.stream }),
   });
@@ -150,4 +152,35 @@ test("a desktop session opens the browser", async (t) => {
     open: (u) => { opened.push(u); return true; },
   });
   assert.deepEqual(opened, [START.verify_url]);
+});
+
+test("Ctrl+C, end of input or an error at the confirmation declines too, and removes the machine (#14)", async (t) => {
+  for (const confirm of [async () => { throw Object.assign(new Error("closed"), { code: "ABORT_ERR" }); },
+    async () => undefined, async () => "yes"]) {
+    let deletedWith = null;
+    const s = await setup(t, { body: APPROVED }, { confirm, onDelete: (req) => { deletedWith = req.headers.authorization; } });
+    await assert.rejects(s.run(), (e) => e instanceof PairError && e.code === "declined");
+    assert.equal(loadCredentials(s.home), null);
+    assert.equal(deletedWith, `Bearer ${token}`);
+  }
+});
+
+test("terminalConfirm: y/yes is a yes; end of input and SIGINT resolve false and leave no listener (#14)", async () => {
+  const ask = async (feed) => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    output.resume();
+    const signals = new EventEmitter();
+    const p = terminalConfirm("ok? ", { input, output, signals });
+    await new Promise((r) => setImmediate(r));
+    feed({ input, signals });
+    const answer = await p;
+    assert.equal(signals.listenerCount("SIGINT"), 0);
+    return answer;
+  };
+  assert.equal(await ask(({ input }) => input.write("yes\n")), true);
+  assert.equal(await ask(({ input }) => input.write(" Y \n")), true);
+  assert.equal(await ask(({ input }) => input.write("\n")), false);
+  assert.equal(await ask(({ input }) => input.end()), false, "end of input");
+  assert.equal(await ask(({ signals }) => signals.emit("SIGINT")), false, "Ctrl+C");
 });

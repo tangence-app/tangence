@@ -137,6 +137,32 @@ test("fake: cancel sends SIGINT and ends cancelled; SIGTERM after the grace peri
   assert.equal(st2.handle.exit.signal, "SIGTERM");
 });
 
+test("fake: an agent that ignores SIGINT and SIGTERM is killed (SIGKILL) after a second grace period (#5)", { skip: !posix }, async (t) => {
+  const s = setup(t);
+  const deaf = createFakeAdapter({ pollMs: 10, graceMs: 100, script: { lines: [], linger_ms: 30_000,
+    on_sigint: "ignore", on_sigterm: "ignore" } });
+  const r = run("d3");
+  const st = await deaf.start(r, { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${r.id}.out`) });
+  t.after(() => { try { process.kill(-st.pid, "SIGKILL"); } catch { /* gone */ } });
+  const it = deaf.events(st.handle);
+  assert.equal((await it.next()).value.status, "running");
+  await deaf.cancel(st.handle);
+  const rest = await collect(it);
+  assert.deepEqual(rest.map((e) => e.status), ["cancelled"]);
+  assert.equal(st.handle.exit.signal, "SIGKILL");
+});
+
+test("fake: start reports the pid through ctx.onSpawn before it resolves (#6)", async (t) => {
+  const s = setup(t);
+  const fake = createFakeAdapter({ pollMs: 10 });
+  const r = run("d4");
+  const seen = [];
+  const st = await fake.start(r, { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${r.id}.out`),
+    onSpawn: (info) => seen.push(info) });
+  assert.deepEqual(seen, [{ pid: st.pid, external: st.external }]);
+  await collect(fake.events(st.handle));
+});
+
 test("fake: reattach tails a live pid from its offset; finish reads a dead run's output", async (t) => {
   const s = setup(t);
   const fake = createFakeAdapter({ pollMs: 10, script: { lines: [

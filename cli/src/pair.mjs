@@ -137,7 +137,9 @@ export async function pair({
   const label = terminalSafe(result.label, 60) || osLabel(platform);
   io.out("");
   io.out(`  Approved on Tangence as ${email}, label "${label}".`);
-  const yes = await io.confirm(`Pair this machine to ${email}? [y/N] `);
+  // Anything but an explicit yes declines: "no", an empty line, Ctrl+C, end of input, or an error reading it.
+  let yes = false;
+  try { yes = (await io.confirm(`Pair this machine to ${email}? [y/N] `)) === true; } catch { yes = false; }
   if (!yes) {
     // The machine exists on that account now: revoke it with its own token so it doesn't linger there.
     try {
@@ -169,14 +171,26 @@ function clampInterval(value) {
   return Number.isFinite(n) && n >= 1 ? Math.min(n, 30) : 3;
 }
 
-/** A `confirm` for a real terminal: reads one line from stdin; only `y` or `yes` is a yes. */
-export async function terminalConfirm(question, { input = process.stdin, output = process.stdout } = {}) {
+/**
+ * A `confirm` for a real terminal: reads one line from stdin; only `y` or `yes` is a yes. Ctrl+C (as a key in raw
+ * mode, or as a SIGINT to the process) and end of input resolve false, so the caller's decline path runs.
+ */
+export async function terminalConfirm(question, { input = process.stdin, output = process.stdout, signals = process } = {}) {
   const readline = await import("node:readline/promises");
   const rl = readline.createInterface({ input, output });
+  const ac = new AbortController();
+  let onSignal;
+  const interrupted = new Promise((resolve) => {
+    onSignal = () => { ac.abort(); resolve(false); };
+    rl.once("SIGINT", onSignal);
+    rl.once("close", () => resolve(false));
+    signals?.once?.("SIGINT", onSignal);
+  });
   try {
-    const answer = await rl.question(question);
-    return /^\s*y(es)?\s*$/i.test(answer);
+    const answer = rl.question(question, { signal: ac.signal }).then((a) => /^\s*y(es)?\s*$/i.test(a), () => false);
+    return await Promise.race([answer, interrupted]);
   } finally {
+    signals?.off?.("SIGINT", onSignal);
     rl.close();
   }
 }

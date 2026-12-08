@@ -5,6 +5,8 @@ import { spawnSync } from "node:child_process";
 import { createRunsStore, pidStartTime, sameProcess, RETENTION_MS } from "../src/runs-store.mjs";
 import { isAlive } from "../src/spawn.mjs";
 import { tempDir, ids, assertNoCanary } from "../testkit/index.mjs";
+import { createFakeAdapter } from "../src/adapters/fake.mjs";
+import { createRegistry } from "../src/adapters/index.mjs";
 import { harness, claimRun, until } from "../testkit/runner-harness.mjs";
 
 const linux = process.platform === "linux";
@@ -147,4 +149,104 @@ test("store: bad run ids are refused; a corrupt record reads as missing", (t) =>
   fs.writeFileSync(store.file(id), "{not json");
   assert.equal(store.read(id), null);
   assert.deepEqual(store.listOpen(), []);
+});
+
+// ---- 04.R ---------------------------------------------------------------------------------------------------------
+
+const posix = process.platform !== "win32";
+const killAll = (pids) => { for (const pid of pids) { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } } };
+
+test("a connector stopped inside adapter.start still gets `starting` posted, first, by the next one (#2)", { skip: !posix }, async (t) => {
+  const run = claimRun("e5");
+  const fake = createFakeAdapter({ pollMs: 10, graceMs: 200, script: { lines: [
+    { delay_ms: 300, line: { type: "status", status: "running" } }, { delay_ms: 20, line: { type: "result", ok: true } }] } });
+  const pids = [];
+  let first;
+  const slow = { ...fake, start: async (r, ctx) => { const s = await fake.start(r, ctx); pids.push(s.pid); first.stop(); return s; } };
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapters: [slow] });
+  t.after(() => killAll(pids));
+  first = h.runner;
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.equal(pids.length, 1);
+  assert.deepEqual(h.posted, [], "the stopped connector posts nothing");
+  const rec = h.store.read(run.run_id);
+  assert.equal(rec.starting_queued, true);
+  assert.deepEqual(rec.pending_events.map((e) => e.type), ["starting"], "queued in the run file");
+  const second = h.make();
+  t.after(() => second.stop());
+  await second.start();
+  await second.idle();
+  assert.deepEqual(types(h.posted), ["starting", "running", "succeeded"]);
+});
+
+test("the pid is in the run file before start resolves: a connector that dies there is adopted, with `starting` (#6, #2)", { skip: !posix }, async (t) => {
+  const run = claimRun("e6");
+  const fake = createFakeAdapter({ pollMs: 10, graceMs: 200, script: { lines: [
+    { delay_ms: 300, line: { type: "status", status: "running" } }, { delay_ms: 20, line: { type: "result", ok: true } }] } });
+  const pids = [];
+  let spawned;
+  const spawnedP = new Promise((r) => { spawned = r; });
+  // The agent exists (onSpawn ran) but start never returns: the connector "crashes" in that window.
+  const hangs = { ...fake, start: async (r, ctx) => { const s = await fake.start(r, ctx); pids.push(s.pid); spawned(); return new Promise(() => {}); } };
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapters: [hangs] });
+  t.after(() => killAll(pids));
+  await h.runner.start();
+  await h.runner.claim();
+  await spawnedP;
+  h.runner.stop();
+  const rec = h.store.read(run.run_id);
+  assert.equal(rec.status, "starting");
+  assert.equal(rec.pid, pids[0]);
+  if (linux) assert.match(rec.pid_started, /^\d+$/);
+  assert.match(rec.external.session_id, /^[0-9a-f-]{36}$/);
+  assert.equal(rec.starting_queued, false);
+  const second = h.make({ registry: createRegistry([fake]) });
+  t.after(() => second.stop());
+  await second.start();
+  assert.equal(second.running(), 1, "adopted, not reported connector_restarted");
+  await second.idle();
+  assert.deepEqual(types(h.posted), ["starting", "running", "succeeded"]);
+  assert.equal(h.posted[0].external.session_id, rec.external.session_id);
+});
+
+test("our live agent that can't be adopted (no adapter for it now) is stopped, not left running (#6)", { skip: !posix }, async (t) => {
+  const run = claimRun("e7");
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }],
+    script: { lines: [{ line: { type: "status", status: "running" } }], linger_ms: 30_000 } });
+  await h.runner.start();
+  await h.runner.claim();
+  await until(() => types(h.posted).includes("running"), { what: "running" });
+  h.runner.stop();
+  const pid = h.pids[0];
+  assert.ok(isAlive(pid));
+  const second = h.make({ registry: createRegistry([]) });
+  t.after(() => second.stop());
+  await second.start();
+  await second.idle();
+  await until(() => !isAlive(pid), { what: "agent stopped" });
+  assert.deepEqual(h.posted.map((p) => [p.type, p.error_code]).at(-1), ["failed", "connector_restarted"]);
+  assert.ok(h.sink.events().some((e) => e.event === "run_unadoptable_stopped" && e.run_id === run.run_id));
+});
+
+test("a reused pid is logged and never signalled (#6)", { skip: !linux }, async (t) => {
+  const runId = ids.run("e8");
+  const h = harness(t, { eventRoutes: { [runId]: [{ status: 200, body: {} }] } });
+  const signals = [];
+  writeRecord(h.store, { run_id: runId, pid: process.pid, pid_started: "123", external: { session_id: "z" } });
+  const r = h.make({ signalAgent: (pid, sig) => { signals.push([pid, sig]); return true; } });
+  t.after(() => r.stop());
+  await r.start();
+  await r.idle();
+  assert.deepEqual(signals, []);
+  assert.ok(h.sink.events().some((e) => e.event === "run_pid_reused" && e.run_id === runId));
+});
+
+test("macOS start time is read in the C locale, so a terminal's locale and the service's agree (#6)", () => {
+  const calls = [];
+  const execFile = (cmd, args, opts) => { calls.push({ cmd, args, opts }); return "Tue Dec  8 10:00:00 2026\n"; };
+  assert.equal(pidStartTime(4242, { platform: "darwin", execFile }), "Tue Dec  8 10:00:00 2026");
+  assert.deepEqual(calls[0].args, ["-o", "lstart=", "-p", "4242"]);
+  assert.equal(calls[0].opts.env.LC_ALL, "C");
 });

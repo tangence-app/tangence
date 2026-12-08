@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { buildManifest, manifestHash, canonicalJson, probeAdapters, createManifestSync } from "../src/manifest.mjs";
+import { buildManifest, manifestHash, canonicalJson, probeAdapters, createManifestSync, cleanProviders } from "../src/manifest.mjs";
 import { createRegistry } from "../src/adapters/index.mjs";
 import { createFakeAdapter } from "../src/adapters/fake.mjs";
-import { defaultConnector, saveConnector } from "../src/config.mjs";
-import { repoAdd } from "../src/repos.mjs";
+import { defaultConnector, saveConnector, loadConnector, updateConnector } from "../src/config.mjs";
+import { repoAdd, runGit } from "../src/repos.mjs";
 import { createLogger } from "../src/log.mjs";
 import { tempDir, ids, manualClock, flush, logSink, assertNoCanary } from "../testkit/index.mjs";
 
@@ -112,4 +112,51 @@ test("sync: a failed send is retried at the next tick; a 401 propagates", async 
     throw Object.assign(new Error("x"), { code: "machine_revoked", status: 401, revoked: true });
   } }, home: dir, registry: createRegistry([]), clock });
   await assert.rejects(revoked.sync({ force: true }), { code: "machine_revoked" });
+});
+
+test("sync: a config change made while git runs survives; only repo, project_ids and default_branch merge in (#7)", async (t) => {
+  const { dir, cleanup } = tempDir();
+  t.after(cleanup);
+  const home = path.join(dir, "home");
+  const a = repo(dir, "a", "git@github.com:acme/a.git");
+  const b = repo(dir, "b", "git@github.com:acme/b.git");
+  const slotA = (await repoAdd({ home, dir: a })).slot_id;
+  const slotB = (await repoAdd({ home, dir: b })).slot_id;
+  const pid = ids.project();
+  fs.writeFileSync(path.join(a, "CLAUDE.md"), `Tangence project: ${pid}\n`); // slot A changes
+  let touched = false;
+  const git = async (...args) => {
+    if (!touched) {
+      touched = true; // meanwhile, the owner runs `repo remove b` and `config set max-autonomy edits`
+      updateConnector(home, (cfg) => { delete cfg.slots[slotB]; cfg.max_autonomy = "edits"; cfg.adapters.codex = false; return cfg; });
+    }
+    return runGit(...args);
+  };
+  const puts = [];
+  const sync = createManifestSync({ api: { putCapabilities: async (m) => { puts.push(m); return {}; } }, home,
+    registry: createRegistry([createFakeAdapter()]), git });
+  await sync.sync({ force: true });
+  const cfg = loadConnector(home);
+  assert.deepEqual(Object.keys(cfg.slots), [slotA], "the removed checkout stays removed");
+  assert.equal(cfg.max_autonomy, "edits", "the lowered cap stays lowered");
+  assert.equal(cfg.adapters.codex, false);
+  assert.deepEqual(cfg.slots[slotA].project_ids, [pid], "git's news merged in");
+  assert.deepEqual(puts.at(-1).repos.map((r) => r.slot_id), [slotA]);
+});
+
+test("probes are whitelisted before they leave: provider and model fields only, no paths (#9)", async () => {
+  const leaky = { ...createFakeAdapter({ kind: "codex" }), probe: async () => ({
+    version: "/usr/local/bin/codex 1.0", available: true, tangence_mcp: true, binary: "/usr/local/bin/codex",
+    providers: [{ instance_id: "openai", name: "OpenAI", home: "/opt/me/.codex", plan_mode: true, autonomy: ["auto", "root"],
+      models: [{ id: "openai/gpt-5", name: "GPT-5", default: true, reasoning: ["low", "~/x"], default_reasoning: "low", path: "/x" },
+        { id: "/opt/me/model.bin", name: "local" }] },
+    { instance_id: "~/.config/thing", name: "x", models: [] }],
+  }) };
+  const [p] = await probeAdapters({ registry: createRegistry([leaky]), cfg: defaultConnector() });
+  assert.deepEqual(p, { kind: "codex", version: null, available: true, tangence_mcp: true, providers: [{
+    instance_id: "openai", name: "OpenAI", plan_mode: true, autonomy: ["auto"],
+    models: [{ id: "openai/gpt-5", name: "GPT-5", default: true, reasoning: ["low"], default_reasoning: "low" }] }] });
+  assert.deepEqual(cleanProviders("x"), []);
+  assert.deepEqual(cleanProviders([{ instance_id: "C:\\x" }, { instance_id: "a", name: "../up", models: "no" }]),
+    [{ instance_id: "a", name: "a", models: [], plan_mode: false, autonomy: [] }]);
 });

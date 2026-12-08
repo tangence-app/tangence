@@ -143,3 +143,37 @@ test("Windows: foreground `tangence connect` is the v1 way", async (t) => {
   assert.ok(s.lines[0].includes("`tangence connect`"));
   assert.deepEqual(s.calls, []);
 });
+
+test("install refuses when PATH or a path holds a newline or another control character; nothing run or written (#13)", async (t) => {
+  for (const [platform, over] of [["linux", { env: { PATH: "/usr/bin\nExecStartPre=/opt/evil" } }],
+    ["linux", { env: { PATH: FIX.pathEnv, TANGENCE_HOME: "/opt/x\ny" }, home: "/opt/x\ny" }],
+    ["darwin", { nodePath: "/opt/node\u0007/bin/node" }]]) {
+    const s = setup(t);
+    assert.equal(await serviceInstall({ ...s.base, platform, ...over }), 1, JSON.stringify(over));
+    assert.match(s.lines.join("\n"), /contains a control character/);
+    assert.deepEqual(s.calls, []);
+    assert.equal(fs.existsSync(path.join(s.base.homedir, ".config")), false);
+    assert.equal(fs.existsSync(path.join(s.base.homedir, "Library")), false);
+  }
+});
+
+test("macOS install retries bootstrap briefly after bootout (#16)", async (t) => {
+  const s = setup(t);
+  let bootstraps = 0;
+  const sleeps = [];
+  const run = async (cmd, args) => {
+    s.calls.push([cmd, ...args].join(" "));
+    if (args[0] === "bootstrap") return { code: ++bootstraps < 3 ? 5 : 0, stdout: "", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  assert.equal(await serviceInstall({ ...s.base, platform: "darwin", run, sleep: async (ms) => { sleeps.push(ms); } }), 0);
+  assert.equal(bootstraps, 3);
+  assert.deepEqual(sleeps, [500, 500]);
+
+  // It gives up after a bounded number of tries.
+  const s2 = setup(t);
+  const run2 = async (cmd, args) => { s2.calls.push(args[0]); return { code: args[0] === "bootstrap" ? 37 : 0, stdout: "", stderr: "" }; };
+  assert.equal(await serviceInstall({ ...s2.base, platform: "darwin", run: run2, sleep: async () => {} }), 1);
+  assert.equal(s2.calls.filter((c) => c === "bootstrap").length, 5);
+  assert.match(s2.lines.at(-1), /launchctl bootstrap failed \(exit 37\)/);
+});

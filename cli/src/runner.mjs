@@ -13,6 +13,7 @@ import { loadConnector, capAutonomy } from "./config.mjs";
 import { buildPrompt, INTERACTIVE_PLAN_ADAPTERS } from "./prompt.mjs";
 import { FINAL_STATUSES, PLAN_MAX_CHARS, cleanEvent } from "./adapters/index.mjs";
 import { RUN_ID_RE, sameProcess as defaultSameProcess, pidStartTime as defaultPidStartTime } from "./runs-store.mjs";
+import { isAlive as defaultIsAlive, signalAgent as defaultSignalAgent } from "./spawn.mjs";
 import { backoffDelay } from "./relay.mjs";
 import { silentLogger } from "./log.mjs";
 
@@ -26,6 +27,16 @@ export const START_ERROR_CODES = Object.freeze([
 const WAIT_REASONS = ["plan_ready", "input_needed"];
 const LINK_SCHEMES = ["https:", "http:", "t3code:"];
 const STOP = Symbol("stop");
+const THREW = Symbol("threw");
+/** A `run.cancel` for a run this connector doesn't track yet (its claim answer is still on the way) is kept this long. */
+export const EARLY_CANCEL_MS = 120_000;
+export const EARLY_CANCEL_MAX = 64;
+/** Backoff attempts are capped here (the delay is capped at 30 s anyway); retry logs thin out after the first few. */
+const MAX_ATTEMPT = 30;
+/** How long a revoke waits for the cancelled agents to exit (SIGINT, SIGTERM and SIGKILL fit in it). */
+export const REVOKE_WAIT_MS = 25_000;
+const EXTERNAL_KEYS = ["thread_id", "session_id"];
+const OPAQUE_ID = /^[A-Za-z0-9._:-]{1,200}$/;
 
 const realClock = {
   now: () => Date.now(),
@@ -49,6 +60,30 @@ export function cleanLinks(links) {
     if (out.length >= 10) break;
   }
   return out;
+}
+
+/**
+ * What an adapter returned as external ids, kept only as `{thread_id?, session_id?}` opaque ids (plan R5/R19:
+ * nothing local leaves the machine; the backend strips again). Null when nothing usable is left.
+ */
+export function cleanExternal(external) {
+  if (!external || typeof external !== "object") return null;
+  const out = {};
+  for (const k of EXTERNAL_KEYS) if (typeof external[k] === "string" && OPAQUE_ID.test(external[k])) out[k] = external[k];
+  return Object.keys(out).length ? out : null;
+}
+
+/** A session key is an opaque id (`<kind>:<id>`), never a path. */
+export function cleanSessionKey(value) {
+  return typeof value === "string" && OPAQUE_ID.test(value) ? value : null;
+}
+
+/** A resume command is a short command line with no path in it (`/`, `\`, `~`) and no control character. */
+export function cleanResumeCommand(value) {
+  if (typeof value !== "string") return null;
+  const s = value.trim();
+  if (!s || s.length > 500 || /[\\/~]/.test(s) || /\p{Cc}/u.test(s)) return null;
+  return s;
 }
 
 /** True when the target's model is in the adapter's catalog, or when the catalog lists no models to check. */
@@ -108,9 +143,12 @@ export function createRunner({
   api, home, registry, store, probes = () => new Map(), log = silentLogger, env = process.env, clock = realClock,
   random = Math.random, onLoad = () => {}, onRevoked = () => {}, claimIntervalMs = CLAIM_INTERVAL_MS,
   probeTimeoutMs = PROBE_TIMEOUT_MS, sameProcess = defaultSameProcess, pidStartTime = defaultPidStartTime,
+  isAlive = defaultIsAlive, signalAgent = defaultSignalAgent,
 }) {
   /** run_id → {record, handle, adapter, live, cancelRequested, posting, task} */
   const tracked = new Map();
+  /** run_id → expiry: cancels that arrived before the claim answer that hands this connector the run. */
+  const earlyCancels = new Map();
   let stopped = false;
   let revoked = false;
   let interval = null;
@@ -179,36 +217,68 @@ export function createRunner({
     let attempt = 0;
     while (!stopped && !revoked && !entry.record.orphaned && entry.record.pending_events.length) {
       const body = entry.record.pending_events[0];
+      let res;
       try {
-        await api.postEvent(runId, body);
-        attempt = 0;
-        persist(entry, { pending_events: entry.record.pending_events.slice(1) });
-        log.event("run_event_posted", { run_id: runId, status: body.type });
+        res = await api.postEvent(runId, body);
       } catch (err) {
         if (stopped) return;
-        if (err?.status === 404) {
-          // Not this machine's run, or gone: stop reporting it (the agent, if running, is left to finish).
-          persist(entry, { orphaned: true, pending_events: [] });
-          log.event("run_orphaned", { run_id: runId, http_status: 404 });
-          return;
-        }
         if (err?.revoked || err?.status === 401) {
           handleRevoked(err.code ?? "machine_revoked");
           return;
         }
-        if (err?.retryable || err?.status === undefined) {
-          const delay = Math.max(err?.retryAfterMs ?? 0, Math.round(backoffDelay(attempt, random)));
-          attempt += 1;
-          log.event("run_event_retry", { run_id: runId, status: body.type, code: err?.code, http_status: err?.status,
-            attempt, delay_ms: delay });
-          await sleep(delay);
+        if ((err?.status === 404 && err?.code === "run_not_found") || err?.code === "bad_run_id") {
+          // The backend doesn't know this run for this machine: stop reporting it (a running agent is left to finish).
+          persist(entry, { orphaned: true, pending_events: [] });
+          log.event("run_orphaned", { run_id: runId, code: err.code, http_status: err.status || undefined });
+          return;
+        }
+        if (err?.status === 422) {
+          // The backend refused this event as sent (`invalid_event`): drop it and keep the ones after it.
+          log.event("run_event_rejected", { run_id: runId, status: body.type, code: err?.code, http_status: 422 });
+          persist(entry, { pending_events: entry.record.pending_events.slice(1) });
           continue;
         }
-        // A refusal (4xx): this event can't be taken as sent. Drop it and keep the ones after it.
-        log.event("run_event_rejected", { run_id: runId, status: body.type, code: err?.code, http_status: err?.status });
-        persist(entry, { pending_events: entry.record.pending_events.slice(1) });
+        // Everything else is retried: 5xx, 429, network, a 404 or 403 from an edge or proxy, a 2xx that isn't JSON.
+        const delay = Math.max(err?.retryAfterMs ?? 0, Math.round(backoffDelay(Math.min(attempt, MAX_ATTEMPT), random)));
+        attempt += 1;
+        if (attempt <= 5 || attempt % 50 === 0) {
+          log.event("run_event_retry", { run_id: runId, status: body.type, code: err?.code, http_status: err?.status,
+            attempt, delay_ms: delay });
+        }
+        await sleep(delay);
+        continue;
+      }
+      attempt = 0;
+      persist(entry, { pending_events: entry.record.pending_events.slice(1) });
+      log.event("run_event_posted", { run_id: runId, status: body.type });
+      // 02's RunEventOut: a connector that reads `cancelled` stops the agent (a cancel it missed while offline).
+      if (res && typeof res === "object" && res.status === "cancelled" && !entry.record.final) {
+        log.event("run_cancel", { run_id: runId, code: "event_response" });
+        cancelAgent(entry);
       }
     }
+  }
+
+  /** Asks the adapter to stop the agent (once a handle exists; before that, the launch checks `cancelRequested`). */
+  function cancelAgent(entry) {
+    entry.cancelRequested = true;
+    if (!entry.handle || !entry.adapter || entry.record.final) return Promise.resolve();
+    const runId = entry.record.run_id;
+    return Promise.resolve().then(() => entry.adapter.cancel(entry.handle)).catch(() => {
+      log.event("run_cancel_failed", { run_id: runId });
+    });
+  }
+
+  /**
+   * The claim answer listed this run in `ended`: it is over on the backend (cancelled, or ended another way). Stop the
+   * agent and close the record without posting anything more.
+   */
+  function endedElsewhere(entry, status) {
+    const runId = entry.record.run_id;
+    log.event("run_ended_elsewhere", { run_id: runId, status: typeof status === "string" ? status : undefined });
+    persist(entry, { orphaned: true, pending_events: [], ...(entry.live ? {} : { final: true }) });
+    if (entry.live) cancelAgent(entry); // the follow loop ends the record; nothing is posted (orphaned)
+    else forgetIfDone(entry);
   }
 
   function forgetIfDone(entry) {
@@ -220,7 +290,10 @@ export function createRunner({
   // ---- one run -----------------------------------------------------------------------------------------------
 
   function finishRun(entry, ev) {
-    if (entry.record.final) return;
+    if (entry.record.final) {
+      setLive(entry, false);
+      return;
+    }
     const body = finalBody(entry.record, ev);
     enqueue(entry, body, { status: ev.status, final: true, ...(Number.isInteger(ev.offset) ? { offset: ev.offset } : {}) });
     setLive(entry, false);
@@ -240,8 +313,10 @@ export function createRunner({
   function onProgress(entry, ev) {
     const patch = { status: ev.status };
     if (Number.isInteger(ev.offset)) patch.offset = ev.offset;
-    if (typeof ev.session_key === "string") patch.session_key = ev.session_key;
-    if (ev.external && typeof ev.external === "object") patch.external = { ...(entry.record.external ?? {}), ...ev.external };
+    const sessionKey = cleanSessionKey(ev.session_key);
+    if (sessionKey) patch.session_key = sessionKey;
+    const external = cleanExternal(ev.external);
+    if (external) patch.external = { ...(entry.record.external ?? {}), ...external };
     const key = `${ev.status}|${ev.detail_code ?? ""}`;
     if (key === entry.lastProgress) {
       persist(entry, patch);
@@ -261,11 +336,18 @@ export function createRunner({
       try {
         r = await Promise.race([it.next(), stopSignal]);
       } catch {
-        r = { done: true };
+        r = THREW;
       }
       if (r === STOP || stopped) {
         if (entry.handle) entry.handle.abandoned = true;
         Promise.resolve().then(() => it.return?.()).catch(() => {});
+        return;
+      }
+      if (r === THREW) {
+        // The adapter can't follow the agent any more: stop it rather than leave it working unsupervised.
+        log.event("run_events_failed", { run_id: entry.record.run_id, code: "events_error" });
+        await cancelAgent(entry);
+        finishRun(entry, { status: "failed", error_code: "agent_error" });
         return;
       }
       if (r.done) break;
@@ -300,16 +382,34 @@ export function createRunner({
       run.target = { ...run.target, autonomy: capped.level };
       persist(entry, { detail_code: "autonomy_lowered" });
       log.event("run_autonomy_lowered", { run_id: runId, code: capped.level });
+    } else if (capped.unknown) {
+      // A level this CLI doesn't know (or none): run at min(auto, cap), not at the cap, and say so only in the log.
+      run.target = { ...run.target, autonomy: capped.level };
+      log.event("run_autonomy_unknown", { run_id: runId, code: capped.level });
     }
     if (entry.cancelRequested) return finishRun(entry, { status: "cancelled" });
     let prompt;
     try { prompt = buildPrompt(run); } catch { return fail("agent_error", "bad_run"); }
     if (stopped) return; // the record stays "claimed": the next connector reports connector_restarted
     persist(entry, { status: "starting" });
+    // The adapter calls this as soon as the agent exists, before `start` resolves: a connector that dies in between
+    // still finds the pid (or the external ids) in the run file and can adopt or stop the agent.
+    const onSpawn = (info = {}) => {
+      try {
+        const patch = {};
+        if (Number.isInteger(info?.pid) && info.pid > 0) {
+          patch.pid = info.pid;
+          patch.pid_started = pidStartTime(info.pid);
+        }
+        const ext = cleanExternal(info?.external);
+        if (ext) patch.external = ext;
+        if (Object.keys(patch).length) persist(entry, patch);
+      } catch { /* the full record is written when start returns */ }
+    };
     let started;
     try {
       started = await adapter.start(run, { checkout: slot.path, prompt, outPath: store.outPath(runId), env, log,
-        runsDir: store.dir });
+        runsDir: store.dir, onSpawn });
     } catch (err) {
       const code = START_ERROR_CODES.includes(err?.code) ? err.code
         : err?.code === "spawn_failed" ? "adapter_unavailable" : "agent_error";
@@ -319,21 +419,23 @@ export function createRunner({
     const pid = Number.isInteger(started?.pid) && started.pid > 0 ? started.pid : null;
     entry.handle = started.handle;
     entry.adapter = adapter;
-    const external = started.external && typeof started.external === "object" ? started.external : null;
+    const external = cleanExternal(started.external) ?? entry.record.external ?? null;
     const fields = {
-      pid, pid_started: pid ? pidStartTime(pid) : null, external,
-      session_key: typeof started.session_key === "string" ? started.session_key : null,
+      pid,
+      pid_started: !pid ? null : pid === entry.record.pid && entry.record.pid_started != null
+        ? entry.record.pid_started : pidStartTime(pid),
+      external,
+      session_key: cleanSessionKey(started.session_key),
       links: cleanLinks(started.links),
-      resume_command: typeof started.resume_command === "string" ? started.resume_command.slice(0, 500) : null,
+      resume_command: cleanResumeCommand(started.resume_command),
+      starting_queued: true,
     };
     log.event("run_started", { run_id: runId, adapter: kind, pid: pid ?? undefined });
-    if (stopped) {
-      persist(entry, fields); // the agent runs: the next connector adopts it from here
-      return;
-    }
+    // Queued even when the connector is stopping: the next one posts it before anything else about this run.
     const detail = entry.record.detail_code;
     enqueue(entry, { type: "starting", external: external ?? {}, ...(detail ? { detail_code: detail } : {}) }, fields);
-    if (entry.cancelRequested) Promise.resolve().then(() => adapter.cancel(entry.handle)).catch(() => {});
+    if (entry.cancelRequested) cancelAgent(entry);
+    if (stopped) return; // the agent runs: the next connector adopts it from the run file
     await follow(entry);
   }
 
@@ -381,7 +483,14 @@ export function createRunner({
       return;
     }
     const runs = Array.isArray(res?.runs) ? res.runs : [];
-    log.event("claimed", { count: runs.length, max, active: active.length });
+    // Runs from `active` that already ended on the backend (cancelled while this machine was offline, or otherwise).
+    const ended = Array.isArray(res?.ended) ? res.ended : [];
+    log.event("claimed", { count: runs.length, max, active: active.length, ended: ended.length || undefined });
+    for (const e of ended) {
+      if (!e || typeof e.run_id !== "string" || !RUN_ID_RE.test(e.run_id)) continue;
+      const entry = tracked.get(e.run_id);
+      if (entry && !entry.record.orphaned) endedElsewhere(entry, e.status);
+    }
     let room = max;
     for (const run of runs) {
       if (stopped) return;
@@ -390,6 +499,10 @@ export function createRunner({
         continue;
       }
       if (tracked.has(run.run_id)) continue; // already ours (a lease renewed under us)
+      if (takeEarlyCancel(run.run_id)) {
+        log.event("run_cancel_before_launch", { run_id: run.run_id });
+        continue;
+      }
       if (room <= 0) {
         log.event("claim_over_capacity", { run_id: run.run_id, max });
         continue;
@@ -423,20 +536,39 @@ export function createRunner({
     return claiming;
   }
 
-  /** `run.cancel`: the adapter's cancel (SIGINT, then SIGTERM); a run not started yet ends `cancelled` before launch. */
+  function rememberEarlyCancel(runId) {
+    earlyCancels.delete(runId);
+    earlyCancels.set(runId, clock.now() + EARLY_CANCEL_MS);
+    for (const [id, exp] of earlyCancels) if (exp < clock.now()) earlyCancels.delete(id);
+    while (earlyCancels.size > EARLY_CANCEL_MAX) earlyCancels.delete(earlyCancels.keys().next().value);
+  }
+
+  function takeEarlyCancel(runId) {
+    const exp = earlyCancels.get(runId);
+    if (exp === undefined) return false;
+    earlyCancels.delete(runId);
+    return exp >= clock.now();
+  }
+
+  /**
+   * `run.cancel`: the adapter's cancel (SIGINT, then SIGTERM, then SIGKILL); a run not started yet ends `cancelled`
+   * before launch. A cancel for a run not tracked yet is kept briefly: the claim answer may still be on its way, and
+   * that run is then not launched.
+   */
   function cancel(runId) {
+    if (typeof runId !== "string" || !RUN_ID_RE.test(runId)) return false;
     const entry = tracked.get(runId);
-    if (!entry || entry.record.final) {
+    if (!entry) {
+      rememberEarlyCancel(runId);
+      log.event("run_cancel_early", { run_id: runId });
+      return false;
+    }
+    if (entry.record.final) {
       log.event("run_cancel_ignored", { run_id: runId });
       return false;
     }
-    entry.cancelRequested = true;
     log.event("run_cancel", { run_id: runId });
-    if (entry.handle && entry.adapter) {
-      Promise.resolve().then(() => entry.adapter.cancel(entry.handle)).catch(() => {
-        log.event("run_cancel_failed", { run_id: runId });
-      });
-    }
+    cancelAgent(entry);
     return true;
   }
 
@@ -450,10 +582,19 @@ export function createRunner({
       kickPoster(entry);
       return;
     }
+    if (rec.status === "starting" && !rec.starting_queued && (rec.pid || rec.external)) {
+      // The agent was started but its `starting` never got queued (the connector died or stopped inside start):
+      // queue it now, so the backend can take the events after it.
+      const detail = rec.detail_code;
+      enqueue(entry, { type: "starting", external: cleanExternal(rec.external) ?? {}, ...(detail ? { detail_code: detail } : {}) },
+        { starting_queued: true });
+    }
     const adapter = registry.get(rec.adapter);
     const outPath = store.outPath(rec.run_id);
+    const ours = rec.pid ? sameProcess(rec) : false;
+    if (rec.pid && !ours && isAlive(rec.pid)) log.event("run_pid_reused", { run_id: rec.run_id });
     if (adapter) {
-      const adoptable = rec.pid ? sameProcess(rec) : Boolean(rec.external && rec.status !== "claimed");
+      const adoptable = rec.pid ? ours : Boolean(rec.external && rec.status !== "claimed");
       if (adoptable) {
         try {
           entry.handle = await adapter.reattach(rec, { outPath, log, env });
@@ -467,6 +608,12 @@ export function createRunner({
           log.event("run_reattach_failed", { run_id: rec.run_id, adapter: rec.adapter });
         }
       }
+    }
+    if (ours) {
+      // Our agent is alive but can't be followed (its adapter is gone, or reattach failed): stop it rather than
+      // leave it working while the run is reported as ended.
+      signalAgent(rec.pid, "SIGTERM");
+      log.event("run_unadoptable_stopped", { run_id: rec.run_id, adapter: rec.adapter });
     }
     let ev = null;
     if (adapter && (rec.pid || rec.external)) {
@@ -515,6 +662,17 @@ export function createRunner({
       else if (frame?.type === "run.cancel") cancel(frame.run_id);
     },
     cancel,
+    /**
+     * Cancels every agent this connector tracks and waits (at most `waitMs`) for them to end. For a revoked machine:
+     * its token may be stolen, so the work it was doing stops too. Returns how many runs were cancelled.
+     */
+    async cancelAll({ waitMs = REVOKE_WAIT_MS } = {}) {
+      const live = [...tracked.values()].filter((e) => e.live && !e.record.final);
+      for (const e of live) cancelAgent(e);
+      const end = clock.now() + waitMs;
+      while (!stopped && liveCount() > 0 && clock.now() < end) await sleep(50);
+      return live.length;
+    },
     /** What the relay's `hello` reports. */
     load() {
       return { active_runs: liveCount(), max_runs: loadConnector(home).max_runs };

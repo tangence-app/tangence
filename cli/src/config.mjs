@@ -270,13 +270,16 @@ export function setConfigValue(cfg, key, raw) {
   }
 }
 
-/** Lowers `level` to `cap` on the scale ask < edits < auto < full. Unknown levels become the cap. */
+/**
+ * Lowers `level` to `cap` on the scale ask < edits < auto < full. An unknown or missing level becomes
+ * min("auto", cap), never the cap itself (which may be `full`), and isn't reported as lowered (`unknown: true`).
+ */
 export function capAutonomy(level, cap) {
   const i = AUTONOMY_LEVELS.indexOf(level);
-  const c = AUTONOMY_LEVELS.indexOf(cap);
-  if (c < 0) return { level, lowered: false };
-  if (i < 0) return { level: cap, lowered: true };
-  return i > c ? { level: cap, lowered: true } : { level, lowered: false };
+  let c = AUTONOMY_LEVELS.indexOf(cap);
+  if (c < 0) c = AUTONOMY_LEVELS.indexOf("auto");
+  if (i < 0) return { level: AUTONOMY_LEVELS[Math.min(AUTONOMY_LEVELS.indexOf("auto"), c)], lowered: false, unknown: true };
+  return i > c ? { level: AUTONOMY_LEVELS[c], lowered: true } : { level, lowered: false };
 }
 
 /** Every file under `home` with its mode (octal string), for `doctor`. Never follows symlinks. */

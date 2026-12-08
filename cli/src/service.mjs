@@ -12,6 +12,14 @@ import { ensureDir, paths as homePaths } from "./config.mjs";
 export const UNIT_NAME = "tangence-connector.service";
 export const PLIST_LABEL = "app.tangence.connector";
 export const LOG_FILE = "connector.log";
+/** `launchctl bootout` returns before the job is gone: `bootstrap` right after may fail (5/37), so it is retried. */
+export const BOOTSTRAP_ATTEMPTS = 5;
+export const BOOTSTRAP_RETRY_MS = 500;
+
+/** True when a value would end a unit line or a plist string early (a newline, or any control character). */
+export function hasControlChar(value) {
+  return /[\u0000-\u001f\u007f]/.test(String(value ?? ""));
+}
 
 /** The installed `bin/tangence.mjs` (what the service runs). */
 export function cliScriptPath() {
@@ -140,6 +148,7 @@ function context(o = {}) {
     out: o.out ?? ((line) => process.stdout.write(line + "\n")),
     uid: o.uid ?? (typeof process.getuid === "function" ? process.getuid() : null),
     user: o.user ?? (() => { try { return os.userInfo().username; } catch { return env.USER ?? "$USER"; } })(),
+    sleep: o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
   };
 }
 
@@ -173,6 +182,15 @@ export async function serviceInstall(opts) {
   const pathEnv = c.env.PATH ?? "/usr/local/bin:/usr/bin:/bin";
   const tangenceHome = c.env.TANGENCE_HOME && c.env.TANGENCE_HOME.trim() ? c.home : null;
   const file = serviceFile(c);
+  // A newline in PATH or a path would end the `Environment=` line and add directives of its own: refuse.
+  const rendered = { "the node path": nodeReal, "the tangence path": real, PATH: pathEnv, TANGENCE_HOME: tangenceHome,
+    "the service file path": file, "the logs folder": c.platform === "darwin" ? homePaths(c.home).logs : null };
+  const bad = Object.entries(rendered).filter(([, v]) => v != null && hasControlChar(v)).map(([k]) => k);
+  if (bad.length) {
+    c.out(`Can't write the service file: ${bad.join(", ")} contains a control character (a line break, for example).`);
+    c.out("Nothing was installed. Fix that value, or run `tangence connect` in a terminal instead.");
+    return 1;
+  }
 
   if (c.platform === "linux") {
     const probe = await c.run("systemctl", ["--user", "show-environment"]);
@@ -209,7 +227,12 @@ export async function serviceInstall(opts) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, renderPlist({ nodePath: nodeReal, scriptPath: real, pathEnv, logsDir, home: tangenceHome }), { mode: 0o644 });
   await c.run("launchctl", ["bootout", `gui/${c.uid}/${PLIST_LABEL}`]); // a previous install; fails when there is none
-  const r = await c.run("launchctl", ["bootstrap", `gui/${c.uid}`, file]);
+  let r;
+  for (let i = 0; i < BOOTSTRAP_ATTEMPTS; i++) {
+    if (i) await c.sleep(BOOTSTRAP_RETRY_MS);
+    r = await c.run("launchctl", ["bootstrap", `gui/${c.uid}`, file]);
+    if (r.code === 0) break;
+  }
   if (r.code !== 0) {
     c.out(`launchctl bootstrap failed (exit ${r.code}). The LaunchAgent is at ${file}.`);
     return 1;
