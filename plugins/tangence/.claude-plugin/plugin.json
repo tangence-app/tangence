@@ -1,6 +1,6 @@
 {
   "name": "tangence",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "displayName": "Tangence",
   "description": "Your coding agent sorts your Tangence tasks against the code, then works them in batches.",
   "author": {

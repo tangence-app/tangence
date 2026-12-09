@@ -1,0 +1,575 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { cleanLinks, modelAvailable, finalBody, cleanExternal, cleanSessionKey, cleanResumeCommand, EARLY_CANCEL_MS,
+  capToProvider, CHECKOUT_EXCLUSIVE_ADAPTERS } from "../src/runner.mjs";
+import { DEFAULT_PROBE } from "../src/adapters/fake.mjs";
+import { createApi } from "../src/api.mjs";
+import { isAlive } from "../src/spawn.mjs";
+import { createRegistry } from "../src/adapters/index.mjs";
+import { createFakeAdapter } from "../src/adapters/fake.mjs";
+import { ids, assertNoCanary, CANARIES, fakeFetch, tempDir } from "../testkit/index.mjs";
+import { harness, claimRun, until } from "../testkit/runner-harness.mjs";
+
+const types = (posted, runId) => posted.filter((p) => !runId || p.run_id === runId).map((p) => p.type);
+
+test("claim → starting → running → succeeded, posted in order; the run file is 0600 and ends clean", async (t) => {
+  const run = claimRun("a1");
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }] });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.deepEqual(types(h.posted), ["starting", "running", "succeeded"]);
+  const [starting, running] = h.posted;
+  assert.match(starting.external.session_id, /^[0-9a-f-]{36}$/);
+  assert.equal(running.session_key, `fake:${starting.external.session_id}`);
+  assert.deepEqual(running.links, []);
+  assert.equal(running.resume_command, null);
+  for (const p of h.posted) assert.ok(!Number.isNaN(Date.parse(p.at)), "every event carries `at`");
+  assert.deepEqual(h.claimBodies()[0], { max: 2, active: [] });
+  const rec = h.store.read(run.run_id);
+  assert.equal(rec.final, true);
+  assert.deepEqual(rec.pending_events, []);
+  assert.equal(rec.offset, fs.statSync(h.store.outPath(run.run_id)).size);
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(h.store.file(run.run_id)).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(h.store.dir).mode & 0o777, 0o700);
+  }
+  assert.deepEqual(h.loads, [0, 1, 0], "load after recovery, then on each change of running agents");
+  assert.deepEqual(h.runner.active(), []);
+  assertNoCanary(h.sink.lines);
+  const events = h.sink.events().map((e) => e.event);
+  for (const e of ["claimed", "run_claimed", "run_started", "run_progress", "run_finished", "run_event_posted"]) {
+    assert.ok(events.includes(e), e);
+  }
+});
+
+test("exit 1 → failed agent_exit; a failed result keeps its code", async (t) => {
+  const a = claimRun("a2");
+  const b = claimRun("a3");
+  const h = harness(t, { claims: [{ runs: [a, b] }, { runs: [] }], script: (run) => (run.id === a.run_id
+    ? { lines: [], exit_code: 1 }
+    : { lines: [{ line: { type: "result", ok: false, code: "tangence_mcp_missing" } }], exit_code: 1 }) });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.deepEqual(h.posted.filter((p) => p.run_id === a.run_id).map((p) => [p.type, p.error_code]),
+    [["starting", undefined], ["running", undefined], ["failed", "agent_exit"]]);
+  assert.deepEqual(h.posted.filter((p) => p.run_id === b.run_id).at(-1),
+    { run_id: b.run_id, type: "failed", error_code: "tangence_mcp_missing", at: h.posted.filter((p) => p.run_id === b.run_id).at(-1).at });
+});
+
+test("run.cancel stops the agent and reports cancelled; a cancel for an unknown run is ignored", { skip: process.platform === "win32" }, async (t) => {
+  const run = claimRun("a4");
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }],
+    script: { lines: [{ line: { type: "status", status: "running" } }], linger_ms: 30_000 } });
+  await h.runner.start();
+  await h.runner.claim();
+  await until(() => types(h.posted).includes("running"), { what: "running" });
+  assert.equal(h.runner.cancel(ids.run("ff")), false);
+  h.runner.onFrame({ type: "run.cancel", run_id: run.run_id });
+  await h.runner.idle();
+  assert.deepEqual(types(h.posted), ["starting", "running", "cancelled"]);
+});
+
+test("max_runs respected: max = max_runs - running, extra runs ignored, `active` sent on the next claim", async (t) => {
+  const a = claimRun("b1");
+  const b = claimRun("b2");
+  const h = harness(t, { maxRuns: 1, claims: [{ runs: [a, b] }, { runs: [] }],
+    script: { lines: [{ line: { type: "status", status: "running" } }], linger_ms: 30_000 } });
+  await h.runner.start();
+  await h.runner.claim();
+  await until(() => types(h.posted).includes("running"), { what: "running" });
+  assert.deepEqual(h.claimBodies()[0], { max: 1, active: [] });
+  assert.deepEqual(h.pids.length, 1, "one agent started");
+  assert.ok(!h.posted.some((p) => p.run_id === b.run_id), "the run over capacity is left to its lease");
+  assert.ok(h.sink.events().some((e) => e.event === "claim_over_capacity" && e.run_id === b.run_id));
+  assert.equal(h.runner.load().active_runs, 1);
+  h.runner.onFrame({ type: "run.wake", run_id: b.run_id });
+  await until(() => h.claimBodies().length === 2, { what: "second claim" });
+  assert.deepEqual(h.claimBodies()[1], { max: 0, active: [a.run_id] });
+  h.runner.cancel(a.run_id);
+  await h.runner.idle();
+});
+
+test("autonomy above max_autonomy is lowered, run, and reported (detail_code autonomy_lowered)", async (t) => {
+  const run = claimRun("b3", { target: { ...claimRun("b3").target, autonomy: "full" } });
+  const seen = [];
+  const fake = createFakeAdapter({ pollMs: 10 });
+  const spy = { ...fake, start: (r, ctx) => { seen.push(r.target.autonomy); return fake.start(r, ctx); } };
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], maxAutonomy: "edits", adapters: [spy] });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.deepEqual(seen, ["edits"]);
+  assert.deepEqual(types(h.posted), ["starting", "running", "succeeded"]);
+  assert.equal(h.posted[0].detail_code, "autonomy_lowered");
+});
+
+test("an unknown autonomy runs at min(auto, cap) under a `full` cap, and isn't reported autonomy_lowered (#8)", async (t) => {
+  const run = claimRun("9c", { target: { ...claimRun("9c").target, autonomy: "yolo" } });
+  const seen = [];
+  const fake = createFakeAdapter({ pollMs: 10 });
+  const pids = [];
+  const spy = { ...fake, start: async (r, ctx) => { seen.push(r.target.autonomy); const s = await fake.start(r, ctx); pids.push(s.pid); return s; } };
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], maxAutonomy: "full", adapters: [spy] });
+  t.after(() => { for (const pid of pids) { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } } });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.deepEqual(seen, ["auto"]);
+  assert.equal(h.posted[0].detail_code, undefined);
+});
+
+test("refused before launch: unknown slot, folder gone, adapter off or unknown, model not in the catalog", async (t) => {
+  const goneSlot = "s_" + "ef".repeat(6);
+  const unknownSlot = claimRun("c1", { slot_id: "s_" + "cd".repeat(6) });
+  const folderGone = claimRun("c6", { slot_id: goneSlot });
+  const off = claimRun("c2", { target: { ...claimRun("c2").target, adapter: "codex" } });
+  const unknown = claimRun("c3", { target: { ...claimRun("c3").target, adapter: "claude_code" } });
+  const model = claimRun("c4", { target: { ...claimRun("c4").target, model: "gone-model" } });
+  const fine = claimRun("c5");
+  const h = harness(t, { maxRuns: 8, claims: [{ runs: [unknownSlot, folderGone, off, unknown, model, fine] }, { runs: [] }],
+    cfg: { adapters: { t3_code: true, claude_code: true, codex: false } }, extraSlots: {
+      [goneSlot]: { path: "/opt/tangence-test-no-such-folder", repo: null, project_ids: [], default_branch: null } } });
+  const runner = h.make({ registry: createRegistry([createFakeAdapter({ pollMs: 10 }), createFakeAdapter({ kind: "codex" })]) });
+  t.after(() => runner.stop());
+  await runner.start();
+  await runner.claim();
+  await runner.idle();
+  const byRun = (r) => h.posted.filter((p) => p.run_id === r.run_id).map((p) => [p.type, p.error_code]);
+  assert.deepEqual(byRun(unknownSlot), [["failed", "repo_missing"]]);
+  assert.deepEqual(byRun(folderGone), [["failed", "repo_missing"]]);
+  assert.deepEqual(byRun(off), [["failed", "adapter_unavailable"]]);
+  assert.deepEqual(byRun(unknown), [["failed", "adapter_unavailable"]]);
+  assert.deepEqual(byRun(model), [["failed", "model_unavailable"]]);
+  assert.deepEqual(byRun(fine).at(-1), ["succeeded", undefined]);
+});
+
+test("a 503 or 502 on an event is retried with backoff; order kept", async (t) => {
+  const run = claimRun("d1");
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], eventRoutes: { [run.run_id]: [
+    { status: 503, body: { error: "relay_not_configured" } },
+    { status: 502, body: { error: "origin_unreachable" } },
+    { status: 200, body: { ok: true } },
+  ] } });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.deepEqual(types(h.posted), ["starting", "running", "succeeded"]);
+  const retries = h.sink.events().filter((e) => e.event === "run_event_retry");
+  assert.deepEqual(retries.map((e) => [e.status, e.http_status, e.attempt]), [["starting", 503, 1], ["starting", 502, 2]]);
+  assertNoCanary(h.sink.lines);
+});
+
+test("a 404 on an event stops reporting that run; a 422 drops only that event", async (t) => {
+  const a = claimRun("d2");
+  const b = claimRun("d3");
+  const h = harness(t, { claims: [{ runs: [a, b] }, { runs: [] }], eventRoutes: {
+    [a.run_id]: [{ status: 404, body: { detail: { code: "run_not_found" } } }],
+    [b.run_id]: [{ status: 422, body: { detail: { code: "invalid_event" } } }, { status: 200, body: { ok: true } }],
+  } });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  const callsFor = (r) => h.fetch.calls.filter((c) => c.url.pathname.includes(r.run_id)).length;
+  assert.equal(callsFor(a), 1, "nothing posted after the 404");
+  assert.equal(h.store.read(a.run_id).orphaned, true);
+  assert.deepEqual(types(h.posted, b.run_id), ["running", "succeeded"]);
+});
+
+test("a 401 on a claim or an event stops the runner through onRevoked", async (t) => {
+  const h = harness(t, { claims: [{ runs: [] }] });
+  const h2 = h.make({ api: { claim: async () => { throw Object.assign(new Error("x"), { status: 401, revoked: true, code: "machine_revoked" }); } } });
+  t.after(() => h2.stop());
+  await h2.claim();
+  assert.equal(h.revoked(), "machine_revoked");
+});
+
+test("headless plan mode ends waiting with the plan; without a plan it fails plan_missing; agent waits pass through", async (t) => {
+  const planned = claimRun("e1", { plan_mode: true, target: { ...claimRun("e1").target, plan_mode: true } });
+  const noPlan = claimRun("e2", { plan_mode: true, target: { ...claimRun("e2").target, plan_mode: true } });
+  const waits = claimRun("e3");
+  const h = harness(t, { maxRuns: 3, claims: [{ runs: [planned, noPlan, waits] }, { runs: [] }], script: (run) => {
+    if (run.id === planned.run_id) return { lines: [{ line: { type: "result", ok: true, plan: "1. Read.\n2. Fix." } }] };
+    if (run.id === noPlan.run_id) return { lines: [{ line: { type: "result", ok: true } }] };
+    return { lines: [
+      { line: { type: "status", status: "waiting", detail_code: "plan_ready" } },
+      { delay_ms: 30, line: { type: "status", status: "running" } },
+      { line: { type: "result", ok: true } }] };
+  } });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.deepEqual(h.posted.filter((p) => p.run_id === planned.run_id).at(-1),
+    { run_id: planned.run_id, type: "waiting", reason: "plan", plan: "1. Read.\n2. Fix.",
+      at: h.posted.filter((p) => p.run_id === planned.run_id).at(-1).at });
+  assert.deepEqual(h.posted.filter((p) => p.run_id === noPlan.run_id).map((p) => [p.type, p.detail_code]).at(-1),
+    ["failed", "plan_missing"]);
+  assert.deepEqual(h.posted.filter((p) => p.run_id === waits.run_id).map((p) => [p.type, p.reason]),
+    [["starting", undefined], ["running", undefined], ["waiting", "plan_ready"], ["running", undefined], ["succeeded", undefined]]);
+});
+
+test("logs: the note, the checkout path, the token and the label never reach a line", async (t) => {
+  const run = claimRun("f1");
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], eventRoutes: { [run.run_id]: [
+    { status: 502, body: { error: "origin_unreachable", detail: CANARIES.note } }, { status: 200, body: {} }] } });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.ok(h.sink.lines.length > 5);
+  assertNoCanary(h.sink.lines);
+  for (const l of h.sink.lines) assert.ok(!l.includes(h.checkout) && !l.includes(h.home), l);
+});
+
+test("helpers: links filtered, model check, final bodies", () => {
+  assert.deepEqual(cleanLinks([{ kind: "thread", url: "t3code://thread/x" }, { kind: "web", url: "javascript:alert(1)" },
+    { kind: "web", url: "https://u:p@example.com" }, { kind: "Bad", url: "https://example.com" }]),
+  [{ kind: "thread", url: "t3code://thread/x" }]);
+  const probe = { providers: [{ instance_id: "a", models: [{ id: "m1" }] }, { instance_id: "b", models: [{ id: "m2" }] }] };
+  assert.equal(modelAvailable(probe, { model: "m2" }), true);
+  assert.equal(modelAvailable(probe, { model: "m2", provider_instance_id: "a" }), false);
+  assert.equal(modelAvailable({ providers: [] }, { model: "x" }), true, "no catalog: nothing to check");
+  assert.deepEqual(finalBody({ plan_headless: false, detail_code: "autonomy_lowered" }, { status: "failed" }),
+    { type: "failed", error_code: "agent_error", detail_code: "autonomy_lowered" });
+  assert.deepEqual(finalBody({ plan_headless: true }, { status: "cancelled" }), { type: "cancelled" });
+});
+
+// ---- 04.R: cancels the connector missed, error handling, agents left running, what adapters return ---------------
+
+const LINGER = { lines: [{ line: { type: "status", status: "running" } }], linger_ms: 30_000 };
+
+test("an event answered `status: cancelled` cancels the agent (#3)", { skip: process.platform === "win32" }, async (t) => {
+  const run = claimRun("91");
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], script: LINGER, eventRoutes: { [run.run_id]: [
+    { status: 200, body: { run_id: run.run_id, status: "starting", applied: true } },
+    { status: 200, body: { run_id: run.run_id, status: "cancelled", applied: false } },
+    { status: 200, body: { run_id: run.run_id, status: "cancelled", applied: false } }] } });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.deepEqual(types(h.posted), ["starting", "running", "cancelled"]);
+  assert.ok(!isAlive(h.pids[0]), "the agent was stopped");
+  assert.ok(h.sink.events().some((e) => e.event === "run_cancel" && e.code === "event_response"));
+});
+
+test("a claim's `ended` cancels the agent and closes the record without posting; no `ended` is an empty list (#3)", { skip: process.platform === "win32" }, async (t) => {
+  const run = claimRun("92");
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [], ended: [{ run_id: run.run_id, status: "cancelled" },
+    { run_id: "nope", status: "x" }, null] }], script: LINGER });
+  await h.runner.start();
+  await h.runner.claim();
+  await until(() => types(h.posted).includes("running"), { what: "running" });
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.deepEqual(types(h.posted), ["starting", "running"], "nothing posted after `ended`");
+  const rec = h.store.read(run.run_id);
+  assert.equal(rec.final, true);
+  assert.equal(rec.orphaned, true);
+  assert.deepEqual(rec.pending_events, []);
+  assert.ok(!isAlive(h.pids[0]), "the agent was stopped");
+  assert.equal(h.runner.running(), 0);
+  assert.deepEqual(h.runner.active(), []);
+  assert.deepEqual(h.claimBodies()[1].active, [run.run_id]);
+  assert.ok(h.sink.events().some((e) => e.event === "run_ended_elsewhere" && e.status === "cancelled"));
+});
+
+test("a `run.cancel` that beats the claim answer is kept, and that run isn't launched; a stale one is dropped (#3)", async (t) => {
+  const early = claimRun("93");
+  const other = claimRun("94");
+  const h = harness(t, { claims: [{ runs: [early, other] }, { runs: [] }] });
+  h.runner.onFrame({ type: "run.cancel", run_id: early.run_id });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.ok(!h.posted.some((p) => p.run_id === early.run_id), "never launched, nothing posted");
+  assert.equal(h.store.read(early.run_id), null, "no run file");
+  assert.deepEqual(types(h.posted, other.run_id), ["starting", "running", "succeeded"]);
+  assert.equal(h.pids.length, 1);
+  assert.ok(h.sink.events().some((e) => e.event === "run_cancel_before_launch" && e.run_id === early.run_id));
+
+  // An early cancel older than EARLY_CANCEL_MS doesn't stop a later claim of that run.
+  let now = Date.now();
+  const late = claimRun("95");
+  const h2 = harness(t, { claims: [{ runs: [late] }, { runs: [] }] });
+  const clock = { now: () => now, setTimeout, clearTimeout, setInterval, clearInterval };
+  const r2 = h2.make({ clock });
+  t.after(() => r2.stop());
+  r2.onFrame({ type: "run.cancel", run_id: late.run_id });
+  now += EARLY_CANCEL_MS + 1;
+  await r2.claim();
+  await r2.idle();
+  assert.deepEqual(types(h2.posted), ["starting", "running", "succeeded"]);
+});
+
+test("event errors: orphan only on 404 run_not_found, drop only on 422, retry an edge 404, a 403, a 413, a 2xx that isn't JSON (#4)", async (t) => {
+  const run = claimRun("96");
+  const orphan = claimRun("97");
+  const h = harness(t, { maxRuns: 2, claims: [{ runs: [run, orphan] }, { runs: [] }], eventRoutes: {
+    [run.run_id]: [
+      { status: 404, body: { error: "not_found" } }, // the relay's own 404 (or a proxy page)
+      { status: 403, body: { error: "forbidden" } }, // Bot Fight Mode, a WAF
+      { status: 413, body: {} },
+      { status: 200, body: { status: "starting" } }, // starting, at last
+      { status: 422, body: { detail: { code: "invalid_event", message: "x" } } }, // running: dropped
+      { status: 200, body: {} }],
+    [orphan.run_id]: [{ status: 404, body: { detail: { code: "run_not_found", message: "x" } } }],
+  } });
+  let mine = 0;
+  const portal = async (url, init) => {
+    // The third post for `run` meets a captive portal: 200 with HTML.
+    if (new URL(url).pathname.includes(run.run_id) && ++mine === 3) {
+      return new Response("<html>Sign in to the Wi-Fi</html>", { status: 200, headers: { "content-type": "text/html" } });
+    }
+    return h.fetch(url, init);
+  };
+  const api = createApi({ relayUrl: "https://relay.example.com", token: CANARIES.token, fetch: portal });
+  const runner = h.make({ api });
+  t.after(() => runner.stop());
+  await runner.start();
+  await runner.claim();
+  await runner.idle();
+  assert.deepEqual(types(h.posted, run.run_id), ["starting", "succeeded"], "the 422'd running is the only loss");
+  const retries = h.sink.events().filter((e) => e.event === "run_event_retry" && e.run_id === run.run_id);
+  assert.deepEqual(retries.map((e) => [e.status, e.http_status, e.code]),
+    [["starting", 404, "not_found"], ["starting", 403, "forbidden"], ["starting", 200, "bad_response"], ["starting", 413, "http_413"]]);
+  assert.equal(h.store.read(run.run_id).orphaned, false);
+  assert.equal(h.store.read(orphan.run_id).orphaned, true);
+  assert.ok(h.sink.events().some((e) => e.event === "run_event_rejected" && e.http_status === 422));
+});
+
+test("an events iterator that throws stops the agent before the run is reported failed (#5)", { skip: process.platform === "win32" }, async (t) => {
+  const run = claimRun("98");
+  const fake = createFakeAdapter({ pollMs: 10, graceMs: 200, script: LINGER });
+  const cancelled = [];
+  const pids = [];
+  const broken = {
+    ...fake,
+    start: async (r, ctx) => { const s = await fake.start(r, ctx); pids.push(s.pid); return s; },
+    async* events(handle) {
+      yield { status: "running" };
+      throw new Error("tail broke");
+    },
+    cancel: async (handle) => { cancelled.push(handle.pid); return fake.cancel(handle); },
+  };
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapters: [broken] });
+  t.after(() => { for (const pid of pids) { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } } });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.deepEqual(h.posted.map((p) => [p.type, p.error_code]), [["starting", undefined], ["running", undefined], ["failed", "agent_error"]]);
+  assert.deepEqual(cancelled, pids);
+  await until(() => !isAlive(pids[0]), { what: "agent stopped" });
+});
+
+test("cancelAll (a revoke) cancels every tracked agent and waits for them (#15)", { skip: process.platform === "win32" }, async (t) => {
+  const a = claimRun("99");
+  const b = claimRun("9a");
+  const h = harness(t, { claims: [{ runs: [a, b] }, { runs: [] }], script: LINGER });
+  await h.runner.start();
+  await h.runner.claim();
+  await until(() => types(h.posted).filter((x) => x === "running").length === 2, { what: "both running" });
+  assert.equal(await h.runner.cancelAll({ waitMs: 5000 }), 2);
+  assert.equal(h.runner.running(), 0);
+  for (const pid of h.pids) assert.ok(!isAlive(pid));
+  await h.runner.idle();
+});
+
+test("what an adapter returns is whitelisted before it leaves: external ids, session key, resume command (#9)", async (t) => {
+  const run = claimRun("9b");
+  const fake = createFakeAdapter({ pollMs: 10 });
+  const pids = [];
+  const leaky = {
+    ...fake,
+    start: async (r, ctx) => {
+      const s = await fake.start(r, ctx);
+      pids.push(s.pid);
+      return { ...s, external: { session_id: s.external.session_id, worktree: "/opt/me/secret", thread_id: "/abs/path" },
+        session_key: "fake:/opt/me/secret", resume_command: "/opt/homebrew/bin/claude --resume x" };
+    },
+  };
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapters: [leaky] });
+  t.after(() => { for (const pid of pids) { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } } });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  const [starting, running] = h.posted;
+  assert.deepEqual(Object.keys(starting.external), ["session_id"]);
+  assert.equal(running.session_key, null);
+  assert.equal(running.resume_command, null);
+  assert.ok(!JSON.stringify(h.posted).includes("/Users") && !JSON.stringify(h.posted).includes("/opt"));
+
+  assert.deepEqual(cleanExternal({ session_id: "abc-1", thread_id: "t_2", other: "x" }), { session_id: "abc-1", thread_id: "t_2" });
+  assert.equal(cleanExternal({ session_id: "~/x" }), null);
+  assert.equal(cleanSessionKey("t3_code:thread-1"), "t3_code:thread-1");
+  assert.equal(cleanSessionKey("C:\\Users\\x"), null);
+  assert.equal(cleanResumeCommand("claude --resume 1234"), "claude --resume 1234");
+  for (const bad of ["~/bin/claude --resume x", "C:\\bin\\codex resume", "claude --resume x\nrm", "x".repeat(501)]) {
+    assert.equal(cleanResumeCommand(bad), null, bad);
+  }
+});
+
+// ---- review 05 -------------------------------------------------------------------------------------------------
+
+const QUICK = { lines: [{ line: { type: "status", status: "running" } }, { line: { type: "result", ok: true } }] };
+
+test("one live headless run per checkout: the second is held (claimed, in `active`, a place taken), then runs (05 #2)",
+  { skip: process.platform === "win32" }, async (t) => {
+    assert.deepEqual(CHECKOUT_EXCLUSIVE_ADAPTERS, ["claude_code", "codex"], "T3 Code runs (worktrees) aren't limited");
+    const a = claimRun("5a");
+    const b = claimRun("5b");
+    const h = harness(t, { maxRuns: 2, claims: [{ runs: [a, b] }, { runs: [] }],
+      script: (run) => (run.id === a.run_id ? LINGER : QUICK) });
+    const runner = h.make({ exclusiveAdapters: ["fake"] });
+    t.after(() => runner.stop());
+    await runner.start();
+    await runner.claim();
+    await until(() => types(h.posted, a.run_id).includes("running"), { what: "a running" });
+    await until(() => h.sink.events().some((e) => e.event === "run_held" && e.run_id === b.run_id), { what: "b held" });
+    assert.equal(h.pids.length, 1, "b not started");
+    assert.deepEqual(types(h.posted, b.run_id), [], "nothing posted for b while held");
+    assert.equal(h.sink.events().find((e) => e.event === "run_held").code, "checkout_busy");
+    assert.equal(runner.load().active_runs, 1, "a held run isn't running");
+    await runner.claim();
+    assert.deepEqual(h.claimBodies().at(-1), { max: 0, active: [a.run_id, b.run_id] }, "held: still reported, a place taken");
+    runner.cancel(a.run_id);
+    await runner.idle();
+    assert.deepEqual(types(h.posted, a.run_id), ["starting", "running", "cancelled"]);
+    assert.deepEqual(types(h.posted, b.run_id), ["starting", "running", "succeeded"], "b ran once a was over");
+    assert.ok(h.sink.events().some((e) => e.event === "run_checkout_free" && e.run_id === b.run_id));
+  });
+
+test("a held run cancelled (run.cancel or the claim's `ended`) never starts; another checkout isn't held (05 #2)",
+  { skip: process.platform === "win32" }, async (t) => {
+    const other = tempDir("tangence-other-");
+    t.after(other.cleanup);
+    const otherSlot = "s_" + "cd".repeat(6);
+    const a = claimRun("5c");
+    const b = claimRun("5d");
+    const c = claimRun("5e");
+    const d = claimRun("5f", { slot_id: otherSlot });
+    const h = harness(t, { maxRuns: 4, claims: [{ runs: [a, b, c, d] }, { runs: [], ended: [{ run_id: c.run_id, status: "cancelled" }] }],
+      script: (run) => (run.id === a.run_id ? LINGER : QUICK),
+      extraSlots: { [otherSlot]: { path: other.dir, repo: null, project_ids: [], default_branch: null } } });
+    const runner = h.make({ exclusiveAdapters: ["fake"] });
+    t.after(() => runner.stop());
+    await runner.start();
+    await runner.claim();
+    await until(() => types(h.posted, d.run_id).includes("succeeded"), { what: "d on its own checkout" });
+    await until(() => h.sink.events().filter((e) => e.event === "run_held").length === 2, { what: "b and c held" });
+    runner.onFrame({ type: "run.cancel", run_id: b.run_id });
+    await until(() => types(h.posted, b.run_id).includes("cancelled"), { what: "b cancelled" });
+    assert.deepEqual(types(h.posted, b.run_id), ["cancelled"], "cancelled while held: never started");
+    await runner.claim(); // answers c as ended elsewhere
+    runner.cancel(a.run_id);
+    await runner.idle();
+    assert.deepEqual(types(h.posted, c.run_id), [], "ended elsewhere: closed without a post, never started");
+    assert.equal(h.pids.length, 2, "only a and d started");
+  });
+
+test("running carries the external ids, so a thread id that came after `starting` reaches the backend (05 #5)", async (t) => {
+  const run = claimRun("6a");
+  const THREAD = "019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b";
+  const late = {
+    kind: "fake",
+    probe: async () => ({ kind: "fake", ...DEFAULT_PROBE }),
+    start: async () => ({ external: {}, session_key: null, links: [], resume_command: null, handle: {}, pid: null }),
+    events: async function* () {
+      yield { status: "running", session_key: `fake:${THREAD}`, external: { thread_id: THREAD } };
+      yield { status: "succeeded" };
+    },
+    cancel: async () => {},
+    reattach: async () => ({}),
+    finish: () => null,
+  };
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapters: [late] });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  const [starting, running] = h.posted;
+  assert.deepEqual(starting.external, {});
+  assert.deepEqual(running.external, { thread_id: THREAD });
+  assert.equal(running.session_key, `fake:${THREAD}`);
+});
+
+test("triage runs at `ask` at most, on every adapter, without autonomy_lowered (05 #9)", async (t) => {
+  const run = claimRun("6b", { kind: "triage", batch_id: null, target: { ...claimRun("6b").target, autonomy: "full" } });
+  const seen = [];
+  const fake = createFakeAdapter({ pollMs: 10 });
+  const spy = { ...fake, start: (r, ctx) => { seen.push(r.target.autonomy); return fake.start(r, ctx); } };
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], maxAutonomy: "full", adapters: [spy] });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.deepEqual(seen, ["ask"]);
+  assert.equal(h.posted[0].detail_code, undefined);
+  assert.ok(h.sink.events().some((e) => e.event === "run_autonomy_triage" && e.code === "ask"));
+});
+
+test("autonomy is capped by what the provider offers too (Claude Code as root: no `full`), reported (05 #11)", async (t) => {
+  assert.deepEqual(capToProvider("full", { autonomy: ["edits", "auto"] }), { level: "auto", lowered: true });
+  assert.deepEqual(capToProvider("auto", { autonomy: ["edits", "auto"] }), { level: "auto", lowered: false });
+  assert.deepEqual(capToProvider("full", { autonomy: ["ask", "full"] }), { level: "full", lowered: false });
+  assert.deepEqual(capToProvider("auto", { autonomy: ["ask", "full"] }), { level: "ask", lowered: true });
+  assert.deepEqual(capToProvider("ask", { autonomy: ["edits"] }), { level: "ask", lowered: false }, "nothing below: the adapter decides");
+  assert.deepEqual(capToProvider("full", {}), { level: "full", lowered: false });
+  const run = claimRun("6c", { target: { ...claimRun("6c").target, autonomy: "full" } });
+  const seen = [];
+  const fake = createFakeAdapter({ pollMs: 10, probe: { providers: [{ ...DEFAULT_PROBE.providers[0], autonomy: ["edits", "auto"] }] } });
+  const spy = { ...fake, start: (r, ctx) => { seen.push(r.target.autonomy); return fake.start(r, ctx); } };
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], maxAutonomy: "full", adapters: [spy] });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.deepEqual(seen, ["auto"]);
+  assert.deepEqual(types(h.posted), ["starting", "running", "succeeded"]);
+  assert.equal(h.posted[0].detail_code, "autonomy_lowered");
+});
+
+test("an adapter's start error keeps its detail code; an adapter's own lowering is reported (05 #10, #13)", async (t) => {
+  const a = claimRun("6d");
+  const b = claimRun("6e");
+  const c = claimRun("6f");
+  const fake = createFakeAdapter({ pollMs: 10 });
+  const pids = [];
+  const stub = {
+    ...fake,
+    start: async (r, ctx) => {
+      if (r.id === a.run_id) throw Object.assign(new Error("x"), { code: "agent_error", detail_code: "features_unknown" });
+      if (r.id === b.run_id) throw Object.assign(new Error("x"), { code: "agent_error", detail_code: "Not A Code /x" });
+      const s = await fake.start(r, ctx);
+      pids.push(s.pid);
+      return { ...s, detail_code: "autonomy_lowered" };
+    },
+  };
+  const h = harness(t, { maxRuns: 3, claims: [{ runs: [a, b, c] }, { runs: [] }], adapters: [stub] });
+  t.after(() => { for (const pid of pids) { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } } });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  const last = (r) => h.posted.filter((p) => p.run_id === r.run_id).at(-1);
+  assert.deepEqual([last(a).type, last(a).error_code, last(a).detail_code], ["failed", "agent_error", "features_unknown"]);
+  assert.deepEqual([last(b).type, last(b).error_code, last(b).detail_code], ["failed", "agent_error", undefined]);
+  assert.equal(h.posted.find((p) => p.run_id === c.run_id).detail_code, "autonomy_lowered");
+});
+
+test("plan_since is stored in the run file when a plan starts waiting, kept while it waits, cleared after (05 #13)", async (t) => {
+  const run = claimRun("7a");
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], script: { lines: [
+    { line: { type: "status", status: "waiting", detail_code: "plan_ready" } },
+    { delay_ms: 300, line: { type: "status", status: "waiting", detail_code: "plan_ready" } },
+    { delay_ms: 50, line: { type: "status", status: "running" } },
+    { delay_ms: 300, line: { type: "result", ok: true } }] } });
+  await h.runner.start();
+  await h.runner.claim();
+  await until(() => h.store.read(run.run_id)?.plan_since, { what: "plan_since" });
+  const since = h.store.read(run.run_id).plan_since;
+  assert.ok(!Number.isNaN(Date.parse(since)));
+  await until(() => h.store.read(run.run_id).offset > 0 && h.sink.lines.length > 0, { what: "progress" });
+  await new Promise((r) => setTimeout(r, 320)); // the second plan_ready line: the same wait, the same start
+  if (h.store.read(run.run_id).status === "waiting") assert.equal(h.store.read(run.run_id).plan_since, since);
+  await until(() => h.store.read(run.run_id).status === "running", { what: "running again" });
+  assert.equal(h.store.read(run.run_id).plan_since, null, "cleared once the plan is answered");
+  await h.runner.idle();
+});
