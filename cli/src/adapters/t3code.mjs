@@ -20,7 +20,7 @@ import fs from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import crypto from "node:crypto";
-import { unavailableProbe, uuidv5 } from "./index.mjs";
+import { throwIfCancelled, unavailableProbe, uuidv5 } from "./index.mjs";
 import { connectRpc, T3RpcError } from "./t3rpc.mjs";
 import { capture, findBin, parseVersion } from "./cli-tools.mjs";
 import { loadConnector, paths, readJson, writeJsonAtomic, ensureDir } from "../config.mjs";
@@ -872,17 +872,25 @@ export function createT3Adapter({
     async start(run, ctx) {
       if (run.kind === "continue") throw new T3Error("agent_error", "continue"); // T3 plans are approved in T3
       const threadId = threadIdFor(run.id);
+      // A cancel during these steps ends the start before the thread is launched (`ctx.signal`).
+      const signal = ctx.signal;
+      throwIfCancelled(signal);
       try {
         return await withClient(async (client, conn) => {
+          throwIfCancelled(signal);
           const catalog = await readCatalog(client);
+          throwIfCancelled(signal);
           const choice = launchChoice(catalog, run);
           const projects = await httpJson(fetchFn, conn.origin, "/api/projects", { token: (await session()).token, timeoutMs: 10_000 });
+          throwIfCancelled(signal);
           if (projects.status === 401 || projects.status === 403) throw new T3Error("t3_auth", "projects");
           if (projects.status !== 200 || !Array.isArray(projects.body?.projects)) throw new T3Error("t3_protocol", "projects");
           const projectId = await ensureProject(conn, projects.body.projects, run, ctx.checkout);
+          throwIfCancelled(signal);
           const slot = cfg()?.slots?.[run.slot_id];
           const defaultBranch = run.kind === "triage" ? null
             : plainBranch(slot?.default_branch) ?? await gitDefaultBranch(ctx.checkout, { git });
+          throwIfCancelled(signal);
           const payload = launchPayload(run, { projectId, choice, prompt: ctx.prompt, threadId, defaultBranch });
           ctx.onSpawn?.({ external: { thread_id: threadId } });
           let result;
@@ -909,11 +917,17 @@ export function createT3Adapter({
           };
         });
       } catch (err) {
+        if (err?.code === "cancelled") throw err; // the runner reports the run cancelled
         const code = startCode(err);
         const detail = typeof err?.detail === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(err.detail) ? err.detail : undefined;
         log.event("t3_start_failed", { run_id: run.id, adapter: KIND, code, detail_code: detail });
         throw Object.assign(new Error(code), { code, ...(detail ? { detail_code: detail } : {}) });
       }
+    },
+
+    /** The thread id the prompt hands the agent for `check_in`: the connector names the thread it launches. */
+    checkInId(run) {
+      return run?.kind === "continue" || typeof run?.id !== "string" ? null : { client: "t3", id: threadIdFor(run.id) };
     },
 
     events: (handle) => follow(handle),

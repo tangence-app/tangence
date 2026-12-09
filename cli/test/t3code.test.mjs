@@ -697,7 +697,8 @@ test("sec: t3 login pins the origin; a server's version text never reaches the t
   const evil = await fakeT3({ protocol: 1, serverVersion: "\u001b]0;pwned\u0007\u001b[2J9.9.9" });
   t.after(evil.close);
   await assert.rejects(discover({ cfg: { t3: { url: evil.url } }, fetch: guardFetch }),
-    (e) => e.detail === "protocol_mismatch" && /^\d+(\.\d+)+$/.test(e.serverVersion), "a version number, or nothing");
+    (e) => e.detail === "protocol_mismatch" && (e.serverVersion == null || /^\d+(\.\d+)+$/.test(e.serverVersion)),
+    "a version number, or nothing");
   out.length = 0;
   assert.equal(await t3Login({ home: s.home, env: s.env, cfg: { t3: { url: evil.url } }, fetch: guardFetch, out: (l) => out.push(l) }), 1);
   assert.ok(out.every((l) => !/[\u0000-\u001f\u007f]/.test(l)), out.join("|"));
@@ -842,4 +843,53 @@ test("reattach: the plan deadline counts from the stored plan_since, not the rec
   const legacy = await a.reattach({ run_id: ids.run(), external: { thread_id: "th-1" }, status: "waiting",
     updated_at: "2026-12-07T08:00:00.000Z" });
   assert.equal(legacy.planSince, Date.parse("2026-12-07T08:00:00.000Z"));
+});
+
+// ---- FU-B 1 and 6 ------------------------------------------------------------------------------------------------
+
+test("start: a cancel while T3 answers stops the start before the thread is launched (FU-B 1)", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  const checkout = path.join(dir, "repo");
+  fs.mkdirSync(checkout);
+  const a = createT3Adapter({ home, env, fetch: guardFetch, settleMs: 20 });
+  const original = t3.rpc["server.getConfig"];
+  let held = null;
+  t3.rpc["server.getConfig"] = (p, r) => { held = () => original(p, r); };
+  const run = makeRun();
+  const ac = new AbortController();
+  const spawned = [];
+  const started = a.start(run, { checkout, prompt: "p", signal: ac.signal, onSpawn: (x) => spawned.push(x) });
+  await waitFor(() => held !== null);
+  ac.abort();
+  held();
+  await assert.rejects(started, { code: "cancelled" });
+  assert.equal(t3.threads.size, 0, "no thread launched");
+  assert.equal(t3.state.projects.length, 0, "no project created either");
+  assert.deepEqual(spawned, []);
+  await waitFor(() => t3.sockets() === 0);
+});
+
+test("checkInId: the thread id the connector launches, for check_in; none for a continue run (FU-B 6)", () => {
+  const a = createT3Adapter({ home: null, env: {} });
+  const run = makeRun();
+  assert.deepEqual(a.checkInId(run), { client: "t3", id: threadIdFor(run.id) });
+  assert.equal(a.checkInId(makeRun({ kind: "continue" })), null);
+});
+
+// ---- FU-B 2: "t3 v0.1.13" -----------------------------------------------------------------------------------------
+
+test("doctor lines: `t3 v0.1.13` is the same version as server 0.1.13, no false warning (FU-B 2)", async (t) => {
+  const t3 = await fakeT3({ serverVersion: "0.1.13" });
+  t.after(t3.close);
+  const { home, env, bin } = setup(t, { fake: t3 });
+  makeT3Cli(bin);
+  const cfg = { t3: { url: t3.url } };
+  const lines = await t3DoctorLines({ home, env, cfg, fetch: guardFetch,
+    exec: recordingExec({ "--version": { code: 0, stdout: "t3 v0.1.13\n" } }).exec });
+  assert.deepEqual(lines.at(-1), { level: "ok", text: "t3 command 0.1.13" });
+  const older = await t3DoctorLines({ home, env, cfg, fetch: guardFetch,
+    exec: recordingExec({ "--version": { code: 0, stdout: "t3 v0.1.12\n" } }).exec });
+  assert.equal(older.at(-1).text, "t3 command 0.1.12, T3 Code server 0.1.13.");
 });

@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { shimTarget, launchCommand, spawnDetached } from "../src/spawn.mjs";
-import { capture, findBin } from "../src/adapters/cli-tools.mjs";
+import { capture, findBin, parseVersion } from "../src/adapters/cli-tools.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SHIMS = path.join(HERE, "fixtures", "win-shims");
@@ -115,4 +115,39 @@ test("agentEnv: a Claude Code or Codex session's markers and tokens stay out; th
     CLAUDE_CODE_MAX_OUTPUT_TOKENS: "8000", ANTHROPIC_API_KEY: "k", CODEX_HOME: "/h/.codex", T3CODE_HOME: "/t3",
   };
   assert.deepEqual(agentEnv({ ...session, ...owner }), owner);
+});
+
+test("parseVersion: the first version, an optional leading v dropped, never from inside a word or number (FU-B 2)", () => {
+  const cases = {
+    "2.1.332 (Claude Code)": "2.1.332",
+    "codex-cli 0.174.0": "0.174.0",
+    "t3 v0.1.13": "0.1.13",
+    "t3 V0.1.13\n": "0.1.13",
+    "v0.1.13": "0.1.13",
+    "0.1.13": "0.1.13",
+    "tool 1.2.3-beta.4": "1.2.3-beta.4",
+    "node-v22.4.0": "22.4.0",
+    "version 3.4 (x86_64)": "3.4",
+    "codex-cli 0.175.0-alpha.2": "0.175.0-alpha.2",
+    "dev0.1.2": null,
+    "abc1.2": null,
+    "no version": null,
+    "": null,
+  };
+  for (const [text, want] of Object.entries(cases)) assert.equal(parseVersion(text), want, JSON.stringify(text));
+  assert.equal(parseVersion(null), null);
+});
+
+test("capture: an aborted signal kills the command (a cancelled run's start reads) (FU-B 1)", { skip: process.platform === "win32" }, async () => {
+  const ac = new AbortController();
+  const t0 = Date.now();
+  const p = capture(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { signal: ac.signal, timeoutMs: 60_000 });
+  setTimeout(() => ac.abort(), 50);
+  const res = await p;
+  assert.equal(res.code, null);
+  assert.ok(Date.now() - t0 < 10_000);
+  const pre = new AbortController();
+  pre.abort();
+  assert.deepEqual(await capture(process.execPath, ["-e", "1"], { signal: pre.signal }),
+    { code: null, stdout: "", stderr: "", timedOut: false }, "already aborted: not started");
 });

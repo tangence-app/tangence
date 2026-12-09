@@ -87,8 +87,41 @@ open.
 
 `tangence doctor` checks Node.js, the pairing, the relay and its WebSocket, each checkout, each agent (installed,
 the Tangence MCP set up, the providers it offers; for T3 Code the protocol, the session's expiry and the `t3`
-command's version), the service, and lists every file tangence wrote with its mode. `tangence status` is the short
+command's version; for Codex whether its sandbox can start a command), the service, and lists every file tangence
+wrote with its mode. `tangence status` is the short
 version: the pairing, the checkouts, the agents, the caps and the runs not reported yet.
+
+## Troubleshooting
+
+**Codex runs fail with "Codex’s sandbox can’t start on the machine"** (`sandbox_unavailable`). Codex runs every
+command in a sandbox, and on Linux that sandbox (bubblewrap) needs unprivileged user namespaces. Ubuntu 24.04 and
+later deny them by default (`kernel.apparmor_restrict_unprivileged_userns=1`), so `codex sandbox -- true` fails
+with `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted` or `bwrap: setting up uid map: Permission
+denied`. tangence checks this before each Codex run and fails the run at once rather than let Codex work with a
+dead shell. Allow user namespaces for Codex alone with an AppArmor profile, like the one Ubuntu ships for VS Code
+(`/etc/apparmor.d/code`). `tangence doctor` prints it with the path filled in: the native `codex` binary, not the
+`codex` on your PATH (an npm install puts a script there). Save it as `/etc/apparmor.d/codex`:
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+
+profile codex "<native codex binary path>" flags=(unconfined) {
+  userns,
+  include if exists <local/codex>
+}
+```
+
+The path is quoted because it holds an `@` (`…/node_modules/@openai/codex-linux-x64/vendor/<target>/bin/codex`).
+Then load it and check:
+
+```sh
+sudo apparmor_parser -r /etc/apparmor.d/codex
+codex sandbox -- true && echo ok
+```
+
+The profile only lets Codex create the sandbox; the sandbox still limits what Codex's commands may write. The path
+holds no version, so a Codex update usually keeps it; run `tangence doctor` again after one.
 
 ## What it keeps on this machine
 
@@ -106,7 +139,8 @@ Everything lives in `~/.tangence/` (folder mode 0700, files 0600; `TANGENCE_HOME
 Logs hold event names, ids and error codes only: never a prompt, a note, a path, a label or a token.
 
 Tangence never receives a local path, your hostname, a prompt or a transcript. The prompt an agent gets holds the
-batch's ids, your settings and your note, never task text: the agent reads the tasks through the Tangence MCP.
+batch's ids, the session's own id when the connector knows it before the start (for the agent's check-in), your
+settings and your note, never task text: the agent reads the tasks through the Tangence MCP.
 
 ## Uninstall
 

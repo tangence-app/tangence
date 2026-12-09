@@ -573,3 +573,161 @@ test("plan_since is stored in the run file when a plan starts waiting, kept whil
   assert.equal(h.store.read(run.run_id).plan_since, null, "cleared once the plan is answered");
   await h.runner.idle();
 });
+
+// ---- FU-B 1: a cancel during start-up never starts the agent ----------------------------------------------------
+
+/** A promise and its resolve: an async step the test holds open. */
+function gate() {
+  let open;
+  const p = new Promise((r) => { open = r; });
+  return { p, open };
+}
+
+test("a run.cancel during the runner's probe ends the run cancelled: no start, only `cancelled` posted (FU-B 1)",
+  async (t) => {
+    const run = claimRun("c1");
+    const g = gate();
+    const fake = createFakeAdapter({ pollMs: 10 });
+    let probing = false;
+    let starts = 0;
+    const slow = { ...fake, probe: async () => { probing = true; await g.p; return fake.probe(); },
+      start: (r, ctx) => { starts += 1; return fake.start(r, ctx); } };
+    const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapters: [slow] });
+    await h.runner.start();
+    await h.runner.claim();
+    await until(() => probing, { what: "probe" });
+    h.runner.onFrame({ type: "run.cancel", run_id: run.run_id });
+    g.open();
+    await h.runner.idle();
+    assert.equal(starts, 0, "adapter.start never called");
+    assert.deepEqual(types(h.posted), ["cancelled"]);
+    assert.ok(h.sink.events().some((e) => e.event === "run_cancelled_before_spawn" && e.code === "probe"));
+    assert.equal(h.store.read(run.run_id).final, true);
+  });
+
+test("a run.cancel during the adapter's own start-up steps never spawns the agent; only `cancelled` posted (FU-B 1)",
+  async (t) => {
+    const run = claimRun("c2");
+    const g = gate();
+    let preparing = false;
+    let signal = null;
+    const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }],
+      adapterOpts: { prepare: async (r, ctx) => { preparing = true; signal = ctx.signal; await g.p; } } });
+    await h.runner.start();
+    await h.runner.claim();
+    await until(() => preparing, { what: "the adapter's start-up" });
+    assert.equal(signal.aborted, false);
+    h.runner.onFrame({ type: "run.cancel", run_id: run.run_id });
+    assert.equal(signal.aborted, true, "the cancel aborts the start's signal at once");
+    g.open();
+    await h.runner.idle();
+    assert.equal(h.pids.length, 0, "no agent spawned");
+    assert.deepEqual(types(h.posted), ["cancelled"]);
+    assert.ok(h.sink.events().some((e) => e.event === "run_cancelled_before_spawn" && e.code === "adapter_start"));
+    assert.ok(!h.sink.events().some((e) => e.event === "run_started" || e.event === "run_start_failed"));
+  });
+
+test("a start step that fails because of the cancel (a read cut short) still ends cancelled, not failed (FU-B 1)",
+  async (t) => {
+    const run = claimRun("c3");
+    const g = gate();
+    let preparing = false;
+    const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapterOpts: { prepare: async (r, ctx) => {
+      preparing = true;
+      await g.p;
+      throw Object.assign(new Error("mcp"), { code: "agent_error", detail_code: "mcp_list_failed" });
+    } } });
+    await h.runner.start();
+    await h.runner.claim();
+    await until(() => preparing, { what: "the adapter's start-up" });
+    h.runner.cancel(run.run_id);
+    g.open();
+    await h.runner.idle();
+    assert.deepEqual(types(h.posted), ["cancelled"]);
+    assert.equal(h.pids.length, 0);
+  });
+
+test("a cancel once the agent exists: `starting` is posted before `cancelled`, and the agent is stopped (FU-B 1)",
+  { skip: process.platform === "win32" }, async (t) => {
+    const run = claimRun("c4");
+    const g = gate();
+    const fake = createFakeAdapter({ pollMs: 10, graceMs: 200, script: { lines: [], linger_ms: 30_000 } });
+    const pids = [];
+    let spawned = false;
+    // Like Codex waiting for its thread id: the agent is spawned, then start awaits before it returns.
+    const slow = { ...fake, start: async (r, ctx) => {
+      const s = await fake.start(r, ctx);
+      pids.push(s.pid);
+      spawned = true;
+      await g.p;
+      return s;
+    } };
+    t.after(() => { for (const pid of pids) { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } } });
+    const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapters: [slow] });
+    await h.runner.start();
+    await h.runner.claim();
+    await until(() => spawned, { what: "spawn" });
+    h.runner.onFrame({ type: "run.cancel", run_id: run.run_id });
+    g.open();
+    await h.runner.idle();
+    assert.deepEqual(types(h.posted), ["starting", "cancelled"], "in order: never `starting` after `cancelled`");
+    await until(() => !isAlive(pids[0]), { what: "the agent stopped" });
+  });
+
+test("events post in order for every cancel timing: `starting`, if any, before `cancelled` (FU-B 1)", async (t) => {
+  for (const [i, when] of ["claim", "prepare", "spawned"].entries()) {
+    const run = claimRun(`d${i}`);
+    const g = gate();
+    let reached = false;
+    const fake = createFakeAdapter({ pollMs: 10, graceMs: 200, script: { lines: [], linger_ms: 30_000 },
+      prepare: async () => { if (when === "prepare") { reached = true; await g.p; } } });
+    const pids = [];
+    const wrapped = { ...fake, start: async (r, ctx) => {
+      const s = await fake.start(r, ctx);
+      pids.push(s.pid);
+      if (when === "spawned") { reached = true; await g.p; }
+      return s;
+    } };
+    t.after(() => { for (const pid of pids) { try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ } } });
+    const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapters: [wrapped] });
+    await h.runner.start();
+    await h.runner.claim();
+    if (when === "claim") h.runner.cancel(run.run_id); // before the runner's first await ends
+    else await until(() => reached, { what: when });
+    if (when !== "claim") h.runner.cancel(run.run_id);
+    g.open();
+    await h.runner.idle();
+    assert.deepEqual(types(h.posted), when === "spawned" ? ["starting", "cancelled"] : ["cancelled"], when);
+    assert.equal(pids.length, when === "spawned" ? 1 : 0, when);
+  }
+});
+
+// ---- FU-B 6: the session id in the prompt ---------------------------------------------------------------------
+
+test("the prompt names the session id the adapter fixed before the start, for check_in (FU-B 6)", async (t) => {
+  const run = claimRun("c5");
+  const sid = "3d9c8f2e-1b4a-4c6d-9e8f-0a1b2c3d4e5f";
+  const fake = createFakeAdapter({ pollMs: 10 });
+  const prompts = [];
+  const seen = [];
+  const withId = { ...fake, checkInId: (r) => { seen.push(r.id); return { client: "claude_code", id: sid }; },
+    start: (r, ctx) => { prompts.push(ctx.prompt); return fake.start(r, ctx); } };
+  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapters: [withId] });
+  await h.runner.start();
+  await h.runner.claim();
+  await h.runner.idle();
+  assert.deepEqual(seen, [run.run_id]);
+  assert.ok(prompts[0].includes(`\`claude_code: {session_id: "${sid}"}\``), prompts[0]);
+
+  // An adapter without one (or one that throws, or returns junk): no line, the run still starts.
+  const run2 = claimRun("c6");
+  const prompts2 = [];
+  const broken = { ...fake, checkInId: () => { throw new Error("x"); },
+    start: (r, ctx) => { prompts2.push(ctx.prompt); return fake.start(r, ctx); } };
+  const h2 = harness(t, { claims: [{ runs: [run2] }, { runs: [] }], adapters: [broken] });
+  await h2.runner.start();
+  await h2.runner.claim();
+  await h2.runner.idle();
+  assert.ok(!prompts2[0].includes("this session is"));
+  assert.deepEqual(types(h2.posted), ["starting", "running", "succeeded"]);
+});

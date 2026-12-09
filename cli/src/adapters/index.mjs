@@ -10,15 +10,20 @@
 //   reattach(record, ctx): Promise<Handle>         // a restarted connector adopts a live run from its run file
 //   finish(record, output): RunEvent | null        // a dead run's final event from its output, else null
 //   onCatalogChange?(cb): () => void               // optional: the adapter's catalog changed (re-send the manifest)
+//   checkInId?(run): {client, id} | null           // optional: the session id the agent will have, when it is fixed
+//                                                  // before the start (`claude_code` session, `t3` thread), for the
+//                                                  // prompt's check-in line; null when it is only known later
 // }
 //
 // run      the claimed run (02's shape): {id, kind, project_id, batch_id, task_ids, resume_of, slot_id, note,
 //          target: {adapter, provider_instance_id, model, reasoning, plan_mode, use_subagents, autonomy},
 //          session_key?, external?}; `target.autonomy` is already capped to max_autonomy by the runner.
 // ctx      {checkout: string (absolute path), prompt: string, outPath: string (runs/<id>.out), env?: object,
-//          log?: Logger, runsDir?: string, onSpawn?: ({pid?, external?}) => void}
+//          log?: Logger, runsDir?: string, onSpawn?: ({pid?, external?}) => void, signal?: AbortSignal}
 //          `onSpawn`: call it as soon as the agent exists, before `start` resolves, so the run file holds its pid
 //          (or external ids) even if the connector dies before `start` returns.
+//          `signal`: aborted when the run is cancelled. Check it (`throwIfCancelled`) after every await on the way
+//          to the spawn, and right before it: a run cancelled during start-up must never start its agent.
 // Only `external.{thread_id, session_id}`, an opaque `session_key` and a `resume_command` without a path
 //          (`/`, `\`, `~`) leave the machine; the runner drops anything else.
 // StartResult {external: {session_id?|thread_id?}, session_key: string|null, links: [{kind, url}],
@@ -65,6 +70,16 @@ export function createRegistry(adapters = []) {
   };
   for (const a of adapters) registry.register(a);
   return registry;
+}
+
+/** The error `start` throws for a run cancelled before its agent was started (the runner reports `cancelled`). */
+export function cancelledError() {
+  return Object.assign(new Error("cancelled"), { code: "cancelled" });
+}
+
+/** Throws `cancelledError()` when `signal` (a start's `ctx.signal`) is aborted. */
+export function throwIfCancelled(signal) {
+  if (signal?.aborted) throw cancelledError();
 }
 
 /** A probe result for an adapter that is off in connector.json or failed to probe. */

@@ -80,13 +80,13 @@ export function findBin(name, { env = process.env, fallbacks = [], platform = pr
 /**
  * Runs `bin args` (never a shell; a Windows `.cmd` shim runs its target, see spawn.mjs `launchCommand`) and resolves
  * `{code, stdout, stderr, timedOut}`; `code` is null when it couldn't start or was killed. Output is capped at
- * `maxBytes`. Never rejects.
+ * `maxBytes`. An aborted `signal` (a cancelled run's start) kills the command. Never rejects.
  */
 export function capture(bin, args, { env = process.env, cwd, timeoutMs = 12_000, maxBytes = 1 << 20,
-  platform = process.platform } = {}) {
+  platform = process.platform, signal } = {}) {
   return new Promise((resolve) => {
     const cmd = launchCommand(bin, args, { platform });
-    if (!cmd) {
+    if (!cmd || signal?.aborted) {
       resolve({ code: null, stdout: "", stderr: "", timedOut: false });
       return;
     }
@@ -94,7 +94,7 @@ export function capture(bin, args, { env = process.env, cwd, timeoutMs = 12_000,
     try {
       child = execFile(cmd.bin, cmd.args, {
         env: agentEnv(env), cwd, timeout: timeoutMs, maxBuffer: maxBytes, windowsHide: true, shell: false,
-        encoding: "utf8",
+        encoding: "utf8", ...(signal ? { signal } : {}),
       }, (err, stdout, stderr) => {
         if (!err) return resolve({ code: 0, stdout, stderr, timedOut: false });
         const timedOut = Boolean(err.killed && err.signal);
@@ -108,9 +108,13 @@ export function capture(bin, args, { env = process.env, cwd, timeoutMs = 12_000,
   });
 }
 
-/** The first dotted version number in a `--version` line ("2.1.332 (Claude Code)", "codex-cli 0.174.0"). */
+/**
+ * The first dotted version number in a `--version` line ("2.1.332 (Claude Code)", "codex-cli 0.174.0",
+ * "t3 v0.1.13"), without a leading `v`. It starts after a non-alphanumeric character or a lone `v`: never inside a
+ * word or another number (`v0.1.13` is 0.1.13, not 1.13).
+ */
 export function parseVersion(text) {
-  const m = /\b(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]{1,32})?)\b/.exec(String(text));
+  const m = /(?<![0-9A-Za-z.])[vV]?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]{1,32})?)\b/.exec(String(text));
   return m ? m[1] : null;
 }
 

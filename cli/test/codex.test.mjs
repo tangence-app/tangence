@@ -5,8 +5,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createCodexAdapter, codexArgv, mapCodexLine, parseFeatures, parseMcpJson, resumeThreadId, readLastMessage,
-  trustedServers, codexCatalog, codexHome, readModelsCache,
+  trustedServers, codexCatalog, codexHome, readModelsCache, probeSandbox, codexNativeBin, sandboxDoctorLines,
+  apparmorProfile, runSandbox,
 } from "../src/adapters/codex.mjs";
+import { capture } from "../src/adapters/cli-tools.mjs";
+import { createRegistry } from "../src/adapters/index.mjs";
+import { runDoctor } from "../src/doctor.mjs";
+import { defaultConnector, saveConnector } from "../src/config.mjs";
 import { CODEX_CATALOG, pickModel } from "../src/adapters/catalog.mjs";
 import { probeAdapters, buildManifest } from "../src/manifest.mjs";
 import { checkAdapter, cleanEvent } from "../src/adapters/index.mjs";
@@ -629,3 +634,217 @@ test("codex probe with a models cache: the account's models; `identity` never in
       CODEX_CATALOG.provider.models.map((m) => m.id));
     assert.deepEqual(none.events().filter((e) => e.event === "codex_catalog").map((e) => e.reason), ["static"]);
   });
+
+// ---- FU-B 3: Codex's sandbox must start ---------------------------------------------------------------------------
+
+const BWRAP = "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
+
+test("probeSandbox: a pass, bubblewrap refused a namespace, another failure, no answer, a codex without the command", async () => {
+  const run = (res, o = {}) => probeSandbox("codex", { exec: async (b, args) => {
+    assert.deepEqual(args, ["sandbox", "--", "true"]);
+    return { stdout: "", stderr: "", timedOut: false, ...res };
+  }, platform: "linux", ...o });
+  assert.deepEqual(await run({ code: 0 }), { ok: true });
+  assert.deepEqual(await run({ code: 1, stderr: `${BWRAP}\n` }), { ok: false, detail: "userns_denied", stderr: BWRAP });
+  assert.equal((await run({ code: 1, stderr: "bwrap: setting up uid map: Permission denied" })).detail, "userns_denied");
+  assert.deepEqual(await run({ code: 1, stderr: "\n  sandbox: something else\n" }),
+    { ok: false, detail: null, stderr: "sandbox: something else" });
+  assert.deepEqual(await run({ code: null, timedOut: true }), { ok: null, reason: "no_answer" });
+  assert.deepEqual(await run({ code: null }), { ok: null, reason: "no_answer" });
+  assert.deepEqual(await run({ code: 2, stderr: "error: unrecognized subcommand 'sandbox'\n\nUsage: codex [OPTIONS]" }),
+    { ok: null, reason: "unsupported" });
+  assert.equal((await run({ code: 2, stderr: BWRAP })).ok, false, "exit 2 without a usage error is a failure");
+  assert.deepEqual(await probeSandbox("codex", { exec: async () => { throw new Error("never run"); }, platform: "win32" }),
+    { ok: null, reason: "unsupported" });
+  assert.equal(runSandbox(batchRun({ autonomy: "full" })), "danger-full-access");
+  assert.equal(runSandbox(batchRun({ autonomy: "full" }, { kind: "triage" })), "read-only");
+});
+
+/**
+ * A fake `codex` for the sandbox path: `--version`, `mcp list --json`, `features list`, and `sandbox -- true`, which
+ * fails like bubblewrap under Ubuntu's userns restriction while `<dir>/sandbox-broken` exists. Each `sandbox` call is
+ * counted in `<dir>/sandbox-calls`; an `exec` (a spawned agent) is recorded in `<dir>/exec-started`.
+ */
+function makeSandboxCodex(dir) {
+  const bin = path.join(dir, "codex");
+  const body = `#!${process.execPath}
+const fs = process.getBuiltinModule("node:fs");
+const path = process.getBuiltinModule("node:path");
+const dir = ${JSON.stringify(dir)};
+const a = process.argv.slice(2);
+if (a[0] === "--version") { console.log("codex-cli 0.174.0"); process.exit(0); }
+if (a[0] === "mcp") { console.log(${JSON.stringify(MCP_JSON)}); process.exit(0); }
+if (a[0] === "features") { console.log(${JSON.stringify(FEATURES)}); process.exit(0); }
+if (a[0] === "sandbox") {
+  fs.appendFileSync(path.join(dir, "sandbox-calls"), "x");
+  if (fs.existsSync(path.join(dir, "sandbox-broken"))) { console.error(${JSON.stringify(BWRAP)}); process.exit(1); }
+  process.exit(0);
+}
+if (a[0] === "exec") { fs.writeFileSync(path.join(dir, "exec-started"), "1"); process.exit(0); }
+process.exit(9);
+`;
+  fs.writeFileSync(bin, body, { mode: 0o755 }); // getBuiltinModule: runs as CommonJS or ESM alike
+  return bin;
+}
+
+test("codex start: a sandbox that can't start fails the run sandbox_unavailable without `codex exec`; a pass is cached, a failure probed again (fake codex)",
+  { skip: !posix }, async (t) => {
+    const s = setup(t);
+    const bin = makeSandboxCodex(s.dir);
+    const broken = path.join(s.dir, "sandbox-broken");
+    const calls = () => (fs.existsSync(path.join(s.dir, "sandbox-calls")) ? fs.readFileSync(path.join(s.dir, "sandbox-calls"), "utf8").length : 0);
+    fs.writeFileSync(broken, "");
+    const sink = logSink();
+    const a = createCodexAdapter({ bin, env: { HOME: s.dir, PATH: process.env.PATH }, exec: capture, home: s.home, pollMs: 20,
+      threadWaitMs: 200, log: createLogger({ stream: sink.stream }) });
+    assert.equal((await a.probe()).available, true);
+    const ctx = (n) => ({ checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${ids.run(n)}.out`) });
+    for (const autonomy of ["auto", "ask"]) {
+      await assert.rejects(a.start(batchRun({ autonomy }), ctx("e1")), { code: "sandbox_unavailable", detail_code: "userns_denied" });
+    }
+    await assert.rejects(a.start(batchRun({}, { kind: "triage" }), ctx("e2")), { code: "sandbox_unavailable" });
+    assert.equal(fs.existsSync(path.join(s.dir, "exec-started")), false, "codex exec never ran");
+    assert.equal(calls(), 3, "a failure is probed again on the next run");
+    assert.ok(sink.events().some((e) => e.event === "codex_sandbox_failed" && e.detail_code === "userns_denied"));
+    assertNoCanary(sink.lines);
+    assert.ok(!sink.lines.some((l) => l.includes("RTM_NEWADDR")), "the command's output never reaches the log");
+
+    // `full` runs outside the sandbox: no probe.
+    const full = await a.start(batchRun({ autonomy: "full" }), ctx("e3"));
+    await collect(a.events(full.handle));
+    assert.equal(calls(), 3);
+
+    // Fixed (the AppArmor profile loaded): the next run probes, passes, and later runs don't probe again.
+    fs.rmSync(broken);
+    fs.rmSync(path.join(s.dir, "exec-started"));
+    const ok = await a.start(batchRun(), ctx("e4"));
+    await collect(a.events(ok.handle));
+    assert.equal(fs.existsSync(path.join(s.dir, "exec-started")), true);
+    const again = await a.start(batchRun({ autonomy: "ask" }), ctx("e5"));
+    await collect(a.events(again.handle));
+    assert.equal(calls(), 4, "a pass is cached for the connector's life");
+  });
+
+test("the runner reports a sandbox failure as failed sandbox_unavailable, like the other start errors (FU-B 3)",
+  { skip: !posix }, async (t) => {
+    const s = setup(t);
+    const bin = makeSandboxCodex(s.dir);
+    fs.writeFileSync(path.join(s.dir, "sandbox-broken"), "");
+    const codex = createCodexAdapter({ bin, env: { HOME: s.dir, PATH: process.env.PATH }, exec: capture, home: s.home, pollMs: 20 });
+    const run = claimRun("e6", { target: { adapter: "codex", model: "gpt-6.2-sol", reasoning: "medium", plan_mode: false,
+      use_subagents: true, autonomy: "auto" } });
+    const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapters: [codex] });
+    await h.runner.start();
+    await h.runner.claim();
+    await h.runner.idle();
+    assert.deepEqual(h.posted.map((p) => [p.type, p.error_code, p.detail_code]),
+      [["failed", "sandbox_unavailable", "userns_denied"]]);
+    assert.ok(h.sink.events().some((e) => e.event === "run_start_failed" && e.code === "sandbox_unavailable"));
+    assert.equal(fs.existsSync(path.join(s.dir, "exec-started")), false);
+  });
+
+test("codex start: a cancel during the reads stops the start before the spawn; the thread wait ends on a cancel (FU-B 1)",
+  { skip: !posix }, async (t) => {
+    const s = setup(t);
+    let reached = false;
+    const exec = async (b, args, opts) => {
+      if (args[0] === "mcp" && opts?.cwd === s.checkout) {
+        reached = true;
+        await new Promise((r) => opts.signal.addEventListener("abort", r, { once: true }));
+        return { code: null, stdout: "", stderr: "" };
+      }
+      return mcpExec(b, args, opts);
+    };
+    const spawned = [];
+    const a = createCodexAdapter({ bin: s.bin, env: { HOME: s.dir }, exec, home: s.home,
+      spawn: (...x) => { spawned.push(x); throw new Error("spawned"); } });
+    await a.probe();
+    const ac = new AbortController();
+    const p = a.start(batchRun(), { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, "x.out"), signal: ac.signal });
+    while (!reached) await new Promise((r) => setTimeout(r, 5));
+    ac.abort();
+    await assert.rejects(p, { code: "cancelled" });
+    assert.deepEqual(spawned, []);
+
+    // Spawned already, waiting for `thread.started`: a cancel ends the wait (the runner then stops the agent).
+    const env = fakeCliEnv(s.dir, { record: s.record, lines: [], linger_ms: 30_000 }, { HOME: s.dir });
+    const b = createCodexAdapter({ bin: s.bin, exec: mcpExec, env, home: s.home, pollMs: 20, threadWaitMs: 20_000, graceMs: 100 });
+    await b.probe();
+    const ac2 = new AbortController();
+    const t0 = Date.now();
+    setTimeout(() => ac2.abort(), 100);
+    const started = await b.start(batchRun(), { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, "y.out"), env,
+      signal: ac2.signal });
+    assert.ok(Date.now() - t0 < 5_000, "didn't wait out threadWaitMs");
+    assert.deepEqual(started.external, {});
+    await b.cancel(started.handle);
+    await collect(b.events(started.handle));
+  });
+
+test("codexNativeBin: the native binary behind the npm shim (nested or hoisted); a native binary is itself", (t) => {
+  const tmp = tempDir();
+  t.after(tmp.cleanup);
+  const mk = (file) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, ""); return file; };
+  const triple = "x86_64-unknown-linux-musl";
+  const nested = path.join(tmp.dir, "a", "lib", "node_modules", "@openai", "codex");
+  const shim = mk(path.join(nested, "bin", "codex.js"));
+  const native = mk(path.join(nested, "node_modules", "@openai", "codex-linux-x64", "vendor", triple, "bin", "codex"));
+  const link = path.join(tmp.dir, "a", "bin", "codex");
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  fs.symlinkSync(path.relative(path.dirname(link), shim), link);
+  const o = { platform: "linux", arch: "x64" };
+  assert.equal(codexNativeBin(link, o), fs.realpathSync(native));
+  const hoisted = path.join(tmp.dir, "b", "node_modules", "@openai");
+  const shim2 = mk(path.join(hoisted, "codex", "bin", "codex.js"));
+  const native2 = mk(path.join(hoisted, "codex-linux-x64", "vendor", triple, "bin", "codex"));
+  assert.equal(codexNativeBin(shim2, o), fs.realpathSync(native2));
+  assert.equal(codexNativeBin(native, o), fs.realpathSync(native), "already native");
+  assert.equal(codexNativeBin(shim2, { platform: "linux", arch: "arm64" }), null, "no arm64 package here");
+  assert.equal(codexNativeBin(path.join(tmp.dir, "missing"), o), null);
+});
+
+test("doctor: codex's sandbox check, with the AppArmor fix and the native binary's path when it fails (FU-B 3)", async (t) => {
+  const failing = sandboxDoctorLines({ ok: false, detail: "userns_denied", stderr: BWRAP },
+    { nativeBin: "/opt/node/lib/node_modules/@openai/codex/vendor/x/bin/codex" });
+  assert.equal(failing[0].level, "warn");
+  assert.match(failing[0].text, /sandbox can't start a command here .*sandbox_unavailable/);
+  const more = failing[0].more.join("\n");
+  assert.ok(more.includes(`It said: ${BWRAP}`));
+  assert.ok(more.includes('profile codex "/opt/node/lib/node_modules/@openai/codex/vendor/x/bin/codex" flags=(unconfined) {'));
+  assert.ok(more.includes("/etc/apparmor.d/codex"));
+  assert.ok(more.includes("sudo apparmor_parser -r /etc/apparmor.d/codex"));
+  assert.deepEqual(apparmorProfile("/x/codex"), ["abi <abi/4.0>,", "include <tunables/global>", "",
+    'profile codex "/x/codex" flags=(unconfined) {', "  userns,", "  include if exists <local/codex>", "}"]);
+  assert.match(sandboxDoctorLines({ ok: false, detail: null, stderr: "" })[0].more.join(" "), /Troubleshooting/);
+  assert.match(sandboxDoctorLines({ ok: false, detail: null }, { restricted: true })[0].more.join(" "), /apparmor_parser/);
+  assert.equal(sandboxDoctorLines({ ok: true })[0].level, "ok");
+  assert.equal(sandboxDoctorLines({ ok: null, reason: "unsupported" })[0].level, "info");
+
+  // In `tangence doctor`, after the codex line.
+  const tmp = tempDir();
+  t.after(tmp.cleanup);
+  const home = path.join(tmp.dir, "home");
+  saveConnector(home, { ...defaultConnector({ label: "Linux" }), adapters: { t3_code: false, claude_code: false, codex: true } });
+  const exec = async (b, args) => (args[0] === "sandbox" ? { code: 1, stdout: "", stderr: BWRAP }
+    : mcpExec(b, args));
+  const registry = createRegistry([createCodexAdapter({ bin: "codex-bin", exec, env: {} })]);
+  const lines = [];
+  await runDoctor({ home, api: null, registry, out: (l) => lines.push(l), nodeVersion: "24.1.0",
+    service: async () => ({ state: "not_installed" }) });
+  const text = lines.join("\n");
+  assert.match(text, /ok {4}codex 0\.174\.0\n {2}warn {2}codex: its sandbox can't start a command here/);
+  assert.ok(text.includes("sudo apparmor_parser -r /etc/apparmor.d/codex"));
+  const off = createRegistry([createCodexAdapter({ bin: "codex-bin", env: {}, exec: async (b, args) => {
+    assert.notEqual(args[0], "sandbox", "an adapter that is off isn't probed");
+    return mcpExec(b, args);
+  } })]);
+  saveConnector(home, { ...defaultConnector({ label: "Linux" }), adapters: { t3_code: false, claude_code: false, codex: false } });
+  await runDoctor({ home, api: null, registry: off, out: () => {}, nodeVersion: "24.1.0", service: async () => ({ state: "not_installed" }) });
+});
+
+test("codex checkInId: only a continue run's thread is known before the start (FU-B 6)", () => {
+  const a = createCodexAdapter({ bin: "c", env: {} });
+  assert.equal(a.checkInId(batchRun()), null, "a new thread's id comes after the prompt");
+  assert.deepEqual(a.checkInId(batchRun({}, { kind: "continue", resume: { thread_id: THREAD } })), { client: "codex", id: THREAD });
+  assert.equal(a.checkInId(batchRun({}, { kind: "continue" })), null);
+});
