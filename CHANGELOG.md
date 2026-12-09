@@ -2,6 +2,22 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.3.2 (2026-12-09)
+
+A run waiting on you no longer takes one of the machine's places.
+
+- A T3 Code run that waits on you, with a plan to approve or a question to answer, no longer counts against the
+  machine's `max_runs`. Before, it held one of the places for as long as it waited, hours or days, and the app showed
+  the machine busy: with one plan waiting, a machine at the default `max_runs` of 2 ran one agent at a time. Now the
+  connector claims the next queued run a second after a run starts waiting, and the machine's load in the app counts
+  only the agents at work. The waiting run is still followed, kept in its run file and reported to Tangence: it ends
+  or resumes as before.
+- When you answer it in T3 Code, the run works again and takes a place back, even if that puts the machine over its
+  `max_runs`: you chose to resume it, so it is never held or stopped for room. The connector claims nothing more
+  until the machine is under its cap again.
+- Claude Code and Codex runs are unchanged: in plan mode their process ends with the plan, which already freed the
+  place.
+
 ## 2.3.1 (2026-12-09)
 
 A plan approved in Tangence starts its next turn right away.
