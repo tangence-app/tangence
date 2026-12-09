@@ -3,13 +3,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { cleanLinks, modelAvailable, finalBody, cleanExternal, cleanSessionKey, cleanResumeCommand, EARLY_CANCEL_MS,
-  capToProvider, CHECKOUT_EXCLUSIVE_ADAPTERS } from "../src/runner.mjs";
+  capToProvider, CHECKOUT_EXCLUSIVE_ADAPTERS, CLAIM_INTERVAL_MS, FREED_CLAIM_MS } from "../src/runner.mjs";
 import { DEFAULT_PROBE } from "../src/adapters/fake.mjs";
 import { createApi } from "../src/api.mjs";
 import { isAlive } from "../src/spawn.mjs";
 import { createRegistry } from "../src/adapters/index.mjs";
 import { createFakeAdapter } from "../src/adapters/fake.mjs";
-import { ids, assertNoCanary, CANARIES, fakeFetch, tempDir } from "../testkit/index.mjs";
+import { ids, assertNoCanary, CANARIES, fakeFetch, tempDir, manualClock } from "../testkit/index.mjs";
 import { harness, claimRun, until } from "../testkit/runner-harness.mjs";
 
 const types = (posted, runId) => posted.filter((p) => !runId || p.run_id === runId).map((p) => p.type);
@@ -730,4 +730,158 @@ test("the prompt names the session id the adapter fixed before the start, for ch
   await h2.runner.idle();
   assert.ok(!prompts2[0].includes("this session is"));
   assert.deepEqual(types(h2.posted), ["starting", "running", "succeeded"]);
+});
+
+// ---- FU10: claim again once a run frees its place ---------------------------------------------------------------
+
+/**
+ * A T3 Code stand-in with no timers of its own (the runner's manual clock drives everything): each run reports
+ * `running` (and `waiting` on its plan in plan mode), then waits until the test ends it or the runner detaches it.
+ */
+function stubT3() {
+  const handles = new Map();
+  const adapter = {
+    kind: "t3_code",
+    probe: async () => ({ kind: "t3_code", ...DEFAULT_PROBE }),
+    async start(run) {
+      let done;
+      const handle = { plan: run.target.plan_mode === true, detached: false, finished: new Promise((r) => { done = r; }) };
+      handle.end = (ev = null) => done(ev);
+      handles.set(run.id, handle);
+      return { external: { thread_id: `th-${run.id}` }, session_key: null, links: [], resume_command: null, handle, pid: null };
+    },
+    async *events(handle) {
+      yield { status: "running" };
+      if (handle.plan) yield { status: "waiting", detail_code: "plan_ready", plan: "# Plan" };
+      const ev = await handle.finished;
+      if (ev) yield ev;
+    },
+    cancel: async (handle) => handle.end({ status: "cancelled" }),
+    detach: (handle) => { handle.detached = true; handle.end(); },
+    reattach: async () => { throw new Error("not in these tests"); },
+    finish: () => null,
+  };
+  return { adapter, handles };
+}
+
+const t3Run = (pair, over = {}) => {
+  const base = claimRun(pair);
+  return { ...base, ...over, target: { ...base.target, adapter: "t3_code", ...(over.target ?? {}) } };
+};
+
+test("at capacity, a plan approved in Tangence: the run ended `succeeded` is detached, and its continue run is claimed at once (FU10)",
+  async (t) => {
+    const planned = t3Run("f1", { plan_mode: true, target: { plan_mode: true } });
+    const other = t3Run("f2", { plan_mode: true, target: { plan_mode: true } });
+    const cont = t3Run("f3", { kind: "continue", resume_of: planned.run_id, note: null });
+    const ended = [{ run_id: planned.run_id, status: "succeeded" }];
+    // The wake's claim answer (max 0) ends the approved run and offers its continue run; every later answer repeats
+    // that `ended` (the backend may), which must not make the connector claim again and again.
+    const { adapter, handles } = stubT3();
+    const h = harness(t, { maxRuns: 2, adapters: [adapter],
+      claims: [{ runs: [planned, other] }, { runs: [cont], ended }, { runs: [cont], ended }] });
+    const clock = manualClock();
+    const runner = h.make({ clock });
+    t.after(() => runner.stop());
+    await runner.start();
+    await runner.claim();
+    await until(() => types(h.posted, planned.run_id).includes("waiting") && types(h.posted, other.run_id).includes("waiting"),
+      { what: "both plans waiting" });
+
+    runner.onFrame({ type: "run.wake" });
+    await until(() => h.sink.events().some((e) => e.event === "run_detached" && e.run_id === planned.run_id), { what: "detached" });
+    assert.deepEqual(h.claimBodies()[1], { max: 0, active: [planned.run_id, other.run_id] }, "the wake's claim: no room yet");
+    assert.ok(h.sink.events().some((e) => e.event === "claim_over_capacity" && e.run_id === cont.run_id));
+    assert.equal(handles.get(planned.run_id).detached, true, "detached, not stopped");
+    assert.equal(runner.running(), 1);
+
+    await clock.advance(FREED_CLAIM_MS);
+    await until(() => types(h.posted, cont.run_id).includes("running"), { what: "the continue run running" });
+    assert.equal(h.claimBodies().length, 3);
+    assert.deepEqual(h.claimBodies()[2], { max: 1, active: [other.run_id] }, "the freed place, without the 5-minute claim");
+    assert.ok(FREED_CLAIM_MS < CLAIM_INTERVAL_MS);
+    assert.deepEqual(types(h.posted, planned.run_id), ["starting", "running", "waiting"], "nothing more for the ended run");
+
+    // The repeated `ended` (a run already closed) frees no place: no claim until the regular one.
+    await clock.advance(CLAIM_INTERVAL_MS - FREED_CLAIM_MS - 1);
+    assert.equal(h.claimBodies().length, 3, "no claim storm");
+    assert.equal(runner.running(), 2);
+  });
+
+test("a run that finishes claims again shortly; a burst of ends makes one claim; a claim in between makes none (FU10)",
+  async (t) => {
+    const a = t3Run("f4");
+    const b = t3Run("f5");
+    const c = t3Run("f6");
+    const { adapter, handles } = stubT3();
+    const h = harness(t, { maxRuns: 3, adapters: [adapter], claims: [{ runs: [a, b, c] }, { runs: [] }] });
+    const clock = manualClock();
+    const runner = h.make({ clock });
+    t.after(() => runner.stop());
+    await runner.start();
+    await runner.claim();
+    await until(() => [a, b, c].every((r) => types(h.posted, r.run_id).includes("running")), { what: "running" });
+
+    handles.get(a.run_id).end({ status: "succeeded" });
+    handles.get(b.run_id).end({ status: "failed", error_code: "agent_exit" });
+    await until(() => types(h.posted, a.run_id).includes("succeeded") && types(h.posted, b.run_id).includes("failed"),
+      { what: "both ended" });
+    assert.equal(h.claimBodies().length, 1, "not before the delay");
+    await clock.advance(FREED_CLAIM_MS);
+    await until(() => h.claimBodies().length >= 2, { what: "the follow-up claim" });
+    assert.equal(h.claimBodies().length, 2, "one claim for both ends");
+    assert.deepEqual(h.claimBodies()[1], { max: 2, active: [c.run_id] });
+    await clock.advance(FREED_CLAIM_MS * 10);
+    assert.equal(h.claimBodies().length, 2);
+
+    // A claim (a wake) before the follow-up counts the freed place already: the follow-up is dropped.
+    handles.get(c.run_id).end({ status: "succeeded" });
+    await until(() => types(h.posted, c.run_id).includes("succeeded"), { what: "c ended" });
+    await runner.claim();
+    assert.deepEqual(h.claimBodies()[2], { max: 3, active: [] });
+    await clock.advance(FREED_CLAIM_MS * 10);
+    assert.equal(h.claimBodies().length, 3);
+  });
+
+test("no claim after stop or revoke, even when a run frees its place (FU10)", async (t) => {
+  const a = t3Run("f7");
+  const { adapter, handles } = stubT3();
+  const h = harness(t, { adapters: [adapter], claims: [{ runs: [a] }, { runs: [] }] });
+  const clock = manualClock();
+  const runner = h.make({ clock });
+  t.after(() => runner.stop());
+  await runner.start();
+  await runner.claim();
+  await until(() => types(h.posted, a.run_id).includes("running"), { what: "running" });
+  handles.get(a.run_id).end({ status: "succeeded" });
+  await until(() => types(h.posted, a.run_id).includes("succeeded"), { what: "ended" });
+  runner.stop();
+  await clock.advance(CLAIM_INTERVAL_MS * 2);
+  assert.equal(h.claimBodies().length, 1, "stopped: the pending follow-up claim is dropped");
+  assert.deepEqual(clock.pending(), [], "no timer left");
+
+  // Revoked: the 401 stops claims; a run that ends afterwards schedules none.
+  const b = t3Run("f8");
+  const stub2 = stubT3();
+  const claims = [];
+  const api = {
+    claim: async (body) => {
+      claims.push(body);
+      if (claims.length > 1) throw Object.assign(new Error("x"), { status: 401, revoked: true, code: "machine_revoked" });
+      return { runs: [b] };
+    },
+    postEvent: async () => ({ ok: true }),
+  };
+  const clock2 = manualClock();
+  const r2 = h.make({ clock: clock2, api, registry: createRegistry([stub2.adapter]) });
+  t.after(() => r2.stop());
+  await r2.start();
+  await r2.claim();
+  await until(() => stub2.handles.has(b.run_id) && r2.running() === 1, { what: "b running" });
+  await r2.claim();
+  assert.equal(h.revoked(), "machine_revoked");
+  stub2.handles.get(b.run_id).end({ status: "succeeded" });
+  await until(() => r2.running() === 0, { what: "b ended" });
+  await clock2.advance(CLAIM_INTERVAL_MS * 2);
+  assert.equal(claims.length, 2, "revoked: no claim");
 });

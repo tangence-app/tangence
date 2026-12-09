@@ -2,7 +2,9 @@
 // it through its adapter, follow its events to the end, and report every step to Tangence in order. Events are
 // queued in the run file first, so a backend outage or a connector restart loses none of them.
 //
-// Claims: on connect (relay `onConnected`), on each `run.wake`, and every 5 minutes, with
+// Claims: on connect (relay `onConnected`), on each `run.wake`, every 5 minutes, and a second after a run stops
+// taking a place here (it finished, was detached or ended elsewhere: queued work, a plan's continue run, starts now,
+// not at the next 5-minute claim; a burst of ends makes one claim), with
 // `{max: max_runs - running - held, active: [run ids this connector still reports on]}`. One live Claude Code or
 // Codex run per checkout (they work in the owner's checkout, review 05 #2): another one for it is held, claimed and
 // reported in `active`, until the first ends.
@@ -23,6 +25,8 @@ import { backoffDelay } from "./relay.mjs";
 import { silentLogger } from "./log.mjs";
 
 export const CLAIM_INTERVAL_MS = 5 * 60_000;
+/** How long after a run frees its place the follow-up claim waits (the other ends of a burst join it). */
+export const FREED_CLAIM_MS = 1_000;
 export const PROBE_TIMEOUT_MS = 15_000;
 /** Codes an adapter may throw from `start()` that the runner reports as they are (plan R20). */
 export const START_ERROR_CODES = Object.freeze([
@@ -176,8 +180,9 @@ function withTimeout(promise, ms, clock) {
 export function createRunner({
   api, home, registry, store, probes = () => new Map(), log = silentLogger, env = process.env, clock = realClock,
   random = Math.random, onLoad = () => {}, onRevoked = () => {}, claimIntervalMs = CLAIM_INTERVAL_MS,
-  probeTimeoutMs = PROBE_TIMEOUT_MS, sameProcess = defaultSameProcess, pidStartTime = defaultPidStartTime,
-  isAlive = defaultIsAlive, signalAgent = defaultSignalAgent, exclusiveAdapters = CHECKOUT_EXCLUSIVE_ADAPTERS,
+  freedClaimMs = FREED_CLAIM_MS, probeTimeoutMs = PROBE_TIMEOUT_MS, sameProcess = defaultSameProcess,
+  pidStartTime = defaultPidStartTime, isAlive = defaultIsAlive, signalAgent = defaultSignalAgent,
+  exclusiveAdapters = CHECKOUT_EXCLUSIVE_ADAPTERS,
 }) {
   /** run_id → {record, handle, adapter, live, cancelRequested, posting, task} */
   const tracked = new Map();
@@ -188,6 +193,8 @@ export function createRunner({
   let interval = null;
   let claiming = null;
   let claimAgain = false;
+  /** The follow-up claim after a run freed its place (one for a burst; dropped when a claim starts first). */
+  let freedTimer = null;
   let resolveStop;
   const stopSignal = new Promise((r) => { resolveStop = () => r(STOP); });
   const sleepers = new Set();
@@ -212,6 +219,21 @@ export function createRunner({
     if (entry.live === live) return;
     entry.live = live;
     try { onLoad(liveCount()); } catch { /* the relay may be closed */ }
+    if (!live && !entry.heldFor) placeFreed(); // a run becoming held still takes its place
+  }
+
+  /**
+   * A run stopped taking a place on this machine: claim again shortly, since the claim that freed it (its `ended`) or
+   * the last one counted it. Only a real change of places schedules one, so an `ended` the backend repeats for a run
+   * already closed claims nothing more.
+   */
+  function placeFreed() {
+    if (stopped || revoked || freedTimer !== null) return;
+    freedTimer = clock.setTimeout(() => {
+      freedTimer = null;
+      claim().catch(() => {});
+    }, freedClaimMs);
+    freedTimer?.unref?.();
   }
 
   function persist(entry, patch) {
@@ -495,6 +517,7 @@ export function createRunner({
       if (slot0 && isDir(slot0.path) && !(await takeCheckout(entry, checkoutKey(slot0.path)))) {
         entry.heldFor = null;
         if (stopped) return; // still claimed: the next connector reports it
+        placeFreed(); // a held run took a place too
         // Cancelled while held: posted. Ended elsewhere: the record is already closed and nothing is posted.
         return finishRun(entry, { status: "cancelled" });
       }
@@ -645,6 +668,11 @@ export function createRunner({
   // ---- claims ------------------------------------------------------------------------------------------------
 
   async function claimOnce() {
+    if (freedTimer !== null) {
+      // This claim counts the freed place already.
+      clock.clearTimeout(freedTimer);
+      freedTimer = null;
+    }
     const cfg = loadConnector(home);
     // A run held for its checkout takes a place too: max_runs bounds the runs this machine takes off the queue.
     const held = [...tracked.values()].filter((e) => e.heldFor).length;
@@ -870,6 +898,8 @@ export function createRunner({
       stopped = true;
       if (interval !== null) clock.clearInterval(interval);
       interval = null;
+      if (freedTimer !== null) clock.clearTimeout(freedTimer);
+      freedTimer = null;
       resolveStop();
       for (const s of sleepers) { clock.clearTimeout(s.timer); s.resolve(); }
       sleepers.clear();
