@@ -72,7 +72,9 @@ pass its own server off as Tangence.
   it). Work sent above the cap, or above what the agent allows here (Claude Code as root has no `full`), runs at
   the highest level below it, and the run says so. A triage only reads and routes: it runs read-only (`ask` in T3
   Code) whatever you picked.
-- `tangence config set max-runs <n>` limits how many agents run at once; `label` renames the machine.
+- `tangence config set max-runs <n>` limits how many agents run at once (default 2); `label` renames the machine. A
+  T3 Code run waiting on you (a plan to approve, a question) doesn't count: the machine takes other work meanwhile.
+  When you answer it in T3 Code, it counts again, even if that puts the machine over `max-runs` for a while.
 
 Stopping the connector leaves running agents alone; the next `tangence connect` picks them up and reports how they
 ended.

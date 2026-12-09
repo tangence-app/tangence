@@ -8,6 +8,10 @@
 // `{max: max_runs - running - held, active: [run ids this connector still reports on]}`. One live Claude Code or
 // Codex run per checkout (they work in the owner's checkout, review 05 #2): another one for it is held, claimed and
 // reported in `active`, until the first ends.
+// A T3 Code run waiting on its owner (a plan to approve, a question) is idle in its thread, for hours or days: it
+// takes no place (not counted in `running` above, nor in the relay's `active_runs`) until it runs again, but stays
+// followed and in `active`. Going to `waiting` frees its place (a claim a second later); going back to `running`
+// takes one again, even past `max_runs`, since the owner chose to resume it.
 // Per claimed run, within the 90 s lease: the slot exists (`repo_missing`), the adapter is on and available
 // (`adapter_unavailable`), the model is in its catalog (`model_unavailable`), the autonomy is lowered to
 // `max_autonomy` (`detail_code: autonomy_lowered`); then the prompt, `adapter.start`, `starting` with the external
@@ -184,7 +188,7 @@ export function createRunner({
   pidStartTime = defaultPidStartTime, isAlive = defaultIsAlive, signalAgent = defaultSignalAgent,
   exclusiveAdapters = CHECKOUT_EXCLUSIVE_ADAPTERS,
 }) {
-  /** run_id → {record, handle, adapter, live, cancelRequested, posting, task} */
+  /** run_id → {record, handle, adapter, live, waiting, cancelRequested, posting, task} */
   const tracked = new Map();
   /** run_id → expiry: cancels that arrived before the claim answer that hands this connector the run. */
   const earlyCancels = new Map();
@@ -202,7 +206,13 @@ export function createRunner({
   const checkoutOwners = new Map();
 
   const iso = () => new Date(clock.now()).toISOString();
+  /** Runs whose agent is live here: followed, cancelled on a revoke, kept until they end. */
   const liveCount = () => [...tracked.values()].filter((e) => e.live).length;
+  /**
+   * Places on this machine: live runs, less those idle waiting on their owner (`setWaiting`). What claims are bounded
+   * by (with the held runs) and what the relay reports as `active_runs`.
+   */
+  const placesTaken = () => [...tracked.values()].filter((e) => e.live && !e.waiting).length;
   const activeIds = () => [...tracked.entries()]
     .filter(([, e]) => !e.record.orphaned && (!e.record.final || e.record.pending_events.length))
     .map(([id]) => id);
@@ -218,8 +228,27 @@ export function createRunner({
   function setLive(entry, live) {
     if (entry.live === live) return;
     entry.live = live;
-    try { onLoad(liveCount()); } catch { /* the relay may be closed */ }
-    if (!live && !entry.heldFor) placeFreed(); // a run becoming held still takes its place
+    try { onLoad(placesTaken()); } catch { /* the relay may be closed */ }
+    // A run becoming held still takes its place; a run that was waiting on its owner had freed its place already.
+    if (!live && !entry.heldFor && !entry.waiting) placeFreed();
+  }
+
+  /**
+   * A run on an adapter whose session the owner answers in (T3 Code) reported `waiting` (a plan to approve, a
+   * question) or `running` again. Waiting, it is idle, maybe for days: it frees its place (claims, relay load) but
+   * stays tracked, followed and in `active` (the backend's keep-alive and `connector_lost` sweep need it there).
+   * Running again (the owner answered in T3 Code), it takes its place back even when that puts the machine past
+   * `max_runs`: the owner chose to resume it, so it is never held, delayed or cancelled for capacity; the claims just
+   * take nothing more until the machine is under its cap again. Headless runs (Claude Code, Codex) end their process
+   * when their plan waits, so they never come here.
+   */
+  function setWaiting(entry, waiting) {
+    if (Boolean(entry.waiting) === waiting) return;
+    if (waiting && !INTERACTIVE_PLAN_ADAPTERS.includes(entry.record.adapter)) return;
+    entry.waiting = waiting;
+    if (!entry.live) return;
+    try { onLoad(placesTaken()); } catch { /* the relay may be closed */ }
+    if (waiting) placeFreed();
   }
 
   /**
@@ -390,6 +419,7 @@ export function createRunner({
   }
 
   function onProgress(entry, ev) {
+    setWaiting(entry, ev.status === "waiting");
     const patch = { status: ev.status };
     if (Number.isInteger(ev.offset)) patch.offset = ev.offset;
     const sessionKey = cleanSessionKey(ev.session_key);
@@ -652,15 +682,15 @@ export function createRunner({
   function launch(claimed) {
     const run = normalizeRun(claimed);
     const adapter = typeof run.target.adapter === "string" ? run.target.adapter : null;
-    const entry = { record: null, handle: null, adapter: null, live: true, cancelRequested: false, posting: null,
-      task: null, lastProgress: null, abort: new AbortController() };
+    const entry = { record: null, handle: null, adapter: null, live: true, waiting: false, cancelRequested: false,
+      posting: null, task: null, lastProgress: null, abort: new AbortController() };
     entry.record = store.create({
       run_id: run.id, adapter, kind: typeof run.kind === "string" ? run.kind : null,
       slot_id: typeof run.slot_id === "string" ? run.slot_id : null,
       plan_headless: run.kind !== "triage" && run.target.plan_mode === true && !INTERACTIVE_PLAN_ADAPTERS.includes(adapter),
     });
     tracked.set(run.id, entry);
-    try { onLoad(liveCount()); } catch { /* ignore */ }
+    try { onLoad(placesTaken()); } catch { /* ignore */ }
     log.event("run_claimed", { run_id: run.id, adapter, kind: run.kind });
     runTask(entry, () => startRun(entry, run));
   }
@@ -674,9 +704,10 @@ export function createRunner({
       freedTimer = null;
     }
     const cfg = loadConnector(home);
-    // A run held for its checkout takes a place too: max_runs bounds the runs this machine takes off the queue.
+    // A run held for its checkout takes a place too: max_runs bounds the runs this machine takes off the queue. A run
+    // waiting on its owner takes none (`setWaiting`); one resumed past the cap makes this 0, never negative.
     const held = [...tracked.values()].filter((e) => e.heldFor).length;
-    const max = Math.max(0, cfg.max_runs - liveCount() - held);
+    const max = Math.max(0, cfg.max_runs - placesTaken() - held);
     const active = activeIds();
     let res;
     try {
@@ -780,7 +811,9 @@ export function createRunner({
 
   async function recoverOne(rec) {
     const entry = { record: rec, handle: null, adapter: null, live: false, cancelRequested: false, posting: null,
-      task: null, lastProgress: rec.status === "running" || rec.status === "waiting" ? `${rec.status}|` : null };
+      task: null, lastProgress: rec.status === "running" || rec.status === "waiting" ? `${rec.status}|` : null,
+      // A run that was waiting on its owner when the connector stopped still takes no place once adopted again.
+      waiting: rec.status === "waiting" && !rec.final && INTERACTIVE_PLAN_ADAPTERS.includes(rec.adapter) };
     tracked.set(rec.run_id, entry);
     if (rec.final) {
       kickPoster(entry);
@@ -854,7 +887,7 @@ export function createRunner({
         log.event("run_recover_failed", { run_id: rec.run_id });
       }
     }
-    try { onLoad(liveCount()); } catch { /* ignore */ }
+    try { onLoad(placesTaken()); } catch { /* ignore */ }
   }
 
   return {
@@ -886,12 +919,14 @@ export function createRunner({
       while (!stopped && liveCount() > 0 && clock.now() < end) await sleep(50);
       return live.length;
     },
-    /** What the relay's `hello` reports. */
+    /** What the relay's `hello` reports: a run waiting on its owner takes no place, so it isn't an active run here. */
     load() {
-      return { active_runs: liveCount(), max_runs: loadConnector(home).max_runs };
+      return { active_runs: placesTaken(), max_runs: loadConnector(home).max_runs };
     },
     active: activeIds,
+    /** Live agents, waiting ones included (`placesTaken` leaves those out). */
     running: liveCount,
+    placesTaken,
     /** Stops claiming, posting and following. Agents keep running; their run files let the next connector adopt them. */
     stop() {
       if (stopped) return;
