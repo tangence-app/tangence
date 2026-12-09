@@ -2,6 +2,31 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.2.1 (2026-12-09)
+
+Fixes from the first test on a real machine.
+
+- A run you cancel while it is still starting no longer starts its agent. Before, a cancel that came in while the
+  connector was checking the agent's setup (a few seconds for Claude Code) let the agent start anyway, and only then
+  stopped it. The run now ends cancelled without starting anything; once the agent has started, it is stopped as
+  before.
+- Codex: on Linux, Codex runs every command in a bubblewrap sandbox, which Ubuntu 24.04 and later block by default
+  (`kernel.apparmor_restrict_unprivileged_userns=1`). A Codex run then found every command failing and could still
+  end "succeeded". Each Codex run now checks the sandbox first (`codex sandbox -- true`, once per connector while it
+  works) and, when it can't start, fails at once with `sandbox_unavailable` without starting Codex. `tangence doctor`
+  runs the same check and prints the fix: an AppArmor profile for the native Codex binary, with its path filled in.
+  The CLI README has a Troubleshooting section with the same steps.
+- Your note on a sent batch or triage is now framed as your instruction for that run, which the agent follows
+  unless it conflicts with its rules, instead of text to read as data (Codex ignored a triage note). The prompt also
+  says where the agent answers it, since no one reads the session: in the task's `complete_tasks` summary or
+  `release_tasks` reason, in the plan in plan mode, or in a triage's route note. `/tangence:work` (`sent.md`) and
+  `/tangence:triage` say the same.
+- The prompt gives Claude Code and T3 Code their own session id for `check_in` (`claude_code: {session_id}`,
+  `t3: {thread_id}`; a resumed Codex thread too), so an agent without a shell (autonomy `ask` or `edits`) needn't
+  look it up and checks in once.
+- `tangence doctor` no longer warns that the `t3` command and the T3 Code server differ when `t3 --version` prints
+  `v0.1.13`: a version's leading `v` was read as part of a word, giving `1.13`.
+
 ## 2.2.0 (2026-12-08)
 
 - New `tangence` CLI (`cli/`, on npm as `tangence`, Node.js 22.4 or later, no dependencies): the connector that
