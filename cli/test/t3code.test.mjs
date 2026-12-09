@@ -12,7 +12,8 @@ import { uuidv5 } from "../src/adapters/index.mjs";
 import {
   createT3Adapter, discover, candidateOrigins, catalogFromConfig, pickProject, launchChoice, mapThread, threadLinks,
   localOrigin, launchPayload, threadIdFor, saveSession, loadSession, t3Login, t3Logout, t3DoctorLines, issueArgv,
-  DEFAULT_ORIGIN, PLAN_BACKSTOP_MS, gitDefaultBranch, secureOrigin,
+  DEFAULT_ORIGIN, PLAN_BACKSTOP_MS, gitDefaultBranch, secureOrigin, stateFromProjection, applyStreamItem, lastRun,
+  messageIdFor, turnPayload,
 } from "../src/adapters/t3code.mjs";
 import { failureError, connectRpc } from "../src/adapters/t3rpc.mjs";
 import { harness, claimRun } from "../testkit/runner-harness.mjs";
@@ -201,7 +202,8 @@ test("status mapping: the thread's last run, a proposed plan, a pending request"
     { status: "waiting", detail_code: "input_needed" });
   assert.deepEqual(s([{ id: "r1", ordinal: 1, status: "waiting" }], [], [{ id: "q", status: "resolved" }]), { status: "running" });
   const plan = { id: "pl", runId: "r1", kind: "proposed_plan", status: "active", markdown: "x" };
-  assert.deepEqual(s([{ id: "r1", ordinal: 1, status: "completed" }], [plan]), { status: "waiting", detail_code: "plan_ready" });
+  assert.deepEqual(s([{ id: "r1", ordinal: 1, status: "completed" }], [plan]), { status: "waiting", detail_code: "plan_ready",
+    plan: "x" });
   assert.deepEqual(s([{ id: "r1", ordinal: 1, status: "completed" }], [{ ...plan, status: "superseded" }]), { status: "succeeded" });
   assert.deepEqual(s([{ id: "r1", ordinal: 1, status: "completed" }], [{ ...plan, kind: "todo_list" }]), { status: "succeeded" });
   assert.deepEqual(s([{ id: "r1", ordinal: 1, status: "completed" }, { id: "r2", ordinal: 2, status: "running" }], [plan]),
@@ -212,6 +214,36 @@ test("status mapping: the thread's last run, a proposed plan, a pending request"
   assert.deepEqual(s([{ id: "r1", ordinal: 1, status: "rolled_back" }]), { status: "failed", error_code: "agent_error", detail_code: "t3_rolled_back" });
   assert.deepEqual(s([{ id: "r1", ordinal: 1, status: "interrupted" }]), { status: "cancelled" });
   assert.deepEqual(s([{ id: "r1", ordinal: 1, status: "cancelled" }]), { status: "cancelled" });
+});
+
+test("plan text (2.3.0): the plan's markdown, else its turn item's, cut to 10,000; none when T3 sent no text", () => {
+  const runs = [{ id: "r1", ordinal: 1, status: "completed" }];
+  const st = (plans, items = []) => stateFromProjection({ runs, plans, runtimeRequests: [], turnItems: items });
+  const plan = { id: "pl", runId: "r1", kind: "proposed_plan", status: "active", markdown: "# Plan\n\n1. Do it." };
+  assert.deepEqual(mapThread(st([plan])), { status: "waiting", detail_code: "plan_ready", plan: "# Plan\n\n1. Do it." });
+  // A bounded projection: a plan that isn't active comes without its text, which is in its turn item.
+  const bounded = { ...plan, status: "completed", markdown: "", detailInTurnItem: true };
+  const item = { id: "ti-1", type: "proposed_plan", planId: "pl", markdown: "from the item", streaming: false, runId: "r1" };
+  assert.equal(mapThread(st([bounded], [item])).plan, "from the item");
+  assert.deepEqual(mapThread(st([bounded])), { status: "waiting", detail_code: "plan_ready" }, "no text: no plan");
+  assert.deepEqual(mapThread(st([{ ...plan, markdown: "   " }])), { status: "waiting", detail_code: "plan_ready" });
+  const long = "p".repeat(12_000);
+  assert.equal(mapThread(st([{ ...plan, markdown: long }])).plan.length, 10_000);
+  // The live stream: a turn item brings the text of a plan that came without it.
+  const live = st([bounded]);
+  assert.equal(applyStreamItem(live, { kind: "event", event: { type: "turn-item.updated", payload: item } }), true);
+  assert.equal(mapThread(live).plan, "from the item");
+  assert.equal(applyStreamItem(live, { kind: "event", event: { type: "turn-item.updated",
+    payload: { id: "ti-2", type: "assistant_message", text: "hi" } } }), false, "other turn items are ignored");
+  // Two plans of the run: the active one; a superseded one never.
+  const old = { ...plan, id: "pl-0", status: "superseded", markdown: "old" };
+  assert.equal(mapThread(st([old, plan])).plan, "# Plan\n\n1. Do it.");
+  // A continue run follows only its own turns: the earlier plan isn't its.
+  assert.deepEqual(mapThread(st([plan]), { fromOrdinal: 2 }), { status: "running" }, "its turn isn't there yet");
+  const two = stateFromProjection({ runs: [...runs, { id: "r2", ordinal: 2, status: "completed" }], plans: [plan] });
+  assert.deepEqual(mapThread(two, { fromOrdinal: 2 }), { status: "succeeded" });
+  assert.equal(lastRun(two.runs, 2).id, "r2");
+  assert.equal(lastRun(two.runs, 3), null);
 });
 
 test("links: at most 5, http only for a local origin (the backend's safe_link rules); ids escaped like T3's own", () => {
@@ -341,7 +373,8 @@ test("start: triage at the project root; an archived project is unarchived; erro
 
   await assert.rejects(a.start(makeRun({ id: ids.run("b7"), target: { provider_instance_id: "nope" } }), { checkout, prompt: "x" }),
     { code: "model_unavailable" });
-  await assert.rejects(a.start(makeRun({ kind: "continue" }), { checkout, prompt: "x" }), { code: "agent_error" });
+  await assert.rejects(a.start(makeRun({ kind: "continue" }), { checkout, prompt: "x" }),
+    { code: "agent_error", detail_code: "resume_missing" }, "a continue run without a thread to resume");
   t3.tokens.clear();
   await assert.rejects(a.start(makeRun({ id: ids.run("c8") }), { checkout, prompt: "x" }), { code: "t3_auth" });
   await t3.close();
@@ -871,11 +904,15 @@ test("start: a cancel while T3 answers stops the start before the thread is laun
   await waitFor(() => t3.sockets() === 0);
 });
 
-test("checkInId: the thread id the connector launches, for check_in; none for a continue run (FU-B 6)", () => {
+test("checkInId: the thread id the connector launches; for a continue run the thread it resumes (FU-B 6, 2.3.0)", () => {
   const a = createT3Adapter({ home: null, env: {} });
   const run = makeRun();
   assert.deepEqual(a.checkInId(run), { client: "t3", id: threadIdFor(run.id) });
-  assert.equal(a.checkInId(makeRun({ kind: "continue" })), null);
+  const thread = threadIdFor(ids.run("f1"));
+  assert.deepEqual(a.checkInId(makeRun({ kind: "continue", resume: { adapter: "t3_code", thread_id: thread } })),
+    { client: "t3", id: thread });
+  assert.equal(a.checkInId(makeRun({ kind: "continue" })), null, "nothing to resume");
+  assert.equal(a.checkInId(makeRun({ kind: "continue", resume: { thread_id: "a b" } })), null);
 });
 
 // ---- FU-B 2: "t3 v0.1.13" -----------------------------------------------------------------------------------------
@@ -892,4 +929,354 @@ test("doctor lines: `t3 v0.1.13` is the same version as server 0.1.13, no false 
   const older = await t3DoctorLines({ home, env, cfg, fetch: guardFetch,
     exec: recordingExec({ "--version": { code: 0, stdout: "t3 v0.1.12\n" } }).exec });
   assert.equal(older.at(-1).text, "t3 command 0.1.12, T3 Code server 0.1.13.");
+});
+
+// ---- 2.3.0: a T3 plan reviewed in Tangence (brief 09) -----------------------------------------------------------------
+
+/** A batch run's thread whose first turn ended with a proposed plan (`active`, or as given). */
+async function planThread(t3, a, dir, { plan = {}, planMode = true, pair } = {}) {
+  const run = makeRun({ ...(pair ? { id: ids.run(pair) } : {}), target: { ...makeRun().target, plan_mode: planMode } });
+  const r = await a.start(run, { checkout: dir, prompt: "p" });
+  const id = r.external.thread_id;
+  await waitFor(() => t3.threads.get(id).projection.runs.length === 1);
+  t3.event(id, "run.updated", { id: `${id}-run-1`, status: "completed" });
+  t3.event(id, "plan.updated", { id: "pl-1", runId: `${id}-run-1`, kind: "proposed_plan", status: "active",
+    markdown: "# Plan v1", ...plan });
+  return { run, r, id };
+}
+
+const continueRun = (threadId, { planMode = false, pair = "c1" } = {}) => makeRun({ id: ids.run(pair), kind: "continue",
+  resume: { adapter: "t3_code", session_id: null, thread_id: threadId },
+  target: { ...makeRun().target, plan_mode: planMode } });
+
+test("continue, Approve: a new turn in the plan's thread, default mode, the plan implemented; only that turn is followed", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  const sink = logSink();
+  const a = createT3Adapter({ home, env, fetch: guardFetch, settleMs: 30, log: createLogger({ stream: sink.stream }) });
+  const { r: first, id } = await planThread(t3, a, dir);
+  first.handle.abandoned = true;
+  const run = continueRun(id);
+  const spawned = [];
+  const r = await a.start(run, { checkout: dir, prompt: CANARIES.prompt, onSpawn: (x) => spawned.push(x) });
+  assert.deepEqual(spawned, [{ external: { thread_id: id } }], "stored before the message is sent");
+  assert.deepEqual(r.external, { thread_id: id }, "the same thread");
+  assert.equal(r.session_key, `t3:${id}`);
+  assert.deepEqual(r.links, threadLinks(t3.url, "env-test-1", id), "the same links");
+  assert.equal(r.resume_command, null);
+  assert.deepEqual(t3.threads.get(id).dispatches, [
+    { type: "thread.interaction-mode.set", commandId: uuidv5(`${run.id}:t3-mode`), threadId: id, interactionMode: "default" },
+    { type: "message.dispatch", commandId: uuidv5(run.id), threadId: id, messageId: uuidv5(`${run.id}:t3-message`),
+      text: CANARIES.prompt, attachments: [], createdBy: "user", creationSource: "web",
+      dispatchMode: { type: "start_immediately" }, sourcePlanRef: { threadId: id, planId: "pl-1" } },
+  ]);
+  assert.equal(messageIdFor(run.id), uuidv5(`${run.id}:t3-message`));
+  assert.equal(t3.threads.get(id).launches.length, 1, "no new thread");
+  assert.ok(sink.events().some((e) => e.event === "t3_turn_started" && e.code === "dispatched"));
+
+  const seen = [];
+  const done = (async () => { for await (const ev of a.events(r.handle)) seen.push(ev); })();
+  await waitFor(() => seen.length === 1);
+  assert.equal(seen[0].status, "running", "the new turn, not the plan before it");
+  t3.event(id, "run.updated", { id: `${id}-run-2`, status: "completed" });
+  await done;
+  assert.deepEqual(seen.map((e) => e.status), ["running", "succeeded"]);
+  assertNoCanary(sink.lines);
+  await waitFor(() => t3.sockets() === 0);
+});
+
+test("continue: a retry after a lost answer sends the same commandIds; T3 replays them (one turn)", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  const a = createT3Adapter({ home, env, fetch: guardFetch, settleMs: 20 });
+  const { r: first, id } = await planThread(t3, a, dir);
+  first.handle.abandoned = true;
+  const original = t3.rpc["orchestration.dispatchCommand"];
+  let lost = 0;
+  t3.rpc["orchestration.dispatchCommand"] = (p, r) => {
+    if (p.type === "message.dispatch" && lost === 0) {
+      lost += 1;
+      original(p, { ...r, exit: () => {} }); // applied, but the answer never arrives: the socket drops
+      setImmediate(() => t3.dropSockets());
+      return;
+    }
+    original(p, r);
+  };
+  const run = continueRun(id);
+  const r = await a.start(run, { checkout: dir, prompt: "go" });
+  assert.equal(r.external.thread_id, id);
+  const sent = t3.requests.filter((q) => q.payload?.type === "message.dispatch");
+  assert.equal(sent.length, 2, "sent twice");
+  assert.deepEqual(new Set(sent.map((q) => q.payload.commandId)), new Set([uuidv5(run.id)]), "with the same commandId");
+  assert.equal(t3.threads.get(id).dispatches.filter((d) => d.type === "message.dispatch").length, 1, "one turn");
+  await waitFor(() => t3.threads.get(id).projection.runs.length === 2);
+  assert.equal(t3.threads.get(id).projection.runs.length, 2);
+
+  // The connector starts the run again later: the turn is there, it is followed, nothing is sent.
+  const again = await a.start(run, { checkout: dir, prompt: "go" });
+  assert.equal(t3.requests.filter((q) => q.payload?.type === "message.dispatch").length, 2);
+  const evs = await collect(a.events(again.handle), { until: (e) => e.status === "running" });
+  assert.equal(evs[0].status, "running");
+  again.handle.abandoned = true;
+  r.handle.abandoned = true;
+});
+
+test("continue, Request changes: plan mode, no plan implemented; the revised plan waits with its text again", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  const a = createT3Adapter({ home, env, fetch: guardFetch, settleMs: 30 });
+  const { r: first, id } = await planThread(t3, a, dir);
+  first.handle.abandoned = true;
+  const run = continueRun(id, { planMode: true });
+  const r = await a.start(run, { checkout: dir, prompt: "revise" });
+  // The thread is still in plan mode: only the message, without sourcePlanRef.
+  assert.deepEqual(t3.threads.get(id).dispatches.map((d) => d.type), ["message.dispatch"]);
+  assert.equal(t3.threads.get(id).dispatches[0].sourcePlanRef, undefined);
+  assert.equal(t3.threads.get(id).dispatches[0].commandId, uuidv5(run.id));
+  const seen = [];
+  const done = (async () => { for await (const ev of a.events(r.handle)) seen.push(ev); })();
+  await waitFor(() => seen.length === 1);
+  assert.equal(seen[0].status, "running");
+  t3.event(id, "run.updated", { id: `${id}-run-2`, status: "completed" });
+  t3.event(id, "plan.updated", { id: "pl-1", status: "superseded" });
+  t3.event(id, "plan.updated", { id: "pl-2", runId: `${id}-run-2`, kind: "proposed_plan", status: "active", markdown: "# Plan v2" });
+  await waitFor(() => seen.length === 2);
+  assert.deepEqual(seen[1], { status: "waiting", detail_code: "plan_ready", plan: "# Plan v2", session_key: `t3:${id}`,
+    external: { thread_id: id } });
+  r.handle.abandoned = true;
+  await done;
+});
+
+test("continue: a plan approved in T3 Code first (a newer turn) is followed; no second turn is started", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  const sink = logSink();
+  const a = createT3Adapter({ home, env, fetch: guardFetch, settleMs: 30, log: createLogger({ stream: sink.stream }) });
+  const { r: first, id } = await planThread(t3, a, dir);
+  first.handle.abandoned = true;
+  t3.event(id, "plan.updated", { id: "pl-1", status: "completed" });
+  t3.event(id, "run.created", { id: `${id}-run-2`, ordinal: 2, status: "running", sourcePlanRef: { threadId: id, planId: "pl-1" } });
+  const r = await a.start(continueRun(id), { checkout: dir, prompt: "go" });
+  assert.deepEqual(t3.threads.get(id).dispatches, [], "nothing sent");
+  assert.ok(sink.events().some((e) => e.event === "t3_turn_started" && e.code === "followed"));
+  const seen = [];
+  const done = (async () => { for await (const ev of a.events(r.handle)) seen.push(ev); })();
+  await waitFor(() => seen.length === 1);
+  t3.event(id, "run.updated", { id: `${id}-run-2`, status: "completed" });
+  await done;
+  assert.deepEqual(seen.map((e) => e.status), ["running", "succeeded"]);
+
+  // Approved in T3 Code between the read and the message: T3 refuses the plan (no longer active); the turn is followed.
+  const t3b = await fakeT3();
+  t.after(t3b.close);
+  const s2 = setup(t, { fake: t3b });
+  const b = createT3Adapter({ home: s2.home, env: s2.env, fetch: guardFetch, settleMs: 30 });
+  const { r: first2, id: id2 } = await planThread(t3b, b, s2.dir);
+  first2.handle.abandoned = true;
+  const stale = structuredClone(t3b.threads.get(id2).projection);
+  const read = t3b.rpc["orchestration.getThreadProjection"];
+  let reads = 0;
+  t3b.rpc["orchestration.getThreadProjection"] = (p, r2) => {
+    reads += 1;
+    if (reads > 1) return read(p, r2);
+    // The owner clicks Implement in T3 Code right after this read.
+    t3b.event(id2, "plan.updated", { id: "pl-1", status: "completed" });
+    t3b.event(id2, "run.created", { id: `${id2}-run-2`, ordinal: 2, status: "running" });
+    return r2.exit(stale);
+  };
+  const r2 = await b.start(continueRun(id2, { pair: "c2" }), { checkout: s2.dir, prompt: "go" });
+  assert.equal(reads, 2);
+  assert.equal(t3b.threads.get(id2).dispatches.filter((d) => d.type === "message.dispatch").length, 0, "refused, not applied");
+  assert.equal(r2.handle.fromOrdinal, 2);
+  const evs = await collect(b.events(r2.handle), { until: (e) => e.status === "running" });
+  assert.equal(evs[0].status, "running");
+  r2.handle.abandoned = true;
+});
+
+test("continue: the old waiting run's follower stops when the continue run starts, posts nothing, never stops the thread", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  const a = createT3Adapter({ home, env, fetch: guardFetch, settleMs: 30 });
+  const { r: first, id } = await planThread(t3, a, dir);
+  const old = [];
+  let oldDone = false;
+  const oldFollow = (async () => { for await (const ev of a.events(first.handle)) old.push(ev); oldDone = true; })();
+  await waitFor(() => old.some((e) => e.detail_code === "plan_ready"));
+  assert.equal(old.at(-1).plan, "# Plan v1");
+  const r = await a.start(continueRun(id), { checkout: dir, prompt: "go" });
+  await oldFollow;
+  assert.ok(oldDone);
+  assert.equal(first.handle.superseded, true);
+  assert.deepEqual(old.map((e) => e.status), ["waiting"], "nothing after the plan");
+  await a.cancel(first.handle); // the runner's cancel of the old run: ignored
+  assert.ok(!t3.requests.some((q) => q.payload?.type === "thread.stop"), "the thread is never stopped");
+  // A batch run reattached on a thread a continue run follows is superseded at once.
+  const seen = [];
+  const done = (async () => { for await (const ev of a.events(r.handle)) seen.push(ev); })();
+  await waitFor(() => seen.length === 1);
+  const late = await a.reattach({ run_id: first.handle.runId, external: { thread_id: id }, status: "waiting" });
+  assert.deepEqual(await collect(a.events(late)), []);
+  assert.equal(late.superseded, true);
+  // detach: the runner lets go without a stop.
+  a.detach(r.handle);
+  await done;
+  assert.equal(r.handle.detached, true);
+  await a.cancel(r.handle);
+  assert.ok(!t3.requests.some((q) => q.payload?.type === "thread.stop"));
+  await waitFor(() => t3.sockets() === 0);
+});
+
+test("continue: a cancel stops the thread's current turn", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  const a = createT3Adapter({ home, env, fetch: guardFetch, settleMs: 30, cancelWaitMs: 2_000 });
+  const { r: first, id } = await planThread(t3, a, dir);
+  first.handle.abandoned = true;
+  const run = continueRun(id);
+  const r = await a.start(run, { checkout: dir, prompt: "go" });
+  const seen = [];
+  const done = (async () => { for await (const ev of a.events(r.handle)) seen.push(ev); })();
+  await waitFor(() => seen.length === 1);
+  await a.cancel(r.handle);
+  await done;
+  assert.deepEqual(seen.at(-1), { status: "cancelled" });
+  const stops = t3.requests.filter((q) => q.payload?.type === "thread.stop").map((q) => q.payload);
+  assert.deepEqual(stops, [{ type: "thread.stop", commandId: uuidv5(`${run.id}:stop`), threadId: id, reason: "Cancelled from Tangence" }]);
+  assert.equal(t3.threads.get(id).projection.runs.find((x) => x.ordinal === 2).status, "cancelled");
+  await waitFor(() => t3.sockets() === 0);
+
+  // Cancelled before its turn shows up: the turn is stopped too when it comes.
+  const late = await fakeT3({ runAfterDispatch: false });
+  t.after(late.close);
+  const s2 = setup(t, { fake: late });
+  const b = createT3Adapter({ home: s2.home, env: s2.env, fetch: guardFetch, settleMs: 30, cancelWaitMs: 2_000 });
+  const { r: f2, id: id2 } = await planThread(late, b, s2.dir, { pair: "b6" });
+  f2.handle.abandoned = true;
+  const run2 = continueRun(id2, { pair: "c6" });
+  const r2 = await b.start(run2, { checkout: s2.dir, prompt: "go" });
+  const seen2 = [];
+  const done2 = (async () => { for await (const ev of b.events(r2.handle)) seen2.push(ev); })();
+  await waitFor(() => seen2.length === 1);
+  await b.cancel(r2.handle);
+  await new Promise((res) => setTimeout(res, 50));
+  assert.equal(seen2.length, 1, "not cancelled while its turn may still come");
+  late.event(id2, "run.created", { id: `${id2}-run-2`, ordinal: 2, status: "running", userMessageId: messageIdFor(run2.id) });
+  await done2;
+  assert.deepEqual(seen2.at(-1), { status: "cancelled" });
+  assert.deepEqual(late.requests.filter((q) => q.payload?.type === "thread.stop").map((q) => q.payload.commandId),
+    [uuidv5(`${run2.id}:stop`), uuidv5(`${run2.id}:stop:${id2}-run-2`)]);
+  await waitFor(() => late.sockets() === 0);
+});
+
+test("continue: a connector restart mid-continue follows its own turn again; one that never got sent asks again", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  const a = createT3Adapter({ home, env, fetch: guardFetch, settleMs: 30 });
+  const { r: first, id } = await planThread(t3, a, dir);
+  first.handle.abandoned = true;
+  const run = continueRun(id);
+  const r = await a.start(run, { checkout: dir, prompt: "go" });
+  await waitFor(() => t3.threads.get(id).projection.runs.length === 2);
+  r.handle.abandoned = true; // the connector stops; the turn goes on
+  const b = createT3Adapter({ home, env, fetch: guardFetch, settleMs: 30 });
+  const h = await b.reattach({ run_id: run.id, kind: "continue", external: { thread_id: id }, status: "running" });
+  assert.equal(h.continued, true);
+  assert.equal(h.messageId, messageIdFor(run.id));
+  const seen = [];
+  const done = (async () => { for await (const ev of b.events(h)) seen.push(ev); })();
+  await waitFor(() => seen.length === 1);
+  assert.equal(seen[0].status, "running");
+  assert.equal(h.fromOrdinal, 2, "its turn, found by its message");
+  t3.event(id, "run.updated", { id: `${id}-run-2`, status: "completed" });
+  await done;
+  assert.deepEqual(seen.map((e) => e.status), ["running", "succeeded"]);
+
+  // The connector died after storing the thread but before the message went out: the plan is reported again.
+  const { r: f2, id: id2 } = await planThread(t3, a, dir, { pair: "b8" });
+  f2.handle.abandoned = true;
+  const h2 = await b.reattach({ run_id: ids.run("c9"), kind: "continue", external: { thread_id: id2 }, status: "starting" });
+  const evs = await collect(b.events(h2), { until: (e) => e.status === "waiting" });
+  assert.deepEqual([evs[0].status, evs[0].detail_code, evs[0].plan], ["waiting", "plan_ready", "# Plan v1"]);
+  h2.abandoned = true;
+  await waitFor(() => t3.sockets() === 0);
+});
+
+test("continue: a missing thread is t3_thread_missing; turnPayload adds sourcePlanRef only with a plan", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  const a = createT3Adapter({ home, env, fetch: guardFetch });
+  await assert.rejects(a.start(continueRun("no-such-thread"), { checkout: dir, prompt: "go" }),
+    { code: "agent_error", detail_code: "t3_thread_missing" });
+  const run = continueRun("th");
+  assert.equal(turnPayload(run, { threadId: "th", messageId: "m", prompt: "x" }).sourcePlanRef, undefined);
+  assert.deepEqual(turnPayload(run, { threadId: "th", messageId: "m", prompt: "x", plan: { id: "pl" } }).sourcePlanRef,
+    { threadId: "th", planId: "pl" });
+  await waitFor(() => t3.sockets() === 0);
+});
+
+test("the runner: a plan answered in Tangence ends the old run without a stop; the continue run works in the same thread", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const tmp = tempDir("tangence-t3c-");
+  t.after(tmp.cleanup);
+  const home = path.join(tmp.dir, "home");
+  saveSession(home, { token: "t3-session-token", session_id: "sess-1", method: "pair", environment_id: "env-test-1",
+    origin: t3.url, expires_at: new Date(Date.now() + 30 * DAY).toISOString(), issued_at: new Date().toISOString() });
+  const env = { HOME: path.join(tmp.dir, "user"), PATH: path.join(tmp.dir, "bin") };
+  const t3a = createT3Adapter({ home, env, fetch: guardFetch, settleMs: 20 });
+  const target = { ...claimRun("a1").target, adapter: "t3_code", provider_instance_id: "codex", model: "gpt-6.2-sol" };
+  const batch = { ...claimRun("a1"), plan_mode: true, target: { ...target, plan_mode: true } };
+  const threadId = threadIdFor(batch.run_id);
+  const cont = { ...claimRun("a2"), kind: "continue", batch_id: batch.batch_id, project_id: batch.project_id,
+    resume_of: batch.run_id, resume: { adapter: "t3_code", session_id: null, thread_id: threadId }, note: null,
+    target: { ...target, plan_mode: false } };
+  const h = harness(t, { home, adapters: [t3a], cfg: { t3: { url: t3.url } }, claims: [
+    { runs: [batch] }, { runs: [cont], ended: [{ run_id: batch.run_id, status: "succeeded" }] }, { runs: [] }] });
+  let runner = h.make({ env });
+  t.after(() => runner.stop());
+  await runner.start();
+  await runner.claim();
+  await waitFor(() => h.posted.some((p) => p.type === "running"));
+  t3.event(threadId, "run.updated", { id: `${threadId}-run-1`, status: "completed" });
+  t3.event(threadId, "plan.updated", { id: "pl", runId: `${threadId}-run-1`, kind: "proposed_plan", status: "active",
+    markdown: "# The plan\n\n1. Fix it." });
+  await waitFor(() => h.posted.some((p) => p.type === "waiting"));
+  const waiting = h.posted.find((p) => p.type === "waiting");
+  assert.deepEqual(waiting, { run_id: batch.run_id, at: waiting.at, type: "waiting", reason: "plan_ready",
+    plan: "# The plan\n\n1. Fix it." }, "the waiting event carries the plan's text");
+
+  await runner.claim(); // the owner approved in Tangence: the old run ended, its continue run claimed
+  await waitFor(() => h.posted.some((p) => p.run_id === cont.run_id && p.type === "running"));
+  const mine = (id) => h.posted.filter((p) => p.run_id === id);
+  assert.deepEqual(mine(batch.run_id).map((p) => p.type), ["starting", "running", "waiting"], "nothing more for the old run");
+  assert.ok(!t3.requests.some((q) => q.payload?.type === "thread.stop"), "the thread is never stopped");
+  assert.ok(h.sink.events().some((e) => e.event === "run_detached" && e.run_id === batch.run_id));
+  const [starting, running] = mine(cont.run_id);
+  assert.deepEqual(starting.external, { thread_id: threadId }, "starting: the same thread");
+  assert.equal(running.session_key, `t3:${threadId}`);
+  assert.deepEqual(running.links.map((l) => l.kind), ["t3_app", "t3_server", "t3_deep_link"]);
+  const message = t3.threads.get(threadId).dispatches.find((d) => d.type === "message.dispatch");
+  assert.match(message.text, /approved your plan in Tangence/);
+  assert.match(message.text, new RegExp(`t3: \\{thread_id: "${threadId}"\\}`), "check_in: the thread it resumes");
+  assert.equal(message.sourcePlanRef.planId, "pl");
+
+  // The connector restarts mid-continue: the next one follows the same turn to its end.
+  runner.stop();
+  runner = h.make({ env });
+  await runner.start();
+  await waitFor(() => h.sink.events().some((e) => e.event === "run_reattached" && e.run_id === cont.run_id));
+  t3.event(threadId, "run.updated", { id: `${threadId}-run-2`, status: "completed" });
+  await runner.idle();
+  assert.equal(mine(cont.run_id).at(-1).type, "succeeded");
+  assert.ok(!t3.requests.some((q) => q.payload?.type === "thread.stop"));
+  assertNoCanary(h.sink.lines);
+  await waitFor(() => t3.sockets() === 0);
 });

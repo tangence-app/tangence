@@ -20,7 +20,7 @@ import fs from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import crypto from "node:crypto";
-import { throwIfCancelled, unavailableProbe, uuidv5 } from "./index.mjs";
+import { PLAN_MAX_CHARS, throwIfCancelled, unavailableProbe, uuidv5 } from "./index.mjs";
 import { connectRpc, T3RpcError } from "./t3rpc.mjs";
 import { capture, findBin, parseVersion } from "./cli-tools.mjs";
 import { loadConnector, paths, readJson, writeJsonAtomic, ensureDir } from "../config.mjs";
@@ -497,12 +497,58 @@ export function threadIdFor(runId) {
   return uuidv5(`${runId}:t3-thread`);
 }
 
-/** `{runs, plans, requests}` Maps from a thread projection; throws `t3_protocol` on a shape it can't read. */
+/** The user message a continue run sends, fixed from its id: a restarted connector finds its turn by it. */
+export function messageIdFor(runId) {
+  return uuidv5(`${runId}:t3-message`);
+}
+
+/** The thread a continue run resumes (`resume.thread_id`), or null. */
+export function resumeThread(run) {
+  const id = run?.resume?.thread_id;
+  return typeof id === "string" && OPAQUE.test(id) ? id : null;
+}
+
+/**
+ * A continue run's turn: `message.dispatch` with the continue prompt, as T3 Code's own composer sends it. `plan`: the
+ * active plan an approval implements (`sourcePlanRef`: T3 Code marks it implemented).
+ */
+export function turnPayload(run, { threadId, messageId, prompt, plan = null }) {
+  return {
+    type: "message.dispatch",
+    commandId: uuidv5(run.id),
+    threadId,
+    messageId,
+    text: prompt,
+    attachments: [],
+    createdBy: "user",
+    creationSource: "web",
+    dispatchMode: { type: "start_immediately" },
+    ...(plan ? { sourcePlanRef: { threadId, planId: plan.id } } : {}),
+  };
+}
+
+/** A `proposed_plan` turn item's plan id and text, or null. */
+function planItem(item) {
+  return item && item.type === "proposed_plan" && typeof item.planId === "string" && typeof item.markdown === "string"
+    ? item : null;
+}
+
+/**
+ * `{runs, plans, requests, planTexts}` Maps from a thread projection; throws `t3_protocol` on a shape it can't read.
+ * `planTexts`: plan id → markdown from the `proposed_plan` turn items (a bounded projection sends a plan that isn't
+ * `active` without its text, which is then in its turn item).
+ */
 export function stateFromProjection(projection) {
   if (!projection || !Array.isArray(projection.runs)) throw new T3Error("t3_protocol", "projection");
   const byId = (list) => new Map((Array.isArray(list) ? list : []).filter((x) => x && typeof x.id === "string")
     .map((x) => [x.id, x]));
-  return { runs: byId(projection.runs), plans: byId(projection.plans), requests: byId(projection.runtimeRequests) };
+  const planTexts = new Map();
+  for (const item of Array.isArray(projection.turnItems) ? projection.turnItems : []) {
+    const p = planItem(item);
+    if (p) planTexts.set(p.planId, p.markdown);
+  }
+  return { runs: byId(projection.runs), plans: byId(projection.plans), requests: byId(projection.runtimeRequests),
+    planTexts };
 }
 
 /** Applies one `subscribeThread` item to the state. Returns false for an item it ignores. */
@@ -519,22 +565,53 @@ export function applyStreamItem(state, item) {
   if (type === "run.created" || type === "run.updated") state.runs.set(payload.id, payload);
   else if (type === "plan.updated") state.plans.set(payload.id, payload);
   else if (type === "runtime-request.updated") state.requests.set(payload.id, payload);
+  else if (type === "turn-item.updated" && planItem(payload)) (state.planTexts ??= new Map()).set(payload.planId, payload.markdown);
   else return false;
   return true;
 }
 
-function lastRun(runs) {
+const ordinalOf = (r) => (Number.isFinite(r?.ordinal) ? r.ordinal : 0);
+
+/** The thread's last run (by ordinal), among the runs from `fromOrdinal` on when it is set. */
+export function lastRun(runs, fromOrdinal = null) {
   let last = null;
   for (const r of runs.values()) {
-    const n = Number.isFinite(r?.ordinal) ? r.ordinal : 0;
-    if (!last || n >= (Number.isFinite(last.ordinal) ? last.ordinal : 0)) last = r;
+    if (fromOrdinal !== null && ordinalOf(r) < fromOrdinal) continue;
+    if (!last || ordinalOf(r) >= ordinalOf(last)) last = r;
   }
   return last;
 }
 
-/** R12 step 7: the thread's last run → the run's status. */
-export function mapThread(state) {
-  const run = lastRun(state.runs);
+/** The newest proposed plan that isn't superseded (an `active` one first), or null. */
+export function latestPlan(state, runId = null) {
+  let best = null;
+  const rank = (p) => [p.status === "active" ? 1 : 0, ordinalOf(state.runs.get(p.runId))];
+  for (const p of state.plans.values()) {
+    if (p?.kind !== "proposed_plan" || p.status === "superseded" || (runId !== null && p.runId !== runId)) continue;
+    if (!best) { best = p; continue; }
+    const [a1, a2] = rank(p);
+    const [b1, b2] = rank(best);
+    if (a1 > b1 || (a1 === b1 && a2 >= b2)) best = p;
+  }
+  return best;
+}
+
+/** A plan's text, cut to PLAN_MAX_CHARS: its own markdown, else its turn item's; null when there is none. */
+export function planText(state, plan) {
+  if (!plan) return null;
+  const own = typeof plan.markdown === "string" && plan.markdown.trim() ? plan.markdown : null;
+  const item = state.planTexts?.get(plan.id);
+  const text = own ?? (typeof item === "string" && item.trim() ? item : null);
+  return text ? text.slice(0, PLAN_MAX_CHARS) : null;
+}
+
+/**
+ * R12 step 7: the thread's last run → the run's status. A proposed plan waiting for review carries its text
+ * (`plan`, ≤ 10,000 characters), or no `plan` when T3 Code didn't send it. `fromOrdinal`: a continue run follows only
+ * the turns from its own on (no run there yet: still `running`).
+ */
+export function mapThread(state, { fromOrdinal = null } = {}) {
+  const run = lastRun(state.runs, fromOrdinal);
   if (!run) return { status: "running" };
   switch (run.status) {
     case "preparing": case "queued": case "starting": case "running":
@@ -543,9 +620,10 @@ export function mapThread(state) {
       return [...state.requests.values()].some((q) => q?.status === "pending")
         ? { status: "waiting", detail_code: "input_needed" } : { status: "running" };
     case "completed": {
-      const plan = [...state.plans.values()].some((p) => p?.kind === "proposed_plan" && p.runId === run.id
-        && p.status !== "superseded");
-      return plan ? { status: "waiting", detail_code: "plan_ready" } : { status: "succeeded" };
+      const plan = latestPlan(state, run.id);
+      if (!plan) return { status: "succeeded" };
+      const text = planText(state, plan);
+      return { status: "waiting", detail_code: "plan_ready", ...(text ? { plan: text } : {}) };
     }
     case "failed": return { status: "failed", error_code: "agent_error", detail_code: "t3_run_failed" };
     case "rolled_back": return { status: "failed", error_code: "agent_error", detail_code: "t3_rolled_back" };
@@ -703,10 +781,17 @@ export function createT3Adapter({
 
   // -- events --
 
-  function makeHandle({ runId, threadId, planSince = null, origin = null, environmentId = null }) {
+  /**
+   * `continued`: a continue run's handle, which follows only the turns from `fromOrdinal` on (null until known: the
+   * turn whose user message is `messageId`, else the thread's last). `superseded`: a continue run took over the thread;
+   * `detached`: the runner let go of the run. Either way the follow ends quietly and nothing stops the thread.
+   */
+  function makeHandle({ runId, threadId, planSince = null, origin = null, environmentId = null, continued = false,
+    fromOrdinal = null, messageId = null }) {
     let wake = null;
     const handle = {
       runId, threadId, planSince, origin, environmentId, cancelRequested: false, cancelAt: null,
+      continued, fromOrdinal, messageId, superseded: false, detached: false,
       poke() { const w = wake; wake = null; w?.(); },
       wait(ms) {
         return new Promise((r) => {
@@ -722,14 +807,76 @@ export function createT3Adapter({
     return handle;
   }
 
+  // The handles followed per thread: a continue run's start supersedes the others on its thread (the old waiting run's
+  // follower stops; it posts nothing more and never stops the thread).
+  const onThread = new Map(); // threadId → Set<handle>
+
+  function register(handle) {
+    let set = onThread.get(handle.threadId);
+    if (!set) onThread.set(handle.threadId, set = new Set());
+    // Reattached after a restart: a batch run is older than any continue run on its thread (between two continue
+    // runs, the claim's `ended` list says which one is over).
+    if (handle.continued) supersedeOthers(handle, { all: false });
+    else if ([...set].some((h) => h.continued && !h.abandoned)) supersede(handle);
+    set.add(handle);
+  }
+
+  /** A continue run takes the thread over: the other runs followed on it stop following (`all`: continue runs too). */
+  function supersedeOthers(handle, { all = true } = {}) {
+    for (const other of onThread.get(handle.threadId) ?? []) {
+      if (other !== handle && (all || !other.continued)) supersede(other);
+    }
+  }
+
+  function unregister(handle) {
+    const set = onThread.get(handle.threadId);
+    set?.delete(handle);
+    if (set && !set.size) onThread.delete(handle.threadId);
+  }
+
+  function supersede(handle) {
+    if (handle.superseded) return;
+    handle.superseded = true;
+    handle.abandoned = true;
+    log.event("t3_follow_superseded", { run_id: handle.runId, adapter: KIND });
+  }
+
+  /** A continue handle's first turn, once the thread is read: the one its message started, else the last one. */
+  function resolveFrom(handle, state) {
+    if (!handle.continued || handle.fromOrdinal !== null) return;
+    const mine = handle.messageId ? [...state.runs.values()].find((r) => r?.userMessageId === handle.messageId) : null;
+    const from = mine ?? lastRun(state.runs);
+    if (from) handle.fromOrdinal = ordinalOf(from);
+  }
+
+  async function sendStop(handle, commandId) {
+    try {
+      await withClient((client) => client.request("orchestration.dispatchCommand", {
+        type: "thread.stop", commandId, threadId: handle.threadId, reason: "Cancelled from Tangence",
+      }, { timeoutMs: 15_000 }));
+    } catch (err) {
+      log.event("t3_stop_failed", { run_id: handle.runId, code: typeof err?.code === "string" ? err.code : "error" });
+    }
+  }
+
   async function* follow(handle) {
+    register(handle);
+    try {
+      yield* followThread(handle);
+    } finally {
+      unregister(handle);
+    }
+  }
+
+  async function* followThread(handle) {
     let failures = 0;
     let lastKey = null;
     // After a dropped connection (T3 Code restarting), an ended run may be followed by its continuation: the settle
     // window is longer until the thread is seen working again (review 05 #12).
     let recovering = false;
     while (!handle.abandoned) {
-      const state = { runs: new Map(), plans: new Map(), requests: new Map(), synced: false };
+      const state = { runs: new Map(), plans: new Map(), requests: new Map(), planTexts: new Map(), synced: false };
+      let planHold = null; // a plan without its text yet: until when to wait for it
       let broken = null; // the stream's end: an error, or "ended"
       let changed = false;
       let ref;
@@ -751,18 +898,27 @@ export function createT3Adapter({
           (err) => { broken ??= err; handle.poke(); });
         let settleUntil = null;
         while (!handle.abandoned && !broken) {
+          if (state.synced) resolveFrom(handle, state);
+          const from = { fromOrdinal: handle.fromOrdinal };
           if (handle.cancelRequested && state.synced) {
             // `cancelled` only once T3 Code shows the run stopped (review 05 #12); a run that ended another way
             // first reports how it ended; one still working after the wait is a failed stop.
-            const run = lastRun(state.runs);
-            const ev = mapThread(state);
+            const run = lastRun(state.runs, handle.fromOrdinal);
+            const ev = mapThread(state, from);
             let end = null;
-            if (!run || run.status === "cancelled" || run.status === "interrupted" || ev.detail_code === "plan_ready") {
+            if (!run) {
+              // A continue run's turn may not be there yet (its message on its way): wait for it, and stop it too.
+              if (!handle.continued || now() - handle.cancelAt >= cancelWaitMs) end = { status: "cancelled" };
+              else handle.stopBeforeTurn = true;
+            } else if (run.status === "cancelled" || run.status === "interrupted" || ev.detail_code === "plan_ready") {
               end = { status: "cancelled" };
             } else if (!ACTIVE_RUN.has(run.status) && isFinal(ev)) {
               end = ev;
             } else if (now() - handle.cancelAt >= cancelWaitMs) {
               end = { status: "failed", error_code: "agent_error", detail_code: "t3_stop_failed" };
+            } else if (handle.stopBeforeTurn && !handle.restopped) {
+              handle.restopped = true; // the first stop reached the thread before this turn did
+              sendStop(handle, uuidv5(`${handle.runId}:stop:${run.id}`));
             }
             if (end) {
               sub.cancel();
@@ -776,27 +932,34 @@ export function createT3Adapter({
             yield { status: "failed", error_code: "agent_error", detail_code: "t3_stop_failed" };
             return;
           }
-          if (state.synced && changed) {
+          if (state.synced && (changed || (planHold !== null && now() >= planHold))) {
             changed = false;
             failures = 0;
-            const ev = mapThread(state);
+            const ev = mapThread(state, from);
             if (isFinal(ev)) {
               // A continuation run may follow; wait for a quiet moment (longer just after a reconnect).
               settleUntil ??= now() + (recovering ? restartSettleMs : settleMs);
+              planHold = null;
             } else {
               settleUntil = null;
               recovering = false;
               if (ev.detail_code === "plan_ready") handle.planSince ??= now();
               else handle.planSince = null;
               const key = `${ev.status}|${ev.detail_code ?? ""}`;
-              if (key !== lastKey) {
+              // A plan is reported once (the backend makes its review from the first `waiting`): its text may come
+              // just after the plan itself, so a plan without one waits a moment for it.
+              const holdForText = key !== lastKey && ev.detail_code === "plan_ready" && !ev.plan
+                && (planHold === null || now() < planHold);
+              if (holdForText) planHold ??= now() + settleMs;
+              else if (key !== lastKey) {
                 lastKey = key;
+                planHold = null;
                 yield { ...ev, session_key: `t3:${handle.threadId}`, external: { thread_id: handle.threadId } };
-              }
+              } else planHold = null;
             }
           }
           if (settleUntil !== null && now() >= settleUntil) {
-            const ev = mapThread(state);
+            const ev = mapThread(state, from);
             if (isFinal(ev)) {
               sub.cancel();
               letGo();
@@ -812,7 +975,9 @@ export function createT3Adapter({
             return;
           }
           const cancelLeft = handle.cancelRequested ? Math.max(10, handle.cancelAt + cancelWaitMs - now()) : Infinity;
-          await handle.wait(Math.min(cancelLeft, settleUntil !== null ? Math.max(10, settleUntil - now()) : 60_000));
+          const holdLeft = planHold !== null ? Math.max(10, planHold - now()) : Infinity;
+          await handle.wait(Math.min(cancelLeft, holdLeft,
+            settleUntil !== null ? Math.max(10, settleUntil - now()) : 60_000));
         }
         sub.cancel();
       } catch (err) {
@@ -870,7 +1035,7 @@ export function createT3Adapter({
     },
 
     async start(run, ctx) {
-      if (run.kind === "continue") throw new T3Error("agent_error", "continue"); // T3 plans are approved in T3
+      if (run.kind === "continue") return startContinue(run, ctx);
       const threadId = threadIdFor(run.id);
       // A cancel during these steps ends the start before the thread is launched (`ctx.signal`).
       const signal = ctx.signal;
@@ -925,27 +1090,40 @@ export function createT3Adapter({
       }
     },
 
-    /** The thread id the prompt hands the agent for `check_in`: the connector names the thread it launches. */
+    /**
+     * The thread id the prompt hands the agent for `check_in`: the thread the connector launches, or for a continue
+     * run the thread it resumes.
+     */
     checkInId(run) {
-      return run?.kind === "continue" || typeof run?.id !== "string" ? null : { client: "t3", id: threadIdFor(run.id) };
+      if (run?.kind === "continue") {
+        const id = resumeThread(run);
+        return id ? { client: "t3", id } : null;
+      }
+      return typeof run?.id !== "string" ? null : { client: "t3", id: threadIdFor(run.id) };
     },
 
     events: (handle) => follow(handle),
 
     async cancel(handle) {
-      if (!handle || handle.cancelRequested) return;
+      // A run that no longer owns the thread (a continue run took it over, or the runner let go) never stops it.
+      if (!handle || handle.cancelRequested || handle.superseded || handle.detached) return;
       handle.cancelRequested = true;
       handle.cancelAt = now();
       try {
-        await withClient((client) => client.request("orchestration.dispatchCommand", {
-          type: "thread.stop", commandId: uuidv5(`${handle.runId}:stop`), threadId: handle.threadId,
-          reason: "Cancelled from Tangence",
-        }, { timeoutMs: 15_000 }));
-      } catch (err) {
-        log.event("t3_stop_failed", { run_id: handle.runId, code: typeof err?.code === "string" ? err.code : "error" });
+        await sendStop(handle, uuidv5(`${handle.runId}:stop`));
       } finally {
         handle.poke();
       }
+    },
+
+    /**
+     * The runner lets go of a run that ended on the backend without a cancel (a plan answered in Tangence: a continue
+     * run now works in the same thread). Its follow ends quietly; the thread is never stopped.
+     */
+    detach(handle) {
+      if (!handle || handle.detached) return;
+      handle.detached = true;
+      handle.abandoned = true;
     },
 
     async reattach(record) {
@@ -953,7 +1131,10 @@ export function createT3Adapter({
       if (typeof threadId !== "string" || !OPAQUE.test(threadId)) throw new T3Error("agent_error", "no_thread");
       // When the plan started waiting, as the runner stored it; a record from before plan_since: its last write.
       const since = record.status === "waiting" ? Date.parse(record.plan_since ?? record.updated_at ?? "") : NaN;
-      return makeHandle({ runId: record.run_id, threadId, planSince: Number.isFinite(since) ? since : null });
+      // A continue run follows its own turn on (found again by its message id), else the thread's last one.
+      const continued = record.kind === "continue";
+      return makeHandle({ runId: record.run_id, threadId, planSince: Number.isFinite(since) ? since : null, continued,
+        messageId: continued ? messageIdFor(record.run_id) : null });
     },
 
     finish: () => null, // nothing to read back: a run that can't be followed is reported connector_restarted
@@ -963,6 +1144,103 @@ export function createT3Adapter({
       return t3DoctorLines({ home, env, cfg: cfg(), fetch: fetchFn, exec, now, alive });
     },
   };
+
+  /**
+   * A continue run (the owner answered the plan in Tangence): a new turn in the thread the plan was made in, with the
+   * continue prompt. Approve works the batch (`default` mode, the plan marked implemented when it is still active);
+   * Request changes stays in plan mode. A turn newer than the plan already there (approved in T3 Code meanwhile, or
+   * this run's own after a restart) is followed instead of starting another. The message's commandId is derived from
+   * the run id: a retry replays it.
+   */
+  async function startContinue(run, ctx) {
+    const signal = ctx.signal;
+    try {
+      const threadId = resumeThread(run);
+      if (!threadId) throw new T3Error("agent_error", "resume_missing");
+      throwIfCancelled(signal);
+      return await withClient(async (client, conn) => {
+        const read = () => client.request("orchestration.getThreadProjection", { threadId }, { timeoutMs: 20_000 })
+          .catch((err) => {
+            if (err?.code === "t3_failed") throw new T3Error("agent_error", "t3_thread_missing");
+            throw err;
+          });
+        const projection = await read();
+        throwIfCancelled(signal);
+        const state = stateFromProjection(projection);
+        const plan = latestPlan(state);
+        const planRun = plan ? state.runs.get(plan.runId) ?? null : null;
+        const last = lastRun(state.runs);
+        let fromOrdinal = null;
+        let newer = null;
+        if (planRun) {
+          fromOrdinal = ordinalOf(planRun) + 1;
+          newer = lastRun(state.runs, fromOrdinal);
+        } else if (last && ACTIVE_RUN.has(last.status)) {
+          newer = last; // no plan to place it after: a turn already working is the one to follow
+          fromOrdinal = ordinalOf(last);
+        } else {
+          fromOrdinal = last ? ordinalOf(last) + 1 : null;
+        }
+        const messageId = messageIdFor(run.id);
+        const handle = makeHandle({ runId: run.id, threadId, origin: conn.origin, environmentId: conn.environmentId,
+          continued: true, fromOrdinal: newer ? ordinalOf(newer) : fromOrdinal, messageId });
+        // Before anything is sent: the old waiting run's follower on this thread stops (it posts nothing more and
+        // never stops the thread), and a connector that dies now finds the thread in the run file.
+        supersedeOthers(handle);
+        ctx.onSpawn?.({ external: { thread_id: threadId } });
+        let code = "followed";
+        if (!newer) {
+          const mode = run.target?.plan_mode === true ? "plan" : "default";
+          const commands = [];
+          if (projection.thread?.interactionMode !== mode) {
+            commands.push({ type: "thread.interaction-mode.set", commandId: uuidv5(`${run.id}:t3-mode`), threadId,
+              interactionMode: mode });
+          }
+          commands.push(turnPayload(run, { threadId, messageId, prompt: ctx.prompt,
+            plan: mode === "default" && plan?.status === "active" ? plan : null }));
+          try {
+            await dispatchAll(client, commands);
+            code = "dispatched";
+          } catch (err) {
+            if (err?.code !== "t3_failed") throw err;
+            // Refused (the plan approved in T3 Code meanwhile: it is no longer active): a newer turn is followed.
+            const again = stateFromProjection(await read());
+            const turn = lastRun(again.runs, fromOrdinal ?? 0);
+            if (!turn) throw new T3Error("agent_error", "t3_turn_refused");
+            handle.fromOrdinal = ordinalOf(turn);
+          }
+        }
+        log.event("t3_turn_started", { run_id: run.id, adapter: KIND, code });
+        return {
+          external: { thread_id: threadId },
+          session_key: `t3:${threadId}`,
+          links: threadLinks(conn.origin, conn.environmentId, threadId),
+          resume_command: null,
+          handle,
+          pid: null,
+        };
+      });
+    } catch (err) {
+      if (err?.code === "cancelled") throw err;
+      const code = startCode(err);
+      const detail = typeof err?.detail === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(err.detail) ? err.detail : undefined;
+      log.event("t3_start_failed", { run_id: run.id, adapter: KIND, code, detail_code: detail });
+      throw Object.assign(new Error(code), { code, ...(detail ? { detail_code: detail } : {}) });
+    }
+  }
+
+  /** Dispatches the commands in order; one retry of all of them on a fresh socket (their commandIds replay). */
+  async function dispatchAll(client, commands) {
+    const send = async (c) => {
+      for (const cmd of commands) await c.request("orchestration.dispatchCommand", cmd, { timeoutMs: 30_000 });
+    };
+    try {
+      await send(client);
+    } catch (err) {
+      if (err?.code !== "t3_timeout" && err?.code !== "t3_closed") throw err;
+      await withClient(send);
+    }
+  }
 
   async function ensureProject(conn, projects, run, checkout) {
     const found = pickProject(projects, checkout, { realpath });

@@ -2,6 +2,25 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.3.0 (2026-12-09)
+
+Review a T3 Code plan in Tangence.
+
+- A T3 Code thread in plan mode now sends its plan to Tangence, like Claude Code and Codex: the run's `waiting`
+  event carries the plan's text (up to 10,000 characters), and you review it in Tangence. When T3 Code doesn't
+  send the text, the run still waits, without it.
+- Your answer continues the same thread: the connector sends the continue prompt as a new message in it. Approve
+  takes the thread out of plan mode and marks the plan implemented in T3 Code; the agent calls `start_batch`
+  before any edit and works the batch. Request changes keeps plan mode; the revised plan comes back to Tangence
+  for review. The message is sent once per run: a retry or a restarted connector never sends a second one.
+- You can still approve the plan in T3 Code itself. If you do so before Tangence's answer reaches the thread, the
+  connector follows that turn instead of starting another.
+- When the plan is answered, the connector stops following the old run without stopping the thread, so the new
+  turn isn't cut short. Cancelling the continue run stops the thread's current turn. A connector restarted
+  mid-continue follows the same turn again.
+- The prompt for a T3 Code plan says the plan is reviewed in Tangence or in the session, and a continue run gives
+  the agent the thread's id for `check_in`. `/tangence:work` (`sent.md`) says the same.
+
 ## 2.2.1 (2026-12-09)
 
 Fixes from the first test on a real machine.

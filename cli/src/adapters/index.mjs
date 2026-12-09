@@ -13,6 +13,10 @@
 //   checkInId?(run): {client, id} | null           // optional: the session id the agent will have, when it is fixed
 //                                                  // before the start (`claude_code` session, `t3` thread), for the
 //                                                  // prompt's check-in line; null when it is only known later
+//   detach?(handle): void                          // optional: let go of a run that ended on the backend without a
+//                                                  // cancel (a plan answered: its continue run uses the same session).
+//                                                  // The events end; the agent is never stopped. A handle with
+//                                                  // `detached` or `superseded` set closes its run file quietly.
 // }
 //
 // run      the claimed run (02's shape): {id, kind, project_id, batch_id, task_ids, resume_of, slot_id, note,

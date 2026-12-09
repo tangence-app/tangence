@@ -43,6 +43,11 @@ const SID = "3d9c8f2e-1b4a-4c6d-9e8f-0a1b2c3d4e5f";
 const SESSION_CASES = {
   "batch-session-claude": [batch({ use_subagents: false }), { client: "claude_code", id: SID }],
   "batch-plan-t3-session": [CASES["batch-plan-t3"], { client: "t3", id: SID }],
+  // T3 Code: the continue run is a new message in the thread the plan was made in (2.3.0).
+  "continue-approved-t3": [{ kind: "continue", project_id: P, batch_id: B,
+    target: { adapter: "t3_code", plan_mode: false, use_subagents: false } }, { client: "t3", id: SID }],
+  "continue-changes-t3": [{ kind: "continue", project_id: P, batch_id: B, note: "Split step 2 into two commits.",
+    target: { adapter: "t3_code", plan_mode: true, use_subagents: false } }, { client: "t3", id: SID }],
 };
 
 for (const [name, run] of Object.entries(CASES)) {
@@ -108,8 +113,24 @@ test("plan mode: headless never calls start_batch; work mode does; triage ignore
   assert.match(headless, /final message/);
   assert.ok(!/call `start_batch` with this batch id/.test(headless));
   assert.match(buildPrompt(CASES.batch), /call `start_batch` with this batch id/);
-  assert.match(buildPrompt(CASES["batch-plan-t3"]), /approved in this session, call `start_batch`/);
+  assert.match(buildPrompt(CASES["batch-plan-t3"]), /approved \(in this session, or in Tangence, which then sends you a message here\), call `start_batch`/);
   assert.ok(!buildPrompt(CASES["triage-scoped"]).includes("Plan mode"));
+});
+
+test("T3 Code continue prompts: Approve works the batch with start_batch before any edit; changes revise in plan mode", () => {
+  const t3 = (planMode) => buildPrompt({ kind: "continue", project_id: P, batch_id: B, note: planMode ? "More tests." : null,
+    target: { adapter: "t3_code", plan_mode: planMode, use_subagents: false } });
+  const approve = t3(false);
+  assert.match(approve, /call `start_batch` with this batch id before any edit\./);
+  assert.ok(!approve.includes(LINES.ownCheckout), "T3 Code works in its own worktree");
+  const changes = t3(true);
+  assert.match(changes, /Still plan mode: revise the plan\. Don't call `start_batch` and don't edit files\./);
+  assert.match(changes, /End with the revised plan as your final message/);
+  assert.ok(!/call `start_batch` with this batch id/.test(changes));
+  assert.ok(changes.trimEnd().endsWith(LINES.replyPlan));
+  // The headless adapters keep their wording.
+  const headless = buildPrompt(CASES["continue-approved"]);
+  assert.ok(!headless.includes("before any edit"));
 });
 
 test("the note's fence is longer than any backtick run inside it", () => {

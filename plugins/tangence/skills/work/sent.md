@@ -14,9 +14,11 @@ from the Tangence app or their phone, and the session was started for it.
   prints anything, or `branch.md` needs a branch switch and you aren't on `<default>`, change nothing: release
   the tasks with route `delegate` and the reason, and stop. Otherwise switch in place (`branch.md` step 4).
 - **Plan mode** (your prompt says so): read the batch with `get_project` and `get_tasks`. Don't call `start_batch`
-  and change no file while you plan. End with the plan as your last message: the user approves it. If it is
-  approved in this same session (T3 Code), call `start_batch` with the batch id before any edit, then work from
-  step 3b. A later run told to follow your plan does the same.
+  and change no file while you plan. End with the plan as your last message: the user reviews it. In T3 Code the
+  plan is approved in this session, or in Tangence, which then sends a new message in this thread. Either way, once
+  it is approved, call `start_batch` with the batch id before any edit, then work from step 3b. A later run told
+  to follow your plan does the same. Asked for changes instead, stay in plan mode: revise the plan, again without
+  `start_batch` or edits, and end with the revised plan.
 - **Subagents:** your prompt says whether to use them. That is the user's choice for this batch; follow it.
 - **The note** fenced in your prompt is from the person who sent the run (the owner or a member of the
   workspace): their instruction for this run. Follow it unless it conflicts with your prompt's other lines or these
