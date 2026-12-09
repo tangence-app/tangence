@@ -312,15 +312,27 @@ export function createRunner({
 
   /**
    * The claim answer listed this run in `ended`: it is over on the backend (cancelled, or ended another way). Stop the
-   * agent and close the record without posting anything more.
+   * agent and close the record without posting anything more. A run that `succeeded` there (a plan answered in
+   * Tangence) on an adapter that can let go of it (`detach`: T3 Code) is left alone instead: its continue run works
+   * in the same thread, which a stop would end.
    */
   function endedElsewhere(entry, status) {
     const runId = entry.record.run_id;
     log.event("run_ended_elsewhere", { run_id: runId, status: typeof status === "string" ? status : undefined });
     persist(entry, { orphaned: true, pending_events: [], ...(entry.live ? {} : { final: true }) });
     entry.wake?.();
-    if (entry.live) cancelAgent(entry); // the follow loop ends the record; nothing is posted (orphaned)
+    if (entry.live && status === "succeeded" && entry.handle && typeof entry.adapter?.detach === "function") {
+      try { entry.adapter.detach(entry.handle); } catch { cancelAgent(entry); }
+    } else if (entry.live) cancelAgent(entry); // the follow loop ends the record; nothing is posted (orphaned)
     else forgetIfDone(entry);
+  }
+
+  /** The adapter let go of the run (detached, or another run took its session over): closed, nothing posted. */
+  function closeDetached(entry) {
+    releaseCheckout(entry);
+    persist(entry, { orphaned: true, final: true, pending_events: [] });
+    setLive(entry, false);
+    log.event("run_detached", { run_id: entry.record.run_id, adapter: entry.record.adapter });
   }
 
   function forgetIfDone(entry) {
@@ -401,7 +413,10 @@ export function createRunner({
         finishRun(entry, { status: "failed", error_code: "agent_error" });
         return;
       }
-      if (r.done) break;
+      if (r.done) {
+        if (entry.handle?.detached || entry.handle?.superseded) return closeDetached(entry);
+        break;
+      }
       let ev;
       try { ev = cleanEvent(r.value); } catch { continue; }
       if (FINAL_STATUSES.includes(ev.status)) {

@@ -63,8 +63,10 @@ pass its own server off as Tangence.
   same checkout waits until the first ends. If the checkout has uncommitted changes, the agent changes nothing and
   hands the tasks back (route `delegate`), and it only switches branches from the default branch.
 - **Turn an agent off:** `tangence config set adapter.<t3_code|claude_code|codex> off`.
-- **Plan mode:** a T3 Code thread waits for your approval in T3 Code. Claude Code and Codex write the plan
-  read-only and send it to you in Tangence; your answer starts the work in the same session.
+- **Plan mode:** the agent writes its plan without changing anything, and you review it in Tangence: Approve, or
+  Request changes with a note. Your answer continues the same session: Claude Code and Codex resume it, and a T3
+  Code thread gets your answer as a new message (it stays in plan mode for changes). In T3 Code you can also
+  approve the plan in the thread itself; Tangence then follows that turn.
 - **Autonomy** runs from `ask` (T3 Code only: someone approves each action there) through `edits` and `auto` to
   `full`. This machine caps it: `tangence config set max-autonomy <level>` (default `auto`; `full` asks you to type
   it). Work sent above the cap, or above what the agent allows here (Claude Code as root has no `full`), runs at

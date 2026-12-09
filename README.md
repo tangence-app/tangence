@@ -197,8 +197,8 @@ tangence service install  # keep it running (Linux systemd, macOS launchd); or `
   `tangence config set max-autonomy full`, typed in a terminal.
 - **Each agent needs the Tangence MCP** set up and logged in to the same account (see "Connect your agent"). For
   T3 Code, also run `tangence t3 login` once.
-- **Plan mode:** T3 Code waits for your approval in the thread. Claude Code and Codex plan read-only and send you
-  the plan in Tangence; approving it starts the work in the same session.
+- **Plan mode:** the agent plans read-only and sends you the plan in Tangence; approving it starts the work in the
+  same session (a T3 Code thread gets your answer as a new message, and you can also approve it in the thread).
 
 A session Tangence starts follows the `work` skill's [`sent.md`](plugins/tangence/skills/work/sent.md): no one is
 reading it, so it asks you through Tangence, works only the batch it was sent and stops on a conflict. Everything

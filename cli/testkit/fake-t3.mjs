@@ -2,8 +2,10 @@
 // WebSocket on /ws speaking Effect RPC's JSON frames. One per test; `close()` stops it and every socket.
 //
 //   const t3 = await fakeT3({config, projects});
-//   t3.url · t3.calls (HTTP) · t3.requests (RPC Request frames) · t3.threads (Map id → {projection, launches})
-//   t3.event(threadId, type, payload): updates the projection and pushes {kind: "event"} to subscribers
+//   t3.url · t3.calls (HTTP) · t3.requests (RPC Request frames) · t3.threads (Map id → {projection, launches,
+//   dispatches}) · t3.event(threadId, type, payload): updates the projection and pushes {kind: "event"} to subscribers
+//   (run.*, plan.*, runtime-request.*, turn-item.*). `message.dispatch` starts a run (ordinal + 1, its userMessageId)
+//   and `thread.interaction-mode.set` sets the thread's mode, once per commandId (a retry replays the receipt).
 //   t3.setConfig(config) · t3.dropSockets() · t3.sendRaw(text) · t3.rpc[tag] = (payload, reply) => …
 import http from "node:http";
 import crypto from "node:crypto";
@@ -68,7 +70,7 @@ function decodeFrames(buf) {
 export async function fakeT3({
   environmentId = "env-test-1", protocol = 2, serverVersion = "0.0.30", config = { providers: [t3Provider()] },
   projects = [], token = "t3-session-token", sessionId = "sess-1", sessionExpiresAt = "2027-01-07T10:00:00.000Z",
-  ticketRoute = "/api/auth/websocket-ticket/rpc", runAfterLaunch = true,
+  ticketRoute = "/api/auth/websocket-ticket/rpc", runAfterLaunch = true, runAfterDispatch = true,
 } = {}) {
   const calls = [];
   const requests = [];
@@ -82,7 +84,10 @@ export async function fakeT3({
   let seq = 0;
 
   function thread(id) {
-    if (!threads.has(id)) threads.set(id, { projection: { runs: [], plans: [], runtimeRequests: [] }, subs: new Set(), launches: [] });
+    if (!threads.has(id)) {
+      threads.set(id, { projection: { thread: { id, interactionMode: "default" }, runs: [], plans: [], runtimeRequests: [],
+        turnItems: [] }, subs: new Set(), launches: [], dispatches: [] });
+    }
     return threads.get(id);
   }
 
@@ -94,7 +99,8 @@ export async function fakeT3({
   function event(threadId, type, payload) {
     const t = thread(threadId);
     const list = type.startsWith("run.") ? t.projection.runs : type.startsWith("plan.") ? t.projection.plans
-      : type.startsWith("runtime-request.") ? t.projection.runtimeRequests : null;
+      : type.startsWith("runtime-request.") ? t.projection.runtimeRequests
+        : type.startsWith("turn-item.") ? t.projection.turnItems : null;
     if (list) {
       const i = list.findIndex((x) => x.id === payload.id);
       if (i >= 0) list[i] = { ...list[i], ...payload }; else list.push(payload);
@@ -116,6 +122,7 @@ export async function fakeT3({
       const id = p.threadId ?? crypto.randomUUID();
       const t = thread(id);
       t.launches.push(p);
+      t.projection.thread.interactionMode = p.interactionMode ?? "default";
       const result = { threadId: id, projection: t.projection, resumed: false, sequence: seq };
       receipts.set(p.commandId, result);
       r.exit(result);
@@ -133,7 +140,44 @@ export async function fakeT3({
       r.chunk([{ kind: "snapshot", snapshotSequence: seq, projection: t.projection }]);
       r.chunk([{ kind: "synchronized" }]);
     },
+    "orchestration.getThreadProjection": (p, r) => {
+      if (!threads.has(p.threadId)) {
+        r.fail({ _tag: "Fail", error: { _tag: "OrchestrationV2GetThreadProjectionError", threadId: p.threadId } });
+        return;
+      }
+      r.exit(structuredClone(thread(p.threadId).projection));
+    },
     "orchestration.dispatchCommand": (p, r) => {
+      if (p.type === "message.dispatch" || p.type === "thread.interaction-mode.set") {
+        if (receipts.has(p.commandId)) { r.exit(receipts.get(p.commandId)); return; }
+        if (!threads.has(p.threadId)) {
+          r.fail({ _tag: "Fail", error: { _tag: "OrchestrationDispatchCommandError", message: "thread not found" } });
+          return;
+        }
+        const t = thread(p.threadId);
+        if (p.type === "message.dispatch" && p.sourcePlanRef) {
+          const plan = t.projection.plans.find((x) => x.id === p.sourcePlanRef.planId);
+          if (!plan || plan.status !== "active") {
+            r.fail({ _tag: "Fail", error: { _tag: "OrchestrationDispatchCommandError", message: "Proposed plan is not active." } });
+            return;
+          }
+        }
+        t.dispatches.push(p);
+        const result = { sequence: seq };
+        receipts.set(p.commandId, result);
+        r.exit(result);
+        if (p.type === "thread.interaction-mode.set") {
+          t.projection.thread.interactionMode = p.interactionMode;
+          return;
+        }
+        if (p.sourcePlanRef) setImmediate(() => event(p.threadId, "plan.updated", { id: p.sourcePlanRef.planId, status: "completed" }));
+        if (runAfterDispatch) {
+          const ordinal = Math.max(0, ...t.projection.runs.map((x) => x.ordinal ?? 0)) + 1;
+          setImmediate(() => event(p.threadId, "run.created", { id: `${p.threadId}-run-${ordinal}`, ordinal, status: "running",
+            userMessageId: p.messageId, ...(p.sourcePlanRef ? { sourcePlanRef: p.sourcePlanRef } : {}) }));
+        }
+        return;
+      }
       r.exit({ sequence: seq });
       if (p.type === "thread.stop" && threads.has(p.threadId)) {
         const t = thread(p.threadId);

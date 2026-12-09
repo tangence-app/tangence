@@ -123,11 +123,11 @@ export function buildPrompt(run, { session = null } = {}) {
       parts.push(workOrder(batchId, projectId, !interactive));
     } else if (interactive) {
       parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\`. ${LINES.nobody} The owner `
-        + "will review your plan in this session later.");
+        + "will review your plan later, in Tangence or in this session.");
       reply = LINES.replyPlanInteractive;
       parts.push("Plan mode: plan the batch first. Don't call `start_batch` while planning. Once the plan is "
-        + "approved in this session, call `start_batch` with this batch id before any edit, then follow the "
-        + `Tangence work skill from its step 3. ${LINES.noOther}`);
+        + "approved (in this session, or in Tangence, which then sends you a message here), call `start_batch` with "
+        + `this batch id before any edit, then follow the Tangence work skill from its step 3. ${LINES.noOther}`);
       parts.push(readOrder(batchId, projectId));
     } else {
       parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\` to plan. ${LINES.nobody}`);
@@ -140,16 +140,20 @@ export function buildPrompt(run, { session = null } = {}) {
   } else if (kind === "continue") {
     const batchId = id(run.batch_id, "batch_id");
     if (!planMode) {
+      // T3 Code: the plan was made in this thread, out of plan mode now; `start_batch` comes before any edit.
       parts.push(`The owner approved your plan in Tangence. Follow your plan: work batch \`${batchId}\` in project `
-        + `\`${projectId}\` with the Tangence work skill from its step 3: call \`start_batch\` with this batch id. `
-        + `${LINES.noOther} ${LINES.nobody}`);
+        + `\`${projectId}\` with the Tangence work skill from its step 3: call \`start_batch\` with this batch id`
+        + `${interactive ? " before any edit" : ""}. ${LINES.noOther} ${LINES.nobody}`);
       parts.push(workOrder(batchId, projectId, !interactive));
     } else {
       parts.push(`The person who sent this batch asked for changes to your plan for batch \`${batchId}\` in project `
         + `\`${projectId}\`; their note follows. ${LINES.nobody}`);
       reply = LINES.replyPlan;
-      parts.push("Still plan mode: revise the plan. Don't call `start_batch`, don't edit files, and end with the "
-        + "revised plan as your final message.");
+      parts.push(interactive
+        ? "Still plan mode: revise the plan. Don't call `start_batch` and don't edit files. End with the revised "
+          + "plan as your final message: the owner reviews it again, in Tangence or in this session."
+        : "Still plan mode: revise the plan. Don't call `start_batch`, don't edit files, and end with the "
+          + "revised plan as your final message.");
     }
   } else if (kind === "triage") {
     reply = LINES.replyTriage;
