@@ -2,6 +2,16 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.3.1 (2026-12-09)
+
+A plan approved in Tangence starts its next turn right away.
+
+- When you approve a plan in Tangence while the machine is running as many agents as its `max_runs`, the turn that
+  works the plan now starts at once. Before, the connector only claimed it at its next regular claim, up to 5
+  minutes later. The connector now claims again a second after a run stops taking a place on the machine (it
+  finished, the connector let go of it, or it ended in Tangence), so the queued work starts as soon as there is
+  room.
+
 ## 2.3.0 (2026-12-09)
 
 Review a T3 Code plan in Tangence.
