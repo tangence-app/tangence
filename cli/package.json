@@ -1,6 +1,6 @@
 {
   "name": "tangence",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "description": "Connect this computer to Tangence so you can send batches and triage to your coding agents from your phone.",
   "type": "module",
   "bin": {
