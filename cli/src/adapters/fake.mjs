@@ -9,7 +9,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createProcessRuns } from "./process.mjs";
-import { uuidv5 } from "./index.mjs";
+import { throwIfCancelled, uuidv5 } from "./index.mjs";
 
 export const FAKE_AGENT_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-agent.mjs");
 
@@ -52,12 +52,13 @@ export function mapFakeLine(obj) {
  * @param {string} [o.kind]  "fake" by default; a lane may register it under a real kind (e.g. "claude_code")
  * @param {object|((run) => object)} [o.script]  the fake agent's script, or a function of the run
  * @param {object} [o.probe]  overrides DEFAULT_PROBE fields
+ * @param {(run, ctx) => Promise<void>} [o.prepare]  awaited before the spawn, like a real adapter's reads (tests)
  * @param {string} [o.node]  the node binary (process.execPath)
  * @param {number} [o.pollMs] @param {number} [o.graceMs] @param {Function} [o.spawn] @param {object} [o.log]
  */
 export function createFakeAdapter({
   kind = "fake", script = DEFAULT_SCRIPT, probe = {}, node = process.execPath, agentPath = FAKE_AGENT_PATH,
-  pollMs = 50, graceMs = 10_000, spawn, log,
+  pollMs = 50, graceMs = 10_000, spawn, log, prepare = null,
 } = {}) {
   const runs = createProcessRuns({ mapLine: mapFakeLine, pollMs, graceMs, log });
   const listeners = new Set();
@@ -69,6 +70,11 @@ export function createFakeAdapter({
       return { kind, ...DEFAULT_PROBE, ...probe };
     },
     async start(run, ctx) {
+      throwIfCancelled(ctx.signal);
+      if (prepare) {
+        await prepare(run, ctx);
+        throwIfCancelled(ctx.signal);
+      }
       const s = typeof script === "function" ? script(run) : script;
       const sessionId = sessionFor(run.id);
       const handle = await runs.launch({

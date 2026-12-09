@@ -10,6 +10,9 @@
 // (`adapter_unavailable`), the model is in its catalog (`model_unavailable`), the autonomy is lowered to
 // `max_autonomy` (`detail_code: autonomy_lowered`); then the prompt, `adapter.start`, `starting` with the external
 // ids it returned, and `running` / `waiting` / the end as the adapter reports them.
+// A `run.cancel` before the agent exists never starts it: every await on the way (the checkout, the probe, the
+// adapter's own reads, which watch `ctx.signal`) is followed by a check, and the run ends `cancelled` with nothing
+// else posted. Once the agent exists, `starting` is queued before the cancel's `cancelled`.
 import fs from "node:fs";
 import { loadConnector, capAutonomy } from "./config.mjs";
 import { buildPrompt, INTERACTIVE_PLAN_ADAPTERS } from "./prompt.mjs";
@@ -24,7 +27,7 @@ export const PROBE_TIMEOUT_MS = 15_000;
 /** Codes an adapter may throw from `start()` that the runner reports as they are (plan R20). */
 export const START_ERROR_CODES = Object.freeze([
   "repo_missing", "adapter_unavailable", "model_unavailable", "tangence_mcp_missing", "t3_not_running", "t3_auth",
-  "t3_protocol", "agent_exit", "agent_error", "read_only",
+  "t3_protocol", "agent_exit", "agent_error", "read_only", "sandbox_unavailable",
 ]);
 const WAIT_REASONS = ["plan_ready", "input_needed"];
 const LINK_SCHEMES = ["https:", "http:", "t3code:"];
@@ -292,9 +295,13 @@ export function createRunner({
     }
   }
 
-  /** Asks the adapter to stop the agent (once a handle exists; before that, the launch checks `cancelRequested`). */
+  /**
+   * Asks the adapter to stop the agent (once a handle exists; before that, the launch checks `cancelRequested` and the
+   * adapter's start its `signal`).
+   */
   function cancelAgent(entry) {
     entry.cancelRequested = true;
+    entry.abort?.abort(); // an adapter still starting stops before its spawn
     entry.wake?.(); // a run held for its checkout ends now
     if (!entry.handle || !entry.adapter || entry.record.final) return Promise.resolve();
     const runId = entry.record.run_id;
@@ -460,6 +467,13 @@ export function createRunner({
   async function startRun(entry, run) {
     const runId = run.id;
     const fail = (code, detail) => finishRun(entry, { status: "failed", error_code: code, ...(detail ? { detail_code: detail } : {}) });
+    // After each await before the spawn: a cancel that came meanwhile ends the run here, with nothing started.
+    const cancelledBeforeSpawn = (step) => {
+      if (!entry.cancelRequested) return false;
+      log.event("run_cancelled_before_spawn", { run_id: runId, code: step });
+      finishRun(entry, { status: "cancelled" });
+      return true;
+    };
     const kind0 = run.target.adapter;
     if (exclusiveAdapters.includes(kind0)) {
       const slot0 = loadConnector(home).slots?.[run.slot_id];
@@ -479,6 +493,7 @@ export function createRunner({
     let probe = probes().get(kind);
     if (!probe) {
       try { probe = await withTimeout(Promise.resolve(adapter.probe({ cfg })), probeTimeoutMs, clock); } catch { probe = null; }
+      if (cancelledBeforeSpawn("probe")) return;
     }
     if (!probe?.available) return fail("adapter_unavailable");
     if (!modelAvailable(probe, run.target)) return fail("model_unavailable");
@@ -509,9 +524,13 @@ export function createRunner({
         log.event("run_autonomy_lowered", { run_id: runId, code: offered.level });
       }
     }
-    if (entry.cancelRequested) return finishRun(entry, { status: "cancelled" });
+    if (cancelledBeforeSpawn("launch")) return;
+    // The session id the agent will have, when the adapter fixes it before the start: the prompt hands it over for
+    // `check_in` (a run at `ask` or `edits` has no shell to look it up).
+    let session = null;
+    try { session = typeof adapter.checkInId === "function" ? adapter.checkInId(run) : null; } catch { session = null; }
     let prompt;
-    try { prompt = buildPrompt(run); } catch { return fail("agent_error", "bad_run"); }
+    try { prompt = buildPrompt(run, { session }); } catch { return fail("agent_error", "bad_run"); }
     if (stopped) return; // the record stays "claimed": the next connector reports connector_restarted
     persist(entry, { status: "starting" });
     // The adapter calls this as soon as the agent exists, before `start` resolves: a connector that dies in between
@@ -531,8 +550,19 @@ export function createRunner({
     let started;
     try {
       started = await adapter.start(run, { checkout: slot.path, prompt, outPath: store.outPath(runId), env, log,
-        runsDir: store.dir, onSpawn });
+        runsDir: store.dir, onSpawn, signal: entry.abort.signal });
     } catch (err) {
+      // Cancelled while the adapter was starting: whatever it threw (its `cancelled`, or a read the cancel cut short),
+      // nothing was spawned, and the run is cancelled, not failed.
+      if (err?.code === "cancelled" || entry.cancelRequested) {
+        if (!entry.cancelRequested) {
+          // An adapter's own `cancelled` without a cancel here can't happen; report it as the error it is.
+          log.event("run_start_failed", { run_id: runId, adapter: kind, code: "agent_error" });
+          return fail("agent_error");
+        }
+        cancelledBeforeSpawn("adapter_start");
+        return;
+      }
       const code = START_ERROR_CODES.includes(err?.code) ? err.code
         : err?.code === "spawn_failed" ? "adapter_unavailable" : "agent_error";
       const detail = typeof err?.detail_code === "string" && CODE_RE.test(err.detail_code) ? err.detail_code : undefined;
@@ -585,7 +615,7 @@ export function createRunner({
     const run = normalizeRun(claimed);
     const adapter = typeof run.target.adapter === "string" ? run.target.adapter : null;
     const entry = { record: null, handle: null, adapter: null, live: true, cancelRequested: false, posting: null,
-      task: null, lastProgress: null };
+      task: null, lastProgress: null, abort: new AbortController() };
     entry.record = store.create({
       run_id: run.id, adapter, kind: typeof run.kind === "string" ? run.kind : null,
       slot_id: typeof run.slot_id === "string" ? run.slot_id : null,

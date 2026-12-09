@@ -1,10 +1,15 @@
 // The Codex adapter (plan R14): a headless `codex exec --json` session per run, its JSONL events in runs/<id>.out
 // and its last message in runs/<id>.last (`-o`, the plan in plan mode). Never a shell; the prompt on stdin (`-`),
 // then stdin closed (an open stdin hangs `exec`).
+//
+// Codex's sandbox must start: on Linux it is bubblewrap, which needs user namespaces (Ubuntu 24.04's
+// `kernel.apparmor_restrict_unprivileged_userns=1` denies them). Without it every shell command fails inside the run,
+// and the agent still ends "succeeded". So a run in a sandbox first checks `codex sandbox -- true` and fails at once
+// with `sandbox_unavailable` instead; `tangence doctor` runs the same check and names the fix.
 import fs from "node:fs";
 import path from "node:path";
 import { createProcessRuns, defaultFinal } from "./process.mjs";
-import { unavailableProbe } from "./index.mjs";
+import { throwIfCancelled, unavailableProbe } from "./index.mjs";
 import { CODEX_CATALOG, codexCatalogFromCache, pickModel, providerFrom } from "./catalog.mjs";
 import {
   capture, distinctNames, findBin, isTangenceMcpUrl, parseVersion, siblingPath, sleep, TRUSTED_NAME_RE,
@@ -23,6 +28,12 @@ export const SUBAGENT_FEATURES = Object.freeze(["multi_agent", "multi_agent_v2"]
 const BIN_FALLBACKS = [".local/bin/codex", ".npm-global/bin/codex"];
 const LAST_MAX_BYTES = 256 * 1024;
 const MODELS_CACHE_FILE = "models_cache.json";
+/** `codex sandbox -- true` takes ~0.1 s; a run's start (within the 90 s lease) and the doctor wait this long at most. */
+export const SANDBOX_PROBE_TIMEOUT_MS = 10_000;
+/** Codex's native binary per platform (its npm package's `bin/codex.js` shim starts it). */
+const NATIVE_TRIPLES = Object.freeze({
+  "linux-x64": "x86_64-unknown-linux-musl", "linux-arm64": "aarch64-unknown-linux-musl",
+});
 const MODELS_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 
 function startError(code, detail = null) {
@@ -165,6 +176,102 @@ export function runMode(run) {
   return run?.target?.plan_mode === true ? "plan" : "work";
 }
 
+/** The `-s` a run gets: work mode by its autonomy (SANDBOXES), triage and plan `read-only`. */
+export function runSandbox(run) {
+  return runMode(run) === "work" ? SANDBOXES[run?.target?.autonomy] ?? SANDBOXES.ask : "read-only";
+}
+
+/**
+ * `codex sandbox -- true` → `{ok: true}`; `{ok: false, detail}` when the sandbox can't start a command (`detail`:
+ * `userns_denied` when bubblewrap was refused a user namespace, else null; `stderr`: its first line, for the
+ * doctor only, never logged or sent); `{ok: null, reason}` when it can't tell (`no_answer`: it didn't start or
+ * timed out; `unsupported`: a codex without the `sandbox` command). Not on Windows (`unsupported`).
+ */
+export async function probeSandbox(codex, { exec = capture, env = process.env, cwd, timeoutMs = SANDBOX_PROBE_TIMEOUT_MS,
+  signal, platform = process.platform } = {}) {
+  if (platform === "win32") return { ok: null, reason: "unsupported" };
+  const res = await exec(codex, ["sandbox", "--", "true"], { env, cwd, timeoutMs, signal });
+  if (res.code === 0) return { ok: true };
+  const stderr = String(res.stderr ?? "");
+  if (res.code === null || res.timedOut) return { ok: null, reason: "no_answer" };
+  // clap's usage error (exit 2): this codex has no `sandbox -- <command>`. Not a broken sandbox.
+  if (res.code === 2 && /\b(usage:|unexpected argument|unrecognized subcommand)/i.test(stderr)) {
+    return { ok: null, reason: "unsupported" };
+  }
+  const userns = /\bbwrap\b|user namespace|uid map|RTM_NEWADDR|unshare/i.test(stderr);
+  const first = stderr.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+  return { ok: false, detail: userns ? "userns_denied" : null, stderr: first.slice(0, 300) };
+}
+
+/**
+ * The native Codex binary that `bin` starts (an AppArmor profile must name it, not the `codex.js` shim on PATH):
+ * `bin`'s real path when it isn't a script, else the platform package's `vendor/<triple>/bin/codex` next to the
+ * `@openai/codex` package (nested or hoisted). Null when it can't be found.
+ */
+export function codexNativeBin(bin, { platform = process.platform, arch = process.arch, realpath = fs.realpathSync,
+  exists = fs.existsSync } = {}) {
+  let real;
+  try { real = realpath(bin); } catch { return null; }
+  if (!/\.(c|m)?js$/i.test(real)) return real;
+  const triple = NATIVE_TRIPLES[`${platform}-${arch}`];
+  if (!triple) return null;
+  const root = path.dirname(path.dirname(real)); // …/@openai/codex
+  const pkg = `codex-${platform}-${arch}`;
+  for (const dir of [path.join(root, "node_modules", "@openai", pkg), path.join(path.dirname(root), pkg), root]) {
+    const file = path.join(dir, "vendor", triple, "bin", "codex");
+    if (exists(file)) {
+      try { return realpath(file); } catch { return file; }
+    }
+  }
+  return null;
+}
+
+/** The AppArmor profile that lets `nativeBin` make user namespaces (the pattern of Ubuntu's `/etc/apparmor.d/code`). */
+export function apparmorProfile(nativeBin) {
+  return [
+    "abi <abi/4.0>,",
+    "include <tunables/global>",
+    "",
+    `profile codex "${nativeBin}" flags=(unconfined) {`,
+    "  userns,",
+    "  include if exists <local/codex>",
+    "}",
+  ];
+}
+
+/** True when Ubuntu's AppArmor restriction on unprivileged user namespaces is on (Linux; false when unreadable). */
+export function usernsRestricted({ readFile = fs.readFileSync } = {}) {
+  try { return String(readFile("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "utf8")).trim() === "1"; } catch {
+    return false;
+  }
+}
+
+/**
+ * The doctor's sandbox lines (`[{level, text, more?}]`) for the result of `probeSandbox`. Text for the owner's
+ * terminal only: it may hold paths.
+ */
+export function sandboxDoctorLines(result, { nativeBin = null, restricted = false } = {}) {
+  if (result?.ok === true) return [{ level: "ok", text: "codex: its sandbox starts commands (codex sandbox -- true)" }];
+  if (result?.ok !== false) {
+    return [{ level: "info", text: result?.reason === "unsupported"
+      ? "codex: sandbox not checked (this codex has no `codex sandbox -- <command>`)."
+      : "codex: sandbox not checked (`codex sandbox -- true` didn't answer)." }];
+  }
+  const more = [];
+  if (result.stderr) more.push(`It said: ${result.stderr}`);
+  if (result.detail === "userns_denied" || restricted) {
+    more.push("The kernel denies it user namespaces (Ubuntu: kernel.apparmor_restrict_unprivileged_userns=1).",
+      "Allow them for Codex with this AppArmor profile, saved as /etc/apparmor.d/codex:", "",
+      ...apparmorProfile(nativeBin ?? "<the native codex binary>").map((l) => `  ${l}`), "",
+      "then: sudo apparmor_parser -r /etc/apparmor.d/codex");
+    if (!nativeBin) more.push("(The native binary is the `codex` file under @openai/codex-linux-<arch>/vendor/.)");
+  } else {
+    more.push("See Troubleshooting in the tangence README (npm: tangence).");
+  }
+  return [{ level: "warn", text: "codex: its sandbox can't start a command here (`codex sandbox -- true` failed), "
+    + "so Codex runs fail with sandbox_unavailable.", more }];
+}
+
 /**
  * The argv for a run (R14), pure. `features`: names `codex features list` showed (subagents off disables those of
  * SUBAGENT_FEATURES it has). `servers`: the Tangence servers `trustedServers` kept. Under
@@ -184,8 +291,7 @@ export function codexArgv(run, { checkout, lastPath, features = new Set(), serve
   const subagents = target.use_subagents === true;
   let effort = picked.reasoning;
   if (!subagents && effort === "ultra") effort = picked.levels.includes("max") ? "max" : "xhigh"; // R10
-  const mode = runMode(run);
-  const sandbox = mode === "work" ? SANDBOXES[target.autonomy] ?? SANDBOXES.ask : "read-only";
+  const sandbox = runSandbox(run);
   const argv = [
     "exec", "--json", "-C", checkout, "-m", picked.model,
     "-c", `model_reasoning_effort="${effort}"`, "-c", 'approval_policy="never"',
@@ -284,28 +390,31 @@ export function createCodexAdapter({
   let tangence = null; // Tangence server names from the probe's `codex mcp list --json` (home), null when unknown
   let homeList = null; // that listing's servers: the stdio bridges a start may trust
   let catalog = null; // the probe's catalog (the account's cached list, else static), null before a probe
+  let sandboxOk = false; // `codex sandbox -- true` passed in this process (a failure is probed again next run)
   const resolveBin = () => bin ?? findBin("codex", { env, fallbacks: BIN_FALLBACKS });
   const userHome = env.HOME ?? env.USERPROFILE;
   const cwd = typeof userHome === "string" && path.isAbsolute(userHome) ? userHome : undefined;
 
   /** `codex mcp list --json` from `dir` (a project's `.codex/config.toml` counts there) → servers, or null. */
-  async function readServers(codex, dir) {
-    const res = await exec(codex, ["mcp", "list", "--json"], { env, cwd: dir, timeoutMs: 4_000 });
+  async function readServers(codex, dir, signal) {
+    const res = await exec(codex, ["mcp", "list", "--json"], { env, cwd: dir, timeoutMs: 4_000, signal });
     return res.code === 0 ? parseMcpServers(res.stdout) : null;
   }
 
-  async function readFeatures(codex) {
-    const res = await exec(codex, ["features", "list"], { env, cwd, timeoutMs: 4_000 });
+  async function readFeatures(codex, signal) {
+    const res = await exec(codex, ["features", "list"], { env, cwd, timeoutMs: 4_000, signal });
     if (res.code !== 0) return null;
     const map = parseFeatures(res.stdout);
     features = new Set([...map].filter(([, f]) => f.stage !== "removed").map(([name]) => name));
     return features;
   }
 
-  /** Waits for `thread.started` in the output (or the process's end) without consuming it for `events`. */
-  async function waitThreadId(handle) {
+  /**
+   * Waits for `thread.started` in the output (or the process's end, or a cancel) without consuming it for `events`.
+   */
+  async function waitThreadId(handle, signal) {
     const deadline = Date.now() + threadWaitMs;
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !signal?.aborted) {
       const head = readHead(handle.outPath);
       for (const line of head.split("\n")) {
         if (!line.includes("thread.started")) continue;
@@ -357,11 +466,16 @@ export function createCodexAdapter({
     async start(run, ctx) {
       const codex = resolveBin();
       if (!codex) throw startError("adapter_unavailable");
+      // A cancel during these reads ends the start before the spawn (`ctx.signal`).
+      const signal = ctx.signal;
+      throwIfCancelled(signal);
       // Listed from the checkout, where the repo's own config shows up too: only what `trustedServers` keeps gets
       // the approval override. Not listed (an older codex, an error): nothing is approved; with the probe's home
       // listing showing no Tangence server at all, the run is refused as before.
-      const here = await readServers(codex, ctx.checkout);
-      const homeKnown = homeList ?? (cwd ? await readServers(codex, cwd) : null);
+      const here = await readServers(codex, ctx.checkout, signal);
+      throwIfCancelled(signal);
+      const homeKnown = homeList ?? (cwd ? await readServers(codex, cwd, signal) : null);
+      throwIfCancelled(signal);
       const servers = trustedServers(here, homeKnown);
       if (here && servers.length === 0) throw startError("tangence_mcp_missing");
       if (!here && Array.isArray(tangence) && tangence.length === 0) throw startError("tangence_mcp_missing");
@@ -370,15 +484,30 @@ export function createCodexAdapter({
         // ("Unknown feature flag", codex-rs cli/src/main.rs `validate_feature`), so the list decides what to pass.
         // Not read yet (the probe failed): read it now, once more on failure, and refuse the run when it still
         // can't be read rather than start it with subagents possibly on.
-        if (features === null) await readFeatures(codex);
-        if (features === null) await readFeatures(codex);
+        if (features === null) await readFeatures(codex, signal);
+        throwIfCancelled(signal);
+        if (features === null) await readFeatures(codex, signal);
+        throwIfCancelled(signal);
         if (features === null) throw startError("agent_error", "features_unknown");
       }
       const lastPath = siblingPath(ctx.outPath, "last");
       const continuing = run.kind === "continue";
       const argv = codexArgv(run, { checkout: ctx.checkout, lastPath, features: features ?? new Set(),
         servers, catalog: catalog ?? CODEX_CATALOG });
+      if (runSandbox(run) !== "danger-full-access" && !sandboxOk) {
+        // A sandbox that can't start fails every command the agent runs, and the run would still "succeed".
+        const sandbox = await probeSandbox(codex, { exec, env, cwd, signal });
+        throwIfCancelled(signal);
+        if (sandbox.ok === true) sandboxOk = true;
+        else if (sandbox.ok === false) {
+          log.event("codex_sandbox_failed", { run_id: run.id, adapter: KIND, detail_code: sandbox.detail ?? undefined });
+          throw startError("sandbox_unavailable", sandbox.detail);
+        } else {
+          log.event("codex_sandbox_unknown", { run_id: run.id, adapter: KIND, reason: sandbox.reason });
+        }
+      }
       try { fs.writeFileSync(lastPath, "", { mode: 0o600 }); } catch { /* codex creates it */ }
+      throwIfCancelled(signal);
       const handle = await runs.launch({
         runId: run.id, bin: codex, argv, cwd: ctx.checkout, input: ctx.prompt, outPath: ctx.outPath,
         env: ctx.env ?? env, spawn,
@@ -387,7 +516,7 @@ export function createCodexAdapter({
       prepare(handle, { planMode: runMode(run) === "plan", lastPath, threadId: resumed });
       ctx.onSpawn?.({ pid: handle.pid, ...(resumed ? { external: { thread_id: resumed } } : {}) });
       // The thread id comes in the first event: wait for it (bounded) so `starting` carries it for a later resume.
-      const threadId = resumed ?? await waitThreadId(handle);
+      const threadId = resumed ?? await waitThreadId(handle, signal);
       if (threadId && !resumed) ctx.onSpawn?.({ pid: handle.pid, external: { thread_id: threadId } });
       return {
         external: threadId ? { thread_id: threadId } : {},
@@ -399,6 +528,15 @@ export function createCodexAdapter({
       };
     },
 
+    /**
+     * The thread id the prompt hands the agent for `check_in`: only a `continue` run's (the thread it resumes). A new
+     * thread's id comes in Codex's first event, after the prompt.
+     */
+    checkInId(run) {
+      const id = run?.kind === "continue" ? resumeThreadId(run) : null;
+      return id ? { client: KIND, id } : null;
+    },
+
     events: (handle) => runs.events(handle),
     cancel: (handle) => runs.cancel(handle),
 
@@ -407,6 +545,18 @@ export function createCodexAdapter({
       return prepare(handle, {
         planMode: record.plan_headless === true, lastPath: siblingPath(ctx.outPath, "last"),
         threadId: record.external?.thread_id ?? null,
+      });
+    },
+
+    /** `tangence doctor`'s extra Codex lines, after its version: whether the sandbox starts a command. */
+    async doctorChecks() {
+      const codex = resolveBin();
+      if (!codex) return [];
+      const result = await probeSandbox(codex, { exec, env, cwd });
+      if (result.ok === true) sandboxOk = true;
+      const linux = process.platform === "linux";
+      return sandboxDoctorLines(result, {
+        nativeBin: linux ? codexNativeBin(codex) : null, restricted: linux && usernsRestricted(),
       });
     },
 
