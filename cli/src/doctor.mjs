@@ -152,6 +152,14 @@ export async function runDoctor({
   }
 
   // 5. Adapters
+  // Adapter text can carry what a server or a command sent (a version, an origin, an id): no control characters
+  // reach the terminal (security review 05 #2).
+  const adapterLines = (lines) => {
+    for (const l of Array.isArray(lines) ? lines : []) {
+      line(MARK[l?.level] ? l.level : "info", terminalSafe(l?.text, 400),
+        ...(Array.isArray(l?.more) ? l.more.map((m) => terminalSafe(m, 400)) : []));
+    }
+  };
   const probes = await probeAdapters({ registry, cfg, timeoutMs: probeTimeoutMs });
   if (!probes.length) line("info", "No agent adapters in this version of tangence.");
   const byKind = new Map(registry.list().map((a) => [a.kind, a]));
@@ -165,12 +173,7 @@ export async function runDoctor({
       // An adapter with its own checks (T3 Code: server, protocol, session) prints them instead.
       let lines = [];
       try { lines = await own({ cfg }); } catch { lines = [{ level: "warn", text: `${p.kind}: its checks failed to run.` }]; }
-      // Adapter text can carry what a server sent (a version, an origin, an id): no control characters reach the
-      // terminal (security review 05 #2).
-      for (const l of Array.isArray(lines) ? lines : []) {
-        line(MARK[l?.level] ? l.level : "info", terminalSafe(l?.text, 400),
-          ...(Array.isArray(l?.more) ? l.more.map((m) => terminalSafe(m, 400)) : []));
-      }
+      adapterLines(lines);
       if (p.available) {
         const n = Array.isArray(p.providers) ? p.providers.length : 0;
         line(n ? "ok" : "warn", `${p.kind}: ${n} provider${n === 1 ? "" : "s"} ready`
@@ -187,9 +190,16 @@ export async function runDoctor({
       const setup = typeof raw?.setup_command === "string" ? raw.setup_command : MCP_SETUP[p.kind];
       line("warn", `${p.kind} ${terminalSafe(p.version ?? "", 64)}`.trimEnd() + ": the Tangence MCP isn't set up for it.",
         ...(setup ? [`Add it: ${terminalSafe(setup, 400)}`] : []));
-      continue;
+    } else {
+      line("ok", `${p.kind} ${terminalSafe(p.version ?? "", 64)}`.trimEnd());
     }
-    line("ok", `${p.kind} ${terminalSafe(p.version ?? "", 64)}`.trimEnd());
+    // An adapter's own checks after its version (Codex: whether its sandbox starts a command).
+    const checks = byKind.get(p.kind)?.doctorChecks;
+    if (typeof checks === "function") {
+      let lines = [];
+      try { lines = await checks({ cfg }); } catch { lines = [{ level: "warn", text: `${p.kind}: its checks failed to run.` }]; }
+      adapterLines(lines);
+    }
   }
   for (const kind of ADAPTER_KINDS) {
     if (!byKind.has(kind)) line("info", `${kind}: not supported by this version yet.`);

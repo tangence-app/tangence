@@ -6,7 +6,7 @@
 // `tangence_mcp_missing`.
 import path from "node:path";
 import { createProcessRuns, defaultFinal } from "./process.mjs";
-import { unavailableProbe, uuidv5 } from "./index.mjs";
+import { throwIfCancelled, unavailableProbe, uuidv5 } from "./index.mjs";
 import { CLAUDE_CODE_CATALOG, HEADLESS_AUTONOMY, pickModel, providerFrom } from "./catalog.mjs";
 import {
   capture, distinctNames, findBin, isTangenceMcpUrl, parseVersion, asCode, strictMcpRequested, TRUSTED_NAME_RE,
@@ -213,6 +213,14 @@ export function resumeSessionId(run) {
   return UUID_RE.test(id) ? id : null;
 }
 
+/**
+ * The session a run's agent gets, fixed before the start: `--session-id uuidv5(run_id)` for a first run, the resumed
+ * session for a `continue` run (null when it names none).
+ */
+export function sessionIdFor(run) {
+  return run?.kind === "continue" ? resumeSessionId(run) : uuidv5(run.id);
+}
+
 /** How a run works: `triage` (read-only), `plan` (headless plan mode, R9) or `work`. */
 export function runMode(run) {
   if (run?.kind === "triage") return "triage";
@@ -338,22 +346,22 @@ export function createClaudeAdapter({
    * added in local or project scope for that checkout, and the repo's `.mcp.json`; the probe runs it from the home
    * folder (the owner's config).
    */
-  async function readList(claude, dir) {
-    const res = await exec(claude, ["mcp", "list"], { env, cwd: dir, timeoutMs: 11_000 });
+  async function readList(claude, dir, signal) {
+    const res = await exec(claude, ["mcp", "list"], { env, cwd: dir, timeoutMs: 11_000, signal });
     return res.code === 0 ? parseMcpList(res.stdout) : null;
   }
 
   /** The read-only plugin and marketplace listings, from the checkout → `officialPlugin`. */
-  async function readOfficialPlugin(claude, dir) {
+  async function readOfficialPlugin(claude, dir, signal) {
     const [plugins, markets] = await Promise.all([
-      exec(claude, ["plugin", "list", "--json"], { env, cwd: dir, timeoutMs: 11_000 }),
-      exec(claude, ["plugin", "marketplace", "list", "--json"], { env, cwd: dir, timeoutMs: 11_000 }),
+      exec(claude, ["plugin", "list", "--json"], { env, cwd: dir, timeoutMs: 11_000, signal }),
+      exec(claude, ["plugin", "marketplace", "list", "--json"], { env, cwd: dir, timeoutMs: 11_000, signal }),
     ]);
     return plugins.code === 0 && markets.code === 0 && officialPlugin(plugins.stdout, markets.stdout);
   }
 
-  async function readGet(claude, name, dir) {
-    const res = await exec(claude, ["mcp", "get", name], { env, cwd: dir, timeoutMs: 11_000 });
+  async function readGet(claude, name, dir, signal) {
+    const res = await exec(claude, ["mcp", "get", name], { env, cwd: dir, timeoutMs: 11_000, signal });
     return res.code === 0 ? parseMcpGet(res.stdout) : null;
   }
 
@@ -394,17 +402,24 @@ export function createClaudeAdapter({
       if (!claude) throw startError("adapter_unavailable");
       // Listed from the checkout, where the repo's own `.mcp.json` shows up too: only what `trustedServers` keeps
       // goes on the allow list. Not listed (an error, a timeout): nothing can be trusted, so the run is refused.
-      const here = await readList(claude, ctx.checkout);
+      // A cancel during these reads (they take seconds) ends the start before the spawn (`ctx.signal`).
+      const signal = ctx.signal;
+      throwIfCancelled(signal);
+      const here = await readList(claude, ctx.checkout, signal);
+      throwIfCancelled(signal);
       if (!here) throw startError("agent_error", "mcp_list_failed");
-      const homeKnown = homeList ?? (cwd ? await readList(claude, cwd) : null);
+      const homeKnown = homeList ?? (cwd ? await readList(claude, cwd, signal) : null);
+      throwIfCancelled(signal);
       const wanted = mcpCandidates(here, homeKnown);
-      const details = new Map(await Promise.all(wanted.map(async (n) => [n, await readGet(claude, n, ctx.checkout)])));
-      const plugin = wanted.includes(OFFICIAL_PLUGIN.server) && await readOfficialPlugin(claude, ctx.checkout);
+      const details = new Map(await Promise.all(wanted.map(async (n) => [n, await readGet(claude, n, ctx.checkout, signal)])));
+      throwIfCancelled(signal);
+      const plugin = wanted.includes(OFFICIAL_PLUGIN.server) && await readOfficialPlugin(claude, ctx.checkout, signal);
+      throwIfCancelled(signal);
       const names = trustedServers(here, homeKnown, details, { plugin });
       if (names.length === 0) throw startError("tangence_mcp_missing");
-      const first = run.kind !== "continue";
-      const sessionId = first ? uuidv5(run.id) : resumeSessionId(run);
+      const sessionId = sessionIdFor(run);
       const argv = claudeArgv(run, { servers: names, sessionId, strict: strictMcpRequested(env) });
+      throwIfCancelled(signal);
       const handle = await runs.launch({
         runId: run.id, bin: claude, argv, cwd: ctx.checkout, input: ctx.prompt, outPath: ctx.outPath,
         env: ctx.env ?? env, spawn,
@@ -419,6 +434,12 @@ export function createClaudeAdapter({
         handle,
         pid: handle.pid,
       };
+    },
+
+    /** The session id the prompt hands the agent for `check_in`: known before the start. */
+    checkInId(run) {
+      const id = sessionIdFor(run);
+      return id ? { client: KIND, id } : null;
     },
 
     events: (handle) => runs.events(handle),

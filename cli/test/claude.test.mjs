@@ -694,3 +694,57 @@ test("claude start waits for no lines: the starting event is ready at once", { s
   await until(() => a.finish({ run_id: runId }, fs.readFileSync(path.join(s.runs, `${runId}.out`), "utf8")) !== null);
   await collect(a.events(started.handle));
 });
+
+// ---- FU-B 1 and 6 ------------------------------------------------------------------------------------------------
+
+/** An exec whose `mcp list` from the checkout hangs until the start's signal aborts (as `capture` does: code null). */
+function hangingExec(s, step) {
+  const reached = [];
+  const exec = async (b, args, opts) => {
+    const key = args[1] === "list" && opts?.cwd === s.checkout ? "list" : args[1] === "get" ? "get" : args[0];
+    if (key === step) {
+      reached.push(key);
+      if (!opts?.signal) throw new Error("no signal passed");
+      await new Promise((r) => (opts.signal.aborted ? r() : opts.signal.addEventListener("abort", r, { once: true })));
+      return { code: null, stdout: "", stderr: "", timedOut: false };
+    }
+    return mcpExec(b, args, opts);
+  };
+  return { exec, reached };
+}
+
+test("claude start: a cancel during the MCP reads stops the start before the spawn (FU-B 1)", async (t) => {
+  for (const step of ["list", "get"]) {
+    const s = setup(t);
+    const { exec, reached } = hangingExec(s, step);
+    const spawned = [];
+    const a = createClaudeAdapter({ bin: s.bin, exec, env: { HOME: s.dir }, spawn: (...x) => { spawned.push(x); throw new Error("spawned"); } });
+    await a.probe();
+    const ac = new AbortController();
+    const started = a.start(batchRun(), { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, "x.out"),
+      signal: ac.signal, onSpawn: () => spawned.push("onSpawn") });
+    await until(() => reached.length > 0);
+    ac.abort();
+    await assert.rejects(started, { code: "cancelled" }, step);
+    assert.deepEqual(spawned, [], `${step}: never spawned`);
+  }
+  // Already cancelled: no read at all.
+  const s = setup(t);
+  const calls = [];
+  const a = createClaudeAdapter({ bin: s.bin, env: {}, exec: async (b, args, o) => { calls.push(args); return mcpExec(b, args, o); } });
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(a.start(batchRun(), { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, "y.out"),
+    signal: ac.signal }), { code: "cancelled" });
+  assert.deepEqual(calls, []);
+});
+
+test("claude checkInId: the session fixed before the start (--session-id, or the resumed one) (FU-B 6)", () => {
+  const a = createClaudeAdapter({ bin: "c", env: {} });
+  const run = batchRun();
+  assert.deepEqual(a.checkInId(run), { client: "claude_code", id: uuidv5(run.id) });
+  assert.equal(claudeArgv(run, { servers: ["tangence"], sessionId: a.checkInId(run).id }).includes(uuidv5(run.id)), true);
+  assert.deepEqual(a.checkInId(batchRun({}, { kind: "continue", resume: { adapter: "claude_code", session_id: RESUME } })),
+    { client: "claude_code", id: RESUME });
+  assert.equal(a.checkInId(batchRun({}, { kind: "continue" })), null, "a continue run naming no session");
+});

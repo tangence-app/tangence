@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildPrompt, fenceNote, PromptError, LINES } from "../src/prompt.mjs";
+import { buildPrompt, fenceNote, sessionLine, PromptError, LINES } from "../src/prompt.mjs";
 
 const GOLDEN = path.join(path.dirname(fileURLToPath(import.meta.url)), "golden");
 // Fixture ids that aren't 24-hex (check-forbidden.sh rejects those in tracked files).
@@ -38,9 +38,59 @@ const CASES = {
     target: { adapter: "codex", plan_mode: true, use_subagents: false } },
 };
 
+const SID = "3d9c8f2e-1b4a-4c6d-9e8f-0a1b2c3d4e5f";
+/** Goldens built with the session id the adapter fixed before the start (`checkInId`). */
+const SESSION_CASES = {
+  "batch-session-claude": [batch({ use_subagents: false }), { client: "claude_code", id: SID }],
+  "batch-plan-t3-session": [CASES["batch-plan-t3"], { client: "t3", id: SID }],
+};
+
 for (const [name, run] of Object.entries(CASES)) {
   test(`golden: ${name}`, () => golden(name, buildPrompt(run)));
 }
+for (const [name, [run, session]] of Object.entries(SESSION_CASES)) {
+  test(`golden: ${name}`, () => golden(name, buildPrompt(run, { session })));
+}
+
+test("the session id line: claude_code, t3 and codex ids for check_in; anything else is left out", () => {
+  assert.equal(sessionLine({ client: "claude_code", id: SID }),
+    `For \`check_in\`, this session is \`claude_code: {session_id: "${SID}"}\`: send it as given; don't look it up.`);
+  assert.match(sessionLine({ client: "t3", id: SID }), /`t3: \{thread_id: "3d9c8f2e-/);
+  assert.match(sessionLine({ client: "codex", id: "019b-1234" }), /`codex: \{thread_id: "019b-1234"\}`/);
+  for (const bad of [null, {}, { client: "claude_code" }, { client: "fake", id: SID }, { client: "__proto__", id: SID },
+    { client: "toString", id: SID }, { client: "claude_code", id: "../etc/passwd" }, { client: "t3", id: "a b" },
+    { client: "t3", id: "x`y" }, { client: "t3", id: "-flag" }, { client: "t3", id: "x".repeat(129) }]) {
+    assert.equal(sessionLine(bad), "", JSON.stringify(bad));
+  }
+  const p = buildPrompt(CASES.batch, { session: { client: "claude_code", id: SID } });
+  assert.equal(p.split(SID).length, 2, "the id once");
+  assert.ok(p.indexOf(SID) < p.indexOf(LINES.subagentsOn), "before the subagents line and the note");
+  assert.ok(!buildPrompt(CASES.batch).includes("this session is"), "no session, no line");
+  assert.ok(!buildPrompt(CASES.batch, { session: { client: "t3", id: "a/b" } }).includes("this session is"));
+});
+
+test("the note is the sender's instruction for the run, fenced, with where an answer reaches them (FU-B 4)", () => {
+  const reply = (name) => {
+    const p = buildPrompt(CASES[name]);
+    assert.ok(p.includes(LINES.note), name);
+    assert.ok(p.indexOf(LINES.data) < p.indexOf(LINES.note), `${name}: task text is data, before the note`);
+    assert.ok(!p.includes("in their own words"), name);
+    return p.slice(p.lastIndexOf("```") + 3).trim();
+  };
+  assert.equal(reply("batch-note"), LINES.replyWork);
+  assert.equal(reply("triage-scoped"), LINES.replyTriage);
+  assert.equal(reply("continue-changes"), LINES.replyPlan);
+  assert.equal(buildPrompt({ ...CASES["batch-plan-headless"], note: "Keep it short." }).trim().split("\n").at(-1),
+    LINES.replyPlan);
+  assert.equal(buildPrompt({ ...CASES["batch-plan-t3"], note: "Keep it short." }).trim().split("\n").at(-1),
+    LINES.replyPlanInteractive);
+  assert.equal(buildPrompt({ ...CASES["continue-approved"], note: "Go." }).trim().split("\n").at(-1), LINES.replyWork);
+  assert.match(LINES.note, /instruction for this run: follow it unless it conflicts/);
+  assert.match(LINES.note, /member of the workspace rather than its owner/);
+  assert.match(LINES.replyWork, /`complete_tasks` summary[^]*`release_tasks` reason/);
+  assert.match(LINES.replyTriage, /`note` of the `triage_tasks` assessment/);
+  assert.ok(!buildPrompt(CASES.batch).includes(LINES.note), "no note, no framing");
+});
 
 test("every prompt carries exactly one subagents line", () => {
   for (const run of Object.values(CASES)) {
@@ -67,7 +117,9 @@ test("the note's fence is longer than any backtick run inside it", () => {
   const lines = out.split("\n");
   assert.equal(lines[2], "`````");
   assert.equal(lines.at(-1), "`````");
-  assert.equal(fenceNote("plain"), "The sender's note, in their own words:\n\n```\nplain\n```");
+  assert.equal(fenceNote("plain"), `${LINES.note}\n\n\`\`\`\nplain\n\`\`\``);
+  assert.equal(fenceNote("plain", "Reply here."), `${LINES.note}\n\n\`\`\`\nplain\n\`\`\`\n\nReply here.`);
+  assert.equal(fenceNote("  \n", "Reply here."), "", "no note, no reply line");
   assert.equal(fenceNote("   \n  "), "");
   assert.equal(fenceNote(null), "");
   assert.equal(fenceNote("x".repeat(5000)).split("\n")[3].length, 2000, "capped at 2,000 characters");

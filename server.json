@@ -3,7 +3,7 @@
   "name": "app.tangence/tangence",
   "title": "Tangence",
   "description": "Your coding agent sorts your Tangence tasks against the code, then works them in batches.",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "websiteUrl": "https://tangence.app/mcp",
   "repository": { "url": "https://github.com/tangence-app/tangence", "source": "github" },
   "remotes": [{ "type": "streamable-http", "url": "https://mcp.tangence.app/mcp" }]
