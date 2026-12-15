@@ -8,6 +8,15 @@ Only when the batch has a `branch` and one of its `bases` is this checkout's rep
 
 - **The repo's rules come first.** If `CLAUDE.md` or `AGENTS.md` sets a branch or worktree rule, follow it and
   skip the rest of this step. Note the branch you end up on; step 6 reports it.
+- **`target_branch` set** (an existing feature branch the batch belongs on; then `branch` names it too): work on
+  that branch whatever the `work_style`, never on a new branch off `<default>`.
+  1. `git fetch <remote>`. If `<branch>` is checked out in a worktree already (`git worktree list`), work there.
+  2. Else, if this checkout has uncommitted changes or is on another branch, add a worktree beside it:
+     `git worktree add ../<repo>-<branch's last segment> <branch>`. Tell the user its path; work there.
+  3. Else switch here: `git switch <branch>`. Both track `<remote>/<branch>` when only the remote has it.
+  4. If neither this checkout nor `<remote>` has the branch (merged and deleted, say), change nothing: release
+     the tasks with route `delegate` and the reason.
+  A PR may already be open for that branch: step 6 pushes to it and opens no second one.
 - **`work_style: current_branch`:** work on the branch you are on, as before. Note its name.
 - **`work_style: branch_per_batch`:**
   1. `git fetch <remote>`. If the entry's `sha` differs from `<remote>/<default>`, base on `<remote>/<default>`

@@ -83,15 +83,17 @@ the server has no `check_in` tool.
 ## 4. Get the branch ready
 
 Only when the batch has a `branch` and one of its `bases` is this checkout's repo: follow
-[`branch.md`](branch.md) next to this file (the repo's rules first, then the batch's `work_style`). Otherwise work
-where you are. **Check in again** whenever you move to another branch or worktree, here or later (step 1b's command,
+[`branch.md`](branch.md) next to this file (the repo's rules first, then the batch's `target_branch` or
+`work_style`). A `target_branch` is an existing feature branch: work on it, never on a fresh branch off the default.
+Otherwise work where you are. **Check in again** whenever you move to another branch or worktree, here or later (step 1b's command,
 then `check_in` with `project_id`, `branch` and `worktree`).
 
 ## 5. Do each task
 
 One task at a time:
 1. Read the full task from the `start_batch` result: its doc and checklist, `route_note`, `links` (a plan
-   file, a PR), `files` (with the commit each was linked at), `asks` and their answers. If a task names a project
+   file, a PR), `files` (with the commit each was linked at), `asks` and their answers. A sub-task's parent comes
+   in the batch's `parents` (title and doc): it frames the step, but only the batch's tasks are yours to do. If a task names a project
    document (listed by `get_project`), read it with `get_document`.
 2. Check the task against the code. If it no longer holds, release the task (step 6); if it's already done or
    overtaken, drop it instead (`update_tasks` with `state: dropped`, `drop_reason: obsolete`).
@@ -120,7 +122,8 @@ One task at a time:
   refused; tell the user.
 - **Push and PR** (only with `branch_per_batch` and no repo rule against it), after the last task is reported, if
   the branch has commits: check `git remote get-url <remote>` names the batch's repo, then `git push -u <remote>
-  <branch>`, nothing else. With `gh`, `gh pr create --base <default> --head <branch> --title "<batch name>"`, the
+  <branch>`, nothing else. If the branch already has an open PR (a `target_branch`), that push is enough. Else with
+  `gh`, `gh pr create --base <default> --head <branch> --title "<batch name>"`, the
   body listing each task and its commits; without it, tell the user to open the PR. Then call `complete_tasks`
   again for the tasks Tangence has no PR for, each with its same `summary` (a done task keeps the first), `repo`,
   `branch` and `pr_url`. That only adds the PR; `noop` means Tangence already had it from GitHub.

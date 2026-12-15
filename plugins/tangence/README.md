@@ -8,8 +8,10 @@ task In review until its PR is merged. You keep your attention on the decisions.
 ## Skills
 
 - **`/tangence:triage`** routes the tasks in a project's inbox. For each one, the agent reads the code it touches
-  and picks a route (delegate to an agent, a plan or a decision first, yours to do, or an idea) with the files and
-  a short note; a duplicate is dropped. It never edits code while routing.
+  and picks a route (delegate to an agent, a plan or a decision first, yours to do, or an idea) with a short note,
+  a priority, labels, hard blockers and, when it belongs there, an active branch. It drops noise an agent filed,
+  asks you before dropping a task you wrote, and proposes batches of the tasks ready for an agent. It never edits
+  code while routing.
 - **`/tangence:work`** takes the next approved batch for this repo, or resumes one whose questions you answered,
   claims it so no other agent takes it too, does each task following your repo's rules for tests and commits, and
   reports each one: In review with its commits, or handed back with the reason. When the project has this repo

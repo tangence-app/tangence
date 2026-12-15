@@ -162,13 +162,18 @@ export function buildPrompt(run, { session = null } = {}) {
       ? ` Only these tasks: ${taskIds.map((t) => `\`${t}\``).join(", ")}. Read them with \`get_tasks\` and skip any `
         + "that left the inbox."
       : "";
-    parts.push(`Triage the inbox of project \`${projectId}\` with the Tangence triage skill.${scope} Route tasks `
-      + `only; don't edit code or files. ${LINES.nobody}`);
+    parts.push(`Triage the inbox of project \`${projectId}\` with the Tangence triage skill.${scope} Read the `
+      + `code and the project's tasks; don't edit code or files. ${LINES.nobody}`);
     parts.push("Without the Tangence triage skill, use the Tangence MCP tools in this order: `get_project` with "
-      + `project_id \`${projectId}\`; `
+      + `project_id \`${projectId}\` (its labels, worktrees and proposed batches); `
       + (taskIds.length ? "`get_tasks` with the ids above; " : "`list_tasks` with route [\"inbox\"], following "
         + "`next_cursor` to the end, then `get_tasks` for the full tasks; ")
-      + `then \`triage_tasks\` with your assessments, 50 per call. ${LINES.data}`);
+      + "`list_tasks` with limit 100 and sort \"updated\" for the open tasks, as context only; then one "
+      + "`triage_tasks` call per 50 assessments: route, priority, labels, hard `blocked_by`/`blocks`, `parent_id`, "
+      + "`branch` for an active worktree, `drop_reason` only for a task an agent filed, and `new_batches`/"
+      + "`add_to_batches` for ready leaf delegate tasks; no `files` or `related_to`. A task a person wrote that "
+      + "looks obsolete goes to schedule with hold \"decision\" and a `triage_drop` ask. "
+      + LINES.data);
   } else {
     throw new PromptError("bad_kind", "kind must be batch, triage or continue");
   }

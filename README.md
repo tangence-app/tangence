@@ -105,7 +105,7 @@ connection; on a read-only connection they return a message saying how to reconn
 | `list_asks` | read | Your answers to the agent's asks |
 | `create_tasks` | write | Add up to 20 tasks, each with a reason; one like an existing task comes back for a second look |
 | `update_tasks` | write | Change up to 50 tasks: text, route, state, checklist ticks, links, dates, parent; drop with a reason |
-| `triage_tasks` | write | Route inbox tasks, each with a note and files; mark duplicates |
+| `triage_tasks` | write | Route inbox tasks with a note, priority, labels, blockers and branch; drop agent noise; propose batches |
 | `start_batch` | write | Claim an approved batch so no other agent takes it |
 | `check_in` | write | Record where the session on a batch works (repo, branch, worktree, session ids), so other agents can reach it |
 | `complete_tasks` | write | Finish tasks with a summary and where the work went: In review until merged, or done |
@@ -124,12 +124,14 @@ running them. Every write is recorded in Tangence with the agent that made it.
 1. finds the project from a `Tangence project: <id>` line in `CLAUDE.md` or `AGENTS.md`, or from the repo's GitHub
    remote when the project has that repo connected, or asks you and offers to add that line;
 2. reads each task in the inbox (what you captured, with no route yet) and the code it touches;
-3. routes it, with the files and a short note: `delegate` (an agent can start), `schedule` with a plan hold (an
-   agent writes a plan for you to approve) or a decision hold (you choose first), `do` (only you can) or `idea`; a
-   duplicate is dropped. In a connected repo, the files are linked with the repo and the commit they were read at;
-4. reports back. It never edits code while routing.
+3. routes it with a short note: `delegate` (an agent can start), `schedule` with a plan hold (an agent writes a
+   plan for you to approve) or a decision hold (you choose first), `do` (only you can) or `idea`. It also sets a
+   priority, labels, hard blockers, the parent task and, for work on an in-flight branch, that branch. Noise an
+   agent filed is dropped; a task you wrote that looks done already gets a decision hold and a question to you;
+4. proposes batches of the delegated tasks that are ready, for you to approve in Batch Review;
+5. reports back. It never edits code while routing.
 
-**Batches.** Tangence groups delegated tasks into batches by area. Tasks you make in the app or its chat start
+**Batches.** Triage proposes batches; Tangence groups the other delegated tasks by area. Tasks you make in the app or its chat start
 without a tap (the project setting can change that); a batch holding tasks an agent filed, even ones you asked it
 to file, waits for your approval.
 

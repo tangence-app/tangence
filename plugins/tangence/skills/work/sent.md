@@ -13,6 +13,9 @@ from the Tangence app or their phone, and the session was started for it.
 - **In the user's own checkout, touch nothing of theirs.** Before any change, run `git status --porcelain`. If it
   prints anything, or `branch.md` needs a branch switch and you aren't on `<default>`, change nothing: release
   the tasks with route `delegate` and the reason, and stop. Otherwise switch in place (`branch.md` step 4).
+- **A batch with a `target_branch`** belongs on that existing branch: switch to it in place (`git switch
+  <branch>`, in T3 Code's worktree or a clean checkout on `<default>`) before any change. If git refuses (the branch is checked out in another worktree) or
+  the branch is gone, change nothing: release the tasks with route `delegate` and the reason, and stop.
 - **Plan mode** (your prompt says so): read the batch with `get_project` and `get_tasks`. Don't call `start_batch`
   and change no file while you plan. End with the plan as your last message: the user reviews it. In T3 Code the
   plan is approved in this session, or in Tangence, which then sends a new message in this thread. Either way, once

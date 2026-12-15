@@ -168,3 +168,18 @@ test("a headless batch (Claude Code, Codex) is told it runs in the owner's check
   }
   assert.ok(!buildPrompt(batch({ adapter: "t3_code" })).includes(LINES.ownCheckout), "T3 Code works in its own worktree");
 });
+
+test("triage v2: read-only, ids only, the full v2 workflow without files or related_to", () => {
+  for (const name of ["triage", "triage-scoped"]) {
+    const p = buildPrompt(CASES[name]);
+    assert.match(p, /don't edit code or files/, name);
+    for (const word of ["`new_batches`", "`add_to_batches`", "`blocked_by`", "`branch`", "`drop_reason`",
+      "`triage_drop`", "sort \"updated\""]) {
+      assert.ok(p.includes(word), `${name}: ${word}`);
+    }
+    assert.match(p, /no `files` or `related_to`/, name);
+  }
+  // Only ids and the sender's note reach the prompt: never task text.
+  const scoped = buildPrompt({ ...CASES["triage-scoped"], note: null, title: "Secret task title" });
+  assert.ok(!scoped.includes("Secret task title"));
+});

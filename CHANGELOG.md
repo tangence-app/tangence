@@ -2,6 +2,27 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.4.0 (2026-12-16)
+
+Triage does the whole job: priorities, labels, blockers, branches, drops and batches. Needs the Tangence server's
+Triage v2 (`get_project` with `worktrees`, `triage_tasks` with `new_batches`).
+
+- `/tangence:triage` reads the project's open tasks as context, then sets on each inbox task its route, a priority,
+  up to 2 labels (reusing the project's first), hard `blocked_by`/`blocks` dependencies, a parent only when the task
+  is truly a step of one, and the active branch it belongs on (from `get_project`'s `worktrees`), all in one
+  `triage_tasks` call.
+- It drops noise, obsolete checks and duplicates an agent filed. A task you wrote is never dropped by triage: when
+  it looks done or repeated, it goes to schedule with a decision hold and you get a `triage_drop` question with
+  three fixed answers (drop it, keep it as delegate, keep it as do). Unanswered, the task stays.
+- It proposes batches again: ready delegate tasks with no open sub-tasks, 1 to 5 per batch, with a name and why
+  they go together, or added to a proposed batch you haven't edited. You approve them in Batch Review. Tasks on
+  two different branches never share a batch.
+- Triage no longer links `files` or `related_to`: the agent working the task finds them. It needs no shell.
+- `/tangence:work`: a batch with a `target_branch` is worked on that existing branch (a worktree or a switch),
+  never on a fresh branch off the default, and pushes to its open PR instead of opening a second one. A sub-task's
+  parent arrives in the batch's `parents`.
+- The connector's triage prompt names the same steps, still with ids only, never task text, and still read-only.
+
 ## 2.3.2 (2026-12-09)
 
 A run waiting on you no longer takes one of the machine's places.
