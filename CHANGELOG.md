@@ -26,6 +26,8 @@ Agents do the work instead of filing it. Needs the Tangence server with the agen
 - `/tangence:triage` drops an agent's task that breaks the filing rules (a `found` whose reason is only scope,
   branch or an unknown cause, a check of the filer's own work, a decision) as noise. A task you wrote stays
   protected.
+- A client with no T3, Claude Code or Codex session id (Cursor, Claude Desktop) checks in with an id it picks for
+  the conversation (`client: {session_id}`), so it can file too.
 
 ## 2.5.0 (2026-12-16)
 
