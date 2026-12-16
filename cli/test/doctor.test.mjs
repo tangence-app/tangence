@@ -55,7 +55,8 @@ test("doctor: a healthy setup passes and lists every file with its mode; problem
   assert.match(text, /ok {4}Relay relay\.example\.com answers/);
   assert.match(text, /ok {4}WebSocket to the relay opens/);
   assert.deepEqual(probed, ["wss://relay.example.com/ws?ticket=T"]);
-  assert.match(text, new RegExp(`ok {4}Checkout acme/app ${repoDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  // The checkout is stored by its real path: on macOS the temp dir under /var is a symlink to /private/var.
+  assert.match(text, new RegExp(`ok {4}Checkout acme/app ${fs.realpathSync(repoDir).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
   assert.match(text, new RegExp(`warn {2}\\(no origin\\) .*: the folder is gone\\.\\n.*tangence repo remove ${gone.slot_id}`));
   assert.match(text, /warn {2}claude_code 2\.1\.0: the Tangence MCP isn't set up for it\./);
   assert.ok(text.includes(`Add it: ${MCP_SETUP.claude_code}`));
