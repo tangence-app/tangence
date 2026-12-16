@@ -68,6 +68,23 @@ export function sessionLine(session) {
     + "don't look it up.";
 }
 
+const BRANCH = /^[A-Za-z0-9._/-]{1,200}$/;
+
+/**
+ * The line that tells a triage agent what it reads (runner.mjs, triage-view.mjs): its folder is a detached worktree at
+ * `origin/<branch>`, fetched for this run (`fetched` false: the fetch failed, so as last fetched). "" without a view
+ * (the agent reads the checkout as it is) or for a branch name that isn't plain.
+ */
+export function viewLine(view) {
+  const branch = view?.branch;
+  if (typeof branch !== "string" || !BRANCH.test(branch) || branch.includes("..") || branch.startsWith("-")) return "";
+  const when = view.fetched === false ? "as last fetched (this run's fetch failed)" : "fetched for this run";
+  return `Your working folder is a read-only copy of \`origin/${branch}\`, the default branch, ${when}: read the `
+    + "code there, not on the branch the owner's checkout is on. The active feature branches are `get_project`'s "
+    + "`worktrees`; with a shell, `git branch -r` lists the remote ones and `git show origin/<branch>:<path>` reads "
+    + "a file on one.";
+}
+
 /**
  * The note fenced as the sender's instruction for this run, then `reply` (where an answer reaches them), or ""
  * when there is no note.
@@ -100,9 +117,10 @@ function readOrder(batchId, projectId) {
  *   target: {adapter, plan_mode, use_subagents}}
  * @param {object} [o]
  * @param {{client: string, id: string}|null} [o.session]  the session id the adapter fixed before the start
+ * @param {{branch: string, fetched: boolean}|null} [o.view]  a triage run's worktree at `origin/<branch>`
  * @returns {string}
  */
-export function buildPrompt(run, { session = null } = {}) {
+export function buildPrompt(run, { session = null, view = null } = {}) {
   if (!run || typeof run !== "object") throw new PromptError("bad_run", "no run");
   const kind = run.kind;
   const projectId = id(run.project_id, "project_id");
@@ -174,6 +192,8 @@ export function buildPrompt(run, { session = null } = {}) {
       + "`add_to_batches` for ready leaf delegate tasks; no `files` or `related_to`. A task a person wrote that "
       + "looks obsolete goes to schedule with hold \"decision\" and a `triage_drop` ask. "
       + LINES.data);
+    const reads = viewLine(view);
+    if (reads) parts.push(reads);
   } else {
     throw new PromptError("bad_kind", "kind must be batch, triage or continue");
   }

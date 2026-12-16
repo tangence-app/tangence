@@ -23,6 +23,28 @@ export function runGit(args, { cwd } = {}) {
   });
 }
 
+/** A branch name safe to put in a ref (`origin/<name>`), or null. */
+export function plainBranch(name) {
+  return typeof name === "string" && /^[A-Za-z0-9._/-]{1,200}$/.test(name) && !name.includes("..")
+    && !name.startsWith("-") ? name : null;
+}
+
+/**
+ * The checkout's default branch from git, for a slot that has none: `origin/HEAD`, else `origin/main` or
+ * `origin/master` when that remote branch exists. Null when none is known.
+ */
+export async function gitDefaultBranch(checkout, { git = runGit } = {}) {
+  const head = await git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], { cwd: checkout });
+  if (typeof head === "string" && head.startsWith("origin/")) {
+    const b = plainBranch(head.slice("origin/".length));
+    if (b) return b;
+  }
+  for (const b of ["main", "master"]) {
+    if (await git(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${b}`], { cwd: checkout })) return b;
+  }
+  return null;
+}
+
 const SEGMENT = /^[A-Za-z0-9_.-]+$/;
 
 /**

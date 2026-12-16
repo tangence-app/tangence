@@ -24,7 +24,10 @@ import { PLAN_MAX_CHARS, throwIfCancelled, unavailableProbe, uuidv5 } from "./in
 import { connectRpc, T3RpcError } from "./t3rpc.mjs";
 import { capture, findBin, parseVersion } from "./cli-tools.mjs";
 import { loadConnector, paths, readJson, writeJsonAtomic, ensureDir } from "../config.mjs";
-import { runGit } from "../repos.mjs";
+import { gitDefaultBranch, plainBranch, runGit } from "../repos.mjs";
+
+// Shared with the runner's triage view (repos.mjs); exported here too, where they started.
+export { gitDefaultBranch, plainBranch };
 import { isAlive } from "../spawn.mjs";
 import { terminalSafe } from "../pair.mjs";
 import { silentLogger } from "../log.mjs";
@@ -445,39 +448,20 @@ export function threadLinks(origin, environmentId, threadId) {
   return links;
 }
 
-/** A branch name safe to put in a ref (`origin/<name>`), or null. */
-export function plainBranch(name) {
-  return typeof name === "string" && /^[A-Za-z0-9._/-]{1,200}$/.test(name) && !name.includes("..")
-    && !name.startsWith("-") ? name : null;
-}
-
-/**
- * The checkout's default branch from git, for a slot that has none: `origin/HEAD`, else `origin/main` or
- * `origin/master` when that remote branch exists. Null when none is known.
- */
-export async function gitDefaultBranch(checkout, { git = runGit } = {}) {
-  const head = await git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], { cwd: checkout });
-  if (typeof head === "string" && head.startsWith("origin/")) {
-    const b = plainBranch(head.slice("origin/".length));
-    if (b) return b;
-  }
-  for (const b of ["main", "master"]) {
-    if (await git(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${b}`], { cwd: checkout })) return b;
-  }
-  return null;
-}
-
 /**
  * The launch payload (R12 step 6). A batch's worktree starts from `origin/<default branch>`, never the checkout's
  * current HEAD (a feature branch the owner is on isn't the batch's base, review 05 #13): without a default branch
- * it throws `agent_error`/`default_branch_unknown`.
+ * it throws `agent_error`/`default_branch_unknown`. A triage thread works in the worktree the runner made of the
+ * default branch (`workdir`, triage-view.mjs), bound as an existing worktree; without one, at the project root.
  */
-export function launchPayload(run, { projectId, choice, prompt, defaultBranch = null, threadId }) {
+export function launchPayload(run, { projectId, choice, prompt, defaultBranch = null, threadId, workdir = null }) {
   const branch = plainBranch(defaultBranch);
   if (run.kind !== "triage" && !branch) throw new T3Error("agent_error", "default_branch_unknown");
-  const workspaceStrategy = run.kind === "triage"
-    ? { type: "root" }
-    : { type: "worktree", baseRef: `origin/${branch}`, startFromOrigin: true };
+  const workspaceStrategy = run.kind !== "triage"
+    ? { type: "worktree", baseRef: `origin/${branch}`, startFromOrigin: true }
+    : typeof workdir === "string" && path.isAbsolute(workdir)
+      ? { type: "existing_worktree", worktreePath: workdir }
+      : { type: "root" };
   const title = run.kind === "triage" ? `Tangence triage ${run.project_id}` : `Tangence batch ${run.batch_id}`;
   return {
     commandId: uuidv5(run.id),
@@ -1056,7 +1040,8 @@ export function createT3Adapter({
           const defaultBranch = run.kind === "triage" ? null
             : plainBranch(slot?.default_branch) ?? await gitDefaultBranch(ctx.checkout, { git });
           throwIfCancelled(signal);
-          const payload = launchPayload(run, { projectId, choice, prompt: ctx.prompt, threadId, defaultBranch });
+          const workdir = run.kind === "triage" && ctx.workdir && ctx.workdir !== ctx.checkout ? ctx.workdir : null;
+          const payload = launchPayload(run, { projectId, choice, prompt: ctx.prompt, threadId, defaultBranch, workdir });
           ctx.onSpawn?.({ external: { thread_id: threadId } });
           let result;
           try {

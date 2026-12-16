@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildPrompt, fenceNote, sessionLine, PromptError, LINES } from "../src/prompt.mjs";
+import { buildPrompt, fenceNote, sessionLine, viewLine, PromptError, LINES } from "../src/prompt.mjs";
 
 const GOLDEN = path.join(path.dirname(fileURLToPath(import.meta.url)), "golden");
 // Fixture ids that aren't 24-hex (check-forbidden.sh rejects those in tracked files).
@@ -182,4 +182,19 @@ test("triage v2: read-only, ids only, the full v2 workflow without files or rela
   // Only ids and the sender's note reach the prompt: never task text.
   const scoped = buildPrompt({ ...CASES["triage-scoped"], note: null, title: "Secret task title" });
   assert.ok(!scoped.includes("Secret task title"));
+});
+
+// A triage run's worktree of the default branch (runner.mjs, triage-view.mjs).
+test("golden: triage-view", () => golden("triage-view", buildPrompt(CASES.triage, { view: { branch: "main", fetched: true } })));
+
+test("triage view line: the branch it reads, fresh or as last fetched; nothing without a plain branch or on a batch", () => {
+  assert.match(viewLine({ branch: "release/2027", fetched: true }), /^Your working folder is a read-only copy of `origin\/release\/2027`, the default branch, fetched for this run/);
+  assert.match(viewLine({ branch: "main", fetched: false }), /as last fetched \(this run's fetch failed\)/);
+  assert.match(viewLine({ branch: "main" }), /`git branch -r`/);
+  for (const bad of [null, {}, { branch: "" }, { branch: "a b" }, { branch: "-x" }, { branch: "a..b" }, { branch: "`x`" }]) {
+    assert.equal(viewLine(bad), "", JSON.stringify(bad));
+  }
+  assert.equal(buildPrompt(CASES.triage, { view: null }), buildPrompt(CASES.triage), "no view: the prompt as before");
+  assert.ok(!buildPrompt(CASES.batch, { view: { branch: "main", fetched: true } }).includes("read-only copy"),
+    "only a triage reads a worktree");
 });

@@ -469,10 +469,12 @@ export function createCodexAdapter({
       // A cancel during these reads ends the start before the spawn (`ctx.signal`).
       const signal = ctx.signal;
       throwIfCancelled(signal);
-      // Listed from the checkout, where the repo's own config shows up too: only what `trustedServers` keeps gets
+      // Where the agent works: the checkout, or a triage run's worktree of the default branch (runner.mjs).
+      const workdir = ctx.workdir ?? ctx.checkout;
+      // Listed from there, where the repo's own config shows up too: only what `trustedServers` keeps gets
       // the approval override. Not listed (an older codex, an error): nothing is approved; with the probe's home
       // listing showing no Tangence server at all, the run is refused as before.
-      const here = await readServers(codex, ctx.checkout, signal);
+      const here = await readServers(codex, workdir, signal);
       throwIfCancelled(signal);
       const homeKnown = homeList ?? (cwd ? await readServers(codex, cwd, signal) : null);
       throwIfCancelled(signal);
@@ -492,7 +494,7 @@ export function createCodexAdapter({
       }
       const lastPath = siblingPath(ctx.outPath, "last");
       const continuing = run.kind === "continue";
-      const argv = codexArgv(run, { checkout: ctx.checkout, lastPath, features: features ?? new Set(),
+      const argv = codexArgv(run, { checkout: workdir, lastPath, features: features ?? new Set(),
         servers, catalog: catalog ?? CODEX_CATALOG });
       if (runSandbox(run) !== "danger-full-access" && !sandboxOk) {
         // A sandbox that can't start fails every command the agent runs, and the run would still "succeed".
@@ -509,7 +511,7 @@ export function createCodexAdapter({
       try { fs.writeFileSync(lastPath, "", { mode: 0o600 }); } catch { /* codex creates it */ }
       throwIfCancelled(signal);
       const handle = await runs.launch({
-        runId: run.id, bin: codex, argv, cwd: ctx.checkout, input: ctx.prompt, outPath: ctx.outPath,
+        runId: run.id, bin: codex, argv, cwd: workdir, input: ctx.prompt, outPath: ctx.outPath,
         env: ctx.env ?? env, spawn,
       });
       const resumed = continuing ? resumeThreadId(run) : null;

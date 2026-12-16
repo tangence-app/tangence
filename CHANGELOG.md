@@ -2,6 +2,23 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+A triage reads the default branch as it is now, not the branch your checkout happens to be on.
+
+- Before a triage run, the connector fetches the checkout's `origin` (30 s at most; a failure is logged and the run
+  goes on with what was last fetched) and gives the agent a detached worktree at `origin/<default branch>` under
+  `~/.tangence/triage/<run_id>`, removed when the run ends. Before, the agent read whatever branch the checkout was
+  parked on, possibly days old, and could set wrong target branches or miss work already on the default branch.
+- Claude Code and Codex start in that worktree; a T3 Code triage thread gets it as an existing worktree instead of the
+  project root. The prompt names the branch it reads, and whether the fetch worked. It shares the checkout's refs, so
+  `git branch -r` still lists the active feature branches.
+- Your checkout's branch, files, index and stashes are never touched (no switch, reset or stash), and a triage still
+  waits for a Claude Code or Codex run working in the same checkout. No hook runs on the worktree. Worktrees left by
+  a connector that stopped mid-run are removed on the next start.
+- No default branch known (none in `tangence repo add`'s record, no `origin/HEAD`, `main` or `master`), or no such
+  remote branch: the triage reads the checkout as before.
+
 ## 2.4.0 (2026-12-16)
 
 Triage does the whole job: priorities, labels, blockers, branches, drops and batches. Needs the Tangence server's

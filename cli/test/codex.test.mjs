@@ -848,3 +848,28 @@ test("codex checkInId: only a continue run's thread is known before the start (F
   assert.deepEqual(a.checkInId(batchRun({}, { kind: "continue", resume: { thread_id: THREAD } })), { client: "codex", id: THREAD });
   assert.equal(a.checkInId(batchRun({}, { kind: "continue" })), null);
 });
+
+test("codex triage: -C and the agent's cwd are the run's worktree (triage-view); servers read from there",
+  { skip: !posix }, async (t) => {
+    const s = setup(t);
+    const workdir = path.join(s.dir, "view");
+    fs.mkdirSync(workdir);
+    const env = fakeCliEnv(s.dir, { record: s.record, lines: lines("success") }, { HOME: s.dir });
+    const listed = [];
+    const exec = async (b, args, opts) => {
+      if (args[0] === "mcp") listed.push(opts?.cwd);
+      return mcpExec(b, args, opts);
+    };
+    const a = createCodexAdapter({ bin: s.bin, exec, env, home: s.home, pollMs: 20 });
+    await a.probe();
+    listed.length = 0;
+    const run = batchRun({}, { id: ids.run("c9"), kind: "triage", batch_id: null });
+    const started = await a.start(run, { checkout: s.checkout, workdir, prompt: "p",
+      outPath: path.join(s.runs, `${run.id}.out`), env });
+    await collect(a.events(started.handle));
+    const rec = JSON.parse(fs.readFileSync(s.record, "utf8"));
+    assert.equal(fs.realpathSync(rec.cwd), fs.realpathSync(workdir));
+    assert.equal(rec.argv[rec.argv.indexOf("-C") + 1], workdir);
+    assert.equal(rec.argv[rec.argv.indexOf("-s") + 1], "read-only");
+    assert.deepEqual(listed, [workdir]);
+  });

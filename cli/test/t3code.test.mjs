@@ -365,6 +365,13 @@ test("start: triage at the project root; an archived project is unarchived; erro
   const r = await a.start(run, { checkout, prompt: "triage" });
   const launch = t3.threads.get(r.external.thread_id).launches[0];
   assert.deepEqual(launch.workspaceStrategy, { type: "root" });
+  const workdir = path.join(dir, "view");
+  const r2 = await a.start({ ...run, id: ids.run("d9") }, { checkout, workdir, prompt: "triage" });
+  const launch2 = t3.threads.get(r2.external.thread_id).launches[0];
+  assert.deepEqual(launch2.workspaceStrategy, { type: "existing_worktree", worktreePath: workdir },
+    "the runner's worktree of the default branch");
+  assert.equal(launch2.projectId, "p1", "the project stays the checkout's");
+  r2.handle.abandoned = true;
   assert.equal(launch.projectId, "p1");
   assert.equal(launch.interactionMode, "default");
   assert.equal(launch.runtimeMode, "approval-required", "triage: `ask` at most (05 #9)");
@@ -623,6 +630,12 @@ test("launchPayload: never the checkout's HEAD; without a plain default branch a
   }
   assert.deepEqual(launchPayload(makeRun({ kind: "triage" }), { projectId: "p", choice, prompt: "x", threadId: "t" }).workspaceStrategy,
     { type: "root" });
+  // A triage run's worktree of the default branch (triage-view.mjs): bound as is, never a new branch.
+  assert.deepEqual(launchPayload(makeRun({ kind: "triage" }), { projectId: "p", choice, prompt: "x", threadId: "t",
+    workdir: "/srv/tangence/triage/run_1" }).workspaceStrategy,
+    { type: "existing_worktree", worktreePath: "/srv/tangence/triage/run_1" });
+  assert.deepEqual(launchPayload(makeRun({ kind: "triage" }), { projectId: "p", choice, prompt: "x", threadId: "t",
+    workdir: "relative/path" }).workspaceStrategy, { type: "root" });
   assert.deepEqual(launchPayload(run, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "release/2027" }).workspaceStrategy,
     { type: "worktree", baseRef: "origin/release/2027", startFromOrigin: true });
 });

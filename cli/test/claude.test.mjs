@@ -748,3 +748,29 @@ test("claude checkInId: the session fixed before the start (--session-id, or the
     { client: "claude_code", id: RESUME });
   assert.equal(a.checkInId(batchRun({}, { kind: "continue" })), null, "a continue run naming no session");
 });
+
+test("claude triage: the agent works in the run's worktree (triage-view), and the servers are read from there",
+  { skip: !posix }, async (t) => {
+    const s = setup(t);
+    const workdir = path.join(s.dir, "view");
+    fs.mkdirSync(workdir);
+    const runId = ids.run("c8");
+    const sid = uuidv5(runId);
+    const env = fakeCliEnv(s.dir, { record: s.record, lines: lines("success", sid) }, { HOME: s.dir });
+    const cwds = [];
+    const exec = async (b, args, opts) => {
+      if (args[0] === "mcp") cwds.push(opts?.cwd);
+      return mcpExec(b, args, opts);
+    };
+    const a = createClaudeAdapter({ bin: s.bin, exec, env, pollMs: 20 });
+    await a.probe();
+    cwds.length = 0;
+    const run = batchRun({}, { id: runId, kind: "triage", batch_id: null });
+    const started = await a.start(run, { checkout: s.checkout, workdir, prompt: "p",
+      outPath: path.join(s.runs, `${runId}.out`), env });
+    await collect(a.events(started.handle));
+    const rec = JSON.parse(fs.readFileSync(s.record, "utf8"));
+    assert.equal(fs.realpathSync(rec.cwd), fs.realpathSync(workdir));
+    assert.ok(cwds.length > 0 && cwds.every((c) => c === workdir), "mcp list and get from the worktree");
+    assert.ok(rec.argv.includes("dontAsk"), "still read-only");
+  });

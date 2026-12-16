@@ -72,6 +72,10 @@ pass its own server off as Tangence.
   it). Work sent above the cap, or above what the agent allows here (Claude Code as root has no `full`), runs at
   the highest level below it, and the run says so. A triage only reads and routes: it runs read-only (`ask` in T3
   Code) whatever you picked.
+- **A triage reads your default branch as it is now**, not the branch your checkout is on: the connector fetches the
+  checkout's `origin` (if that fails, the run goes on with what it last fetched) and gives the agent a temporary,
+  detached copy of `origin/<default branch>`, removed when the run ends. Your checkout's branch, files and stashes
+  are never touched. With no default branch known, the triage reads the checkout as it is.
 - `tangence config set max-runs <n>` limits how many agents run at once (default 2); `label` renames the machine. A
   T3 Code run waiting on you (a plan to approve, a question) doesn't count: the machine takes other work meanwhile.
   When you answer it in T3 Code, it counts again, even if that puts the machine over `max-runs` for a while.
@@ -137,6 +141,7 @@ Everything lives in `~/.tangence/` (folder mode 0700, files 0600; `TANGENCE_HOME
 | `connector.json` | the label, `max_runs`, `max_autonomy`, the adapters you turned on, and your checkouts (slot id to path) |
 | `t3-session.json` | the T3 Code session token, when you use T3 Code |
 | `runs/<run_id>.json`, `.out`, `.last` | each run's record, the agent's output and Codex's last message, deleted after 7 days |
+| `triage/<run_id>/` | a triage run's copy of the default branch (a git worktree of your checkout), while it runs |
 | `logs/connector.log` | the service's log on macOS (on Linux it goes to the journal: `tangence service logs`) |
 | `connector.lock` | the running connector's process id, while `tangence connect` runs (one connector per machine) |
 

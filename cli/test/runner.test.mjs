@@ -670,7 +670,10 @@ test("a cancel once the agent exists: `starting` is posted before `cancelled`, a
     h.runner.onFrame({ type: "run.cancel", run_id: run.run_id });
     g.open();
     await h.runner.idle();
-    assert.deepEqual(types(h.posted), ["starting", "cancelled"], "in order: never `starting` after `cancelled`");
+    // The fake agent prints its init line at once: under load `running` may be read before the cancel lands. It is
+    // the order of `starting` and `cancelled` this checks.
+    assert.deepEqual(types(h.posted).filter((x) => x !== "running"), ["starting", "cancelled"],
+      "in order: never `starting` after `cancelled`");
     await until(() => !isAlive(pids[0]), { what: "the agent stopped" });
   });
 
@@ -697,7 +700,9 @@ test("events post in order for every cancel timing: `starting`, if any, before `
     if (when !== "claim") h.runner.cancel(run.run_id);
     g.open();
     await h.runner.idle();
-    assert.deepEqual(types(h.posted), when === "spawned" ? ["starting", "cancelled"] : ["cancelled"], when);
+    // `running` (the fake agent's init line, read before the cancel lands under load) may come in between.
+    assert.deepEqual(types(h.posted).filter((x) => x !== "running"),
+      when === "spawned" ? ["starting", "cancelled"] : ["cancelled"], when);
     assert.equal(pids.length, when === "spawned" ? 1 : 0, when);
   }
 });

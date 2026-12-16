@@ -19,6 +19,9 @@
 // A `run.cancel` before the agent exists never starts it: every await on the way (the checkout, the probe, the
 // adapter's own reads, which watch `ctx.signal`) is followed by a check, and the run ends `cancelled` with nothing
 // else posted. Once the agent exists, `starting` is queued before the cancel's `cancelled`.
+// A triage run reads the default branch as the remote has it now (triage-view.mjs): the checkout is fetched and the
+// agent works in a detached worktree at `origin/<default>`, removed when the run ends; the checkout's own branch is
+// never touched. It still takes the checkout like any headless run.
 import fs from "node:fs";
 import { loadConnector, capAutonomy } from "./config.mjs";
 import { buildPrompt, INTERACTIVE_PLAN_ADAPTERS } from "./prompt.mjs";
@@ -27,6 +30,7 @@ import { RUN_ID_RE, sameProcess as defaultSameProcess, pidStartTime as defaultPi
 import { isAlive as defaultIsAlive, signalAgent as defaultSignalAgent } from "./spawn.mjs";
 import { backoffDelay } from "./relay.mjs";
 import { silentLogger } from "./log.mjs";
+import { openView, closeView, sweepViews, viewPath } from "./triage-view.mjs";
 
 export const CLAIM_INTERVAL_MS = 5 * 60_000;
 /** How long after a run frees its place the follow-up claim waits (the other ends of a burst join it). */
@@ -186,7 +190,7 @@ export function createRunner({
   random = Math.random, onLoad = () => {}, onRevoked = () => {}, claimIntervalMs = CLAIM_INTERVAL_MS,
   freedClaimMs = FREED_CLAIM_MS, probeTimeoutMs = PROBE_TIMEOUT_MS, sameProcess = defaultSameProcess,
   pidStartTime = defaultPidStartTime, isAlive = defaultIsAlive, signalAgent = defaultSignalAgent,
-  exclusiveAdapters = CHECKOUT_EXCLUSIVE_ADAPTERS,
+  exclusiveAdapters = CHECKOUT_EXCLUSIVE_ADAPTERS, views = { openView, closeView, sweepViews },
 }) {
   /** run_id → {record, handle, adapter, live, waiting, cancelRequested, posting, task} */
   const tracked = new Map();
@@ -592,13 +596,23 @@ export function createRunner({
         log.event("run_autonomy_lowered", { run_id: runId, code: offered.level });
       }
     }
+    let view = null;
+    if (run.kind === "triage") {
+      // The default branch as fetched now, in a worktree of its own; null: the checkout as it is (the old way).
+      entry.view = { checkout: slot.path };
+      view = await views.openView({ home, checkout: slot.path, runId, defaultBranch: slot.default_branch ?? null,
+        log, env });
+      if (!view) entry.view = null;
+      if (cancelledBeforeSpawn("triage_view")) return;
+    }
     if (cancelledBeforeSpawn("launch")) return;
     // The session id the agent will have, when the adapter fixes it before the start: the prompt hands it over for
     // `check_in` (a run at `ask` or `edits` has no shell to look it up).
     let session = null;
     try { session = typeof adapter.checkInId === "function" ? adapter.checkInId(run) : null; } catch { session = null; }
     let prompt;
-    try { prompt = buildPrompt(run, { session }); } catch { return fail("agent_error", "bad_run"); }
+    const readFrom = view ? { branch: view.branch, fetched: view.fetched } : null;
+    try { prompt = buildPrompt(run, { session, view: readFrom }); } catch { return fail("agent_error", "bad_run"); }
     if (stopped) return; // the record stays "claimed": the next connector reports connector_restarted
     persist(entry, { status: "starting" });
     // The adapter calls this as soon as the agent exists, before `start` resolves: a connector that dies in between
@@ -617,8 +631,9 @@ export function createRunner({
     };
     let started;
     try {
-      started = await adapter.start(run, { checkout: slot.path, prompt, outPath: store.outPath(runId), env, log,
-        runsDir: store.dir, onSpawn, signal: entry.abort.signal });
+      // `checkout`: the owner's checkout (the T3 project, the MCP config); `workdir`: where the agent works.
+      started = await adapter.start(run, { checkout: slot.path, workdir: view?.path ?? slot.path, prompt,
+        outPath: store.outPath(runId), env, log, runsDir: store.dir, onSpawn, signal: entry.abort.signal });
     } catch (err) {
       // Cancelled while the adapter was starting: whatever it threw (its `cancelled`, or a read the cancel cut short),
       // nothing was spawned, and the run is cancelled, not failed.
@@ -665,6 +680,17 @@ export function createRunner({
     await follow(entry);
   }
 
+  /**
+   * Removes a triage run's worktree once no agent works in it: the run ended, or never started one. An agent a
+   * stopping connector leaves running keeps it (the next connector adopts the run, or sweeps the worktree).
+   */
+  async function closeViewIfDone(entry) {
+    if (!entry.view || (entry.live && entry.handle && !entry.record.final)) return;
+    const { checkout } = entry.view;
+    entry.view = null;
+    try { await views.closeView({ home, checkout, runId: entry.record.run_id, env, log }); } catch { /* swept later */ }
+  }
+
   function runTask(entry, fn) {
     entry.task = (async () => {
       try {
@@ -673,6 +699,7 @@ export function createRunner({
         log.event("run_internal_error", { run_id: entry.record.run_id, code: typeof err?.code === "string" ? err.code : "error" });
         if (!stopped) finishRun(entry, { status: "failed", error_code: "agent_error" });
       }
+      await closeViewIfDone(entry);
     })().finally(() => {
       entry.task = null;
       forgetIfDone(entry);
@@ -837,11 +864,16 @@ export function createRunner({
           entry.handle = await adapter.reattach(rec, { outPath, log, env });
           entry.adapter = adapter;
           entry.live = true;
+          const slotOf = rec.slot_id ? loadConnector(home).slots?.[rec.slot_id] : null;
           // A headless agent still working in its checkout keeps it: runs claimed later for it wait.
-          const slot = exclusiveAdapters.includes(rec.adapter) && rec.slot_id ? loadConnector(home).slots?.[rec.slot_id] : null;
+          const slot = exclusiveAdapters.includes(rec.adapter) ? slotOf : null;
           if (slot?.path) {
             entry.checkoutKey = checkoutKey(slot.path);
             checkoutOwners.set(entry.checkoutKey, rec.run_id);
+          }
+          // A triage agent still reading its worktree keeps it until it ends.
+          if (rec.kind === "triage" && slotOf?.path && fs.existsSync(viewPath(home, rec.run_id))) {
+            entry.view = { checkout: slotOf.path };
           }
           log.event("run_reattached", { run_id: rec.run_id, adapter: rec.adapter });
           kickPoster(entry);
@@ -894,6 +926,12 @@ export function createRunner({
     /** Recovers the run files, then claims every 5 minutes (the relay's `onConnected` claims on connect). */
     async start() {
       await recover();
+      // Worktrees of triage runs no agent reads any more (a connector that died mid-run).
+      try {
+        const keep = new Set([...tracked.entries()].filter(([, e]) => e.view).map(([id]) => id));
+        const checkouts = Object.values(loadConnector(home).slots ?? {}).map((s) => s?.path).filter(Boolean);
+        await views.sweepViews({ home, checkouts, keep, env, log });
+      } catch { /* a sweep never blocks a start */ }
       interval = clock.setInterval(() => {
         try { store.prune({ keep: new Set(tracked.keys()) }); } catch { /* ignore */ }
         claim().catch(() => {});

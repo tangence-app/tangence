@@ -405,15 +405,18 @@ export function createClaudeAdapter({
       // A cancel during these reads (they take seconds) ends the start before the spawn (`ctx.signal`).
       const signal = ctx.signal;
       throwIfCancelled(signal);
-      const here = await readList(claude, ctx.checkout, signal);
+      // Where the agent works: the checkout, or a triage run's worktree of the default branch (runner.mjs). The
+      // servers are read from there, as the agent will see them.
+      const workdir = ctx.workdir ?? ctx.checkout;
+      const here = await readList(claude, workdir, signal);
       throwIfCancelled(signal);
       if (!here) throw startError("agent_error", "mcp_list_failed");
       const homeKnown = homeList ?? (cwd ? await readList(claude, cwd, signal) : null);
       throwIfCancelled(signal);
       const wanted = mcpCandidates(here, homeKnown);
-      const details = new Map(await Promise.all(wanted.map(async (n) => [n, await readGet(claude, n, ctx.checkout, signal)])));
+      const details = new Map(await Promise.all(wanted.map(async (n) => [n, await readGet(claude, n, workdir, signal)])));
       throwIfCancelled(signal);
-      const plugin = wanted.includes(OFFICIAL_PLUGIN.server) && await readOfficialPlugin(claude, ctx.checkout, signal);
+      const plugin = wanted.includes(OFFICIAL_PLUGIN.server) && await readOfficialPlugin(claude, workdir, signal);
       throwIfCancelled(signal);
       const names = trustedServers(here, homeKnown, details, { plugin });
       if (names.length === 0) throw startError("tangence_mcp_missing");
@@ -421,7 +424,7 @@ export function createClaudeAdapter({
       const argv = claudeArgv(run, { servers: names, sessionId, strict: strictMcpRequested(env) });
       throwIfCancelled(signal);
       const handle = await runs.launch({
-        runId: run.id, bin: claude, argv, cwd: ctx.checkout, input: ctx.prompt, outPath: ctx.outPath,
+        runId: run.id, bin: claude, argv, cwd: workdir, input: ctx.prompt, outPath: ctx.outPath,
         env: ctx.env ?? env, spawn,
       });
       prepare(handle, { planMode: runMode(run) === "plan", sessionId, names });
