@@ -143,10 +143,14 @@ and commits, ticks its checklist, and reports each one: In review with the commi
 released, with the reason. When it needs a decision, it asks you through Tangence; a blocking question holds the
 batch until you answer, and the next run picks it up where it stopped.
 
-**Filing.** Agents finish what is in scope in the same session. They file a task only with a reason (found outside
-the work, waiting on a date or another task, an idea, a plan step, a step only you can take, or because you asked),
-under the task they came from, and Tangence checks each one against similar open tasks first. `/tangence:file` holds
-those rules.
+**Filing.** Agents finish what an agent can finish in the same session, themselves or with a subagent, and put
+the rest in their report. They file a task only when no agent in the session can do it: it waits on a date or
+another task, needs your account, money, signature or physical device, needs its own plan, or lives where the
+session can't reach. Each filing carries its reason, sits under the task it came from, and is checked against
+similar open tasks first; a session files at most 3 a day. Subagents don't file at all, plan steps aside: in Claude
+Code the plugin's hook refuses their `create_tasks` calls (a POSIX `sh` script; on Windows it needs Git Bash), and
+they report leftovers to the agent that started them. Cursor gets the skills without the hook. `/tangence:file`
+holds those rules.
 
 When the project has this repo connected on GitHub, the batch comes with its own branch (`tangence/<name>-<id>`).
 With the project's default work style, one branch per batch, the agent creates that branch from the remote's
@@ -232,6 +236,8 @@ the CLI stores, and how to remove it: [`cli/README.md`](cli/README.md).
 | Write tools say the connection is read-only | Revoke the agent in Settings → Account → Connected agents, connect again and pick Read and write |
 | Claude Code asks you to approve a project server | Expected for a committed `.mcp.json`. Approve it, or reset with `claude mcp reset-project-choices` |
 | The tick or `/tangence:work` finds no batch | A batch with tasks an agent filed waits for your approval in Tangence, and only a batch for a repo in this checkout is taken. `list_projects` shows what is pending |
+| A subagent's `create_tasks` is refused by a hook | Expected: subagents don't file tasks, plan steps aside. They list leftovers in their report, and the agent that started them decides |
+| Claude Code on Windows shows a hook error on `create_tasks` | The plugin's hook is a `sh` script and needs Git Bash ([Git for Windows](https://git-scm.com/downloads/win)). Without it the call goes on, and the server's rules still apply |
 | The agent works in the wrong project | Add `Tangence project: <id>` to the repo's `CLAUDE.md` or `AGENTS.md` (`list_projects` shows the ids) |
 
 Docs: [tangence.app/mcp](https://tangence.app/mcp) · Support: [support@tangence.app](mailto:support@tangence.app) ·
