@@ -184,6 +184,21 @@ test("triage v2: read-only, ids only, the full v2 workflow without files or rela
   assert.ok(!scoped.includes("Secret task title"));
 });
 
+test("triage every task: untriaged scope, any route, a person's route stays, no batch of one", () => {
+  for (const name of ["triage", "triage-scoped"]) {
+    const p = buildPrompt(CASES[name]);
+    assert.match(p, /^Triage the untriaged tasks of project `prj_golden_1`/, name);
+    assert.ok(!p.includes("inbox\"]") && !p.includes("left the inbox"), `${name}: no inbox-only scope`);
+    assert.match(p, /none for a route a person set \(it stays\)/, name);
+    assert.match(p, /of 2 to 5 ready leaf delegate tasks/, name);
+    assert.match(p, /never a batch of one/, name);
+  }
+  assert.match(buildPrompt(CASES.triage), /`list_tasks` with `untriaged: true`, following `next_cursor`/);
+  const scoped = buildPrompt(CASES["triage-scoped"]);
+  assert.match(scoped, /skip any already triaged\./);
+  assert.ok(!scoped.includes("untriaged: true"), "given ids: get_tasks, not the untriaged list");
+});
+
 // A triage run's worktree of the default branch (runner.mjs, triage-view.mjs).
 test("golden: triage-view", () => golden("triage-view", buildPrompt(CASES.triage, { view: { branch: "main", fetched: true } })));
 

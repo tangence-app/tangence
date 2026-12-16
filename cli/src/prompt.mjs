@@ -178,18 +178,20 @@ export function buildPrompt(run, { session = null, view = null } = {}) {
     const taskIds = Array.isArray(run.task_ids) ? run.task_ids.map((t) => id(t, "task_ids")) : [];
     const scope = taskIds.length
       ? ` Only these tasks: ${taskIds.map((t) => `\`${t}\``).join(", ")}. Read them with \`get_tasks\` and skip any `
-        + "that left the inbox."
+        + "already triaged."
       : "";
-    parts.push(`Triage the inbox of project \`${projectId}\` with the Tangence triage skill.${scope} Read the `
+    parts.push(`Triage the untriaged tasks of project \`${projectId}\` with the Tangence triage skill.${scope} Read the `
       + `code and the project's tasks; don't edit code or files. ${LINES.nobody}`);
     parts.push("Without the Tangence triage skill, use the Tangence MCP tools in this order: `get_project` with "
       + `project_id \`${projectId}\` (its labels, worktrees and proposed batches); `
-      + (taskIds.length ? "`get_tasks` with the ids above; " : "`list_tasks` with route [\"inbox\"], following "
+      + (taskIds.length ? "`get_tasks` with the ids above; " : "`list_tasks` with `untriaged: true`, following "
         + "`next_cursor` to the end, then `get_tasks` for the full tasks; ")
       + "`list_tasks` with limit 100 and sort \"updated\" for the open tasks, as context only; then one "
-      + "`triage_tasks` call per 50 assessments: route, priority, labels, hard `blocked_by`/`blocks`, `parent_id`, "
-      + "`branch` for an active worktree, `drop_reason` only for a task an agent filed, and `new_batches`/"
-      + "`add_to_batches` for ready leaf delegate tasks; no `files` or `related_to`. A task a person wrote that "
+      + "`triage_tasks` call per 50 assessments: a route for an inbox task, the same or a better one for a route an "
+      + "agent set, none for a route a person set (it stays); priority, labels, hard `blocked_by`/`blocks`, "
+      + "`parent_id`, `branch` for an active worktree, `drop_reason` only for a task an agent filed, and "
+      + "`new_batches`/`add_to_batches` of 2 to 5 ready leaf delegate tasks that go together (same parent, branch "
+      + "or files, or a blocker chain), never a batch of one; no `files` or `related_to`. A task a person wrote that "
       + "looks obsolete goes to schedule with hold \"decision\" and a `triage_drop` ask. "
       + LINES.data);
     const reads = viewLine(view);
