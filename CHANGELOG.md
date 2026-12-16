@@ -2,7 +2,7 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
-## 2.5.0 (unreleased)
+## 2.5.0 (2026-12-16)
 
 Triage assesses every new task, whoever filed it, and batches only tasks that go together. Needs the Tangence
 server with the triage marker (`list_tasks` with `untriaged`, `pending.untriaged`, `triaged_at` on tasks).
