@@ -2,7 +2,7 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
-## 2.6.0 (unreleased)
+## 2.6.0 (2026-12-16)
 
 Agents do the work instead of filing it. Needs the Tangence server with the agent-filing rules (`create_tasks` with
 `blocker` and `step`, and the skip reasons `blocker_required`, `step_required`, `check_in_required` and
