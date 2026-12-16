@@ -29,9 +29,9 @@ don't finish bury the user's own captures under follow-ups nobody does. So the f
 | `human` | A step only a person can take: a device, their login, paying, signing (its route becomes `do`) | `why_not_now`: what they must do | "OK the dry run before the real run": that's an ask on your work |
 | `asked` | The user asked for this task in this conversation | | Anything you decided to file yourself |
 
-Only tasks the user makes in Tangence (the app, its chat) start without a tap. Every task an agent files, `asked`
-included, waits for the user to approve its batch, unless the project auto-starts all tasks. Use `asked` only when
-the user asked.
+Every task goes through triage, whoever files it; the route you give is a suggestion triage confirms or changes.
+By default, what triage makes ready goes to agents with no tap; a project can keep agents' tasks, `asked` included,
+for the user's approval. Use `asked` only when the user asked.
 
 ## File it well
 

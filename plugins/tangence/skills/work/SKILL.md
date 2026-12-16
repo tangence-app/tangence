@@ -5,10 +5,10 @@ description: Take the next approved Tangence batch for this repo (or resume one 
 
 # Work a Tangence batch
 
-A batch is a few delegated tasks that fit one session or one PR. Tangence forms it and the user approves it (tasks
-an agent filed need their tap). You claim it so a parallel agent can't take the same batch, do the tasks in this
-repository, and report each one back to Tangence: completed, with what changed and where it went, or released,
-with why. Questions on the way go to the user through `ask`; findings outside the batch follow the `file` skill.
+A batch is a few delegated tasks that fit one session or one PR, or a single queued task. Tangence forms it and
+approves it as the project's settings say (a project can keep agents' tasks for the user's tap). You claim it so a
+parallel agent can't take the same batch, do the tasks in this repository, and report each one back to Tangence:
+completed, with what changed and where it went, or released, with why. Questions on the way go to the user through `ask`; findings outside the batch follow the `file` skill.
 
 ## Rules
 
@@ -62,8 +62,9 @@ the server has no `check_in` tool.
   1), for code here only. A batch the user named is in `get_project`; one Tangence sent you: [`sent.md`](sent.md).
 - **Resume first.** `batch.resume: true` is a batch this connection already holds whose blocking asks are answered.
   Read `batch.answers`, then carry on where it stopped (step 3's `start_batch` returns your claim and extends it).
-- If `batch` is `null`, show what `pending` says is waiting: `proposed` batches wait on the user's tap in Tangence,
-  `claimed` ones on another session or an answer. When the project has inbox tasks, suggest `/tangence:triage`. Stop.
+- If `batch` is `null`, show what `pending` says is waiting: `proposed` batches wait for approval in Tangence,
+  `claimed` ones on another session or an answer. When the project has untriaged tasks, suggest `/tangence:triage`.
+  Stop.
 - Show the batch: its `kind`, name, rationale, and each task's title, route note, checklist and files. A `plan`
   batch: claim it (step 3), then follow [`plan-batch.md`](plan-batch.md) instead of steps 4 to 6.
 

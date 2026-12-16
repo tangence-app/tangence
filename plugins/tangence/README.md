@@ -7,17 +7,17 @@ task In review until its PR is merged. You keep your attention on the decisions.
 
 ## Skills
 
-- **`/tangence:triage`** routes the tasks in a project's inbox. For each one, the agent reads the code it touches
-  and picks a route (delegate to an agent, a plan or a decision first, yours to do, or an idea) with a short note,
-  a priority, labels, hard blockers and, when it belongs there, an active branch. It drops noise an agent filed,
-  asks you before dropping a task you wrote, and proposes batches of the tasks ready for an agent. It never edits
-  code while routing.
+- **`/tangence:triage`** assesses every new task in a project, whoever filed it. For each one, the agent reads the
+  code it touches and picks a route (delegate to an agent, a plan or a decision first, yours to do, or an idea), or
+  confirms the one an agent filed it with, and keeps a route you set. It adds a short note, a priority, labels,
+  hard blockers and, when it belongs there, an active branch. It drops noise an agent filed, asks you before
+  dropping a task you wrote, and batches ready tasks that go together. It never edits code while routing.
 - **`/tangence:work`** takes the next approved batch for this repo, or resumes one whose questions you answered,
   claims it so no other agent takes it too, does each task following your repo's rules for tests and commits, and
   reports each one: In review with its commits, or handed back with the reason. When the project has this repo
   connected on GitHub, each batch gets its own branch and, with the one-branch-per-batch setting, the agent pushes
   that branch and opens a PR. Merging stays yours; the merge moves the tasks to done.
-- **`/tangence:tick`** is one scheduled pass for this checkout: route the inbox, resume or start at most one batch.
+- **`/tangence:tick`** is one scheduled pass for this checkout: triage new tasks, resume or start at most one batch.
   When nothing waits it makes one call and stops. The repository README says how to schedule it.
 - **`/tangence:file`** holds the rules for leftovers: finish what is in scope now, file a task only with a reason,
   ask you through Tangence when no one is reading, and drop a duplicate rather than delete it.
