@@ -2,7 +2,7 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 2.4.1 (2026-12-16)
 
 A triage reads the default branch as it is now, not the branch your checkout happens to be on.
 
@@ -18,6 +18,8 @@ A triage reads the default branch as it is now, not the branch your checkout hap
   a connector that stopped mid-run are removed on the next start.
 - No default branch known (none in `tangence repo add`'s record, no `origin/HEAD`, `main` or `master`), or no such
   remote branch: the triage reads the checkout as before.
+- The connector sends its version with its capabilities, so Tangence shows the version a machine runs after an
+  upgrade, not the one it was paired with (needs the Tangence server of 2026-12-16 or later; an older one ignores it).
 
 ## 2.4.0 (2026-12-16)
 

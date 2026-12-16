@@ -348,7 +348,7 @@ async function runConnector(d, { asService, home, creds, relayUrl, log }) {
   ensureDir(home);
   ensureDir(paths(home).runs);
   const registry = d.registry ?? await defaultRegistry({ env: d.env, log, home, relayUrl });
-  const sync = createManifestSync({ api, home, registry, log, ...(d.git ? { git: d.git } : {}) });
+  const sync = createManifestSync({ api, home, registry, log, cliVersion: VERSION, ...(d.git ? { git: d.git } : {}) });
   const runner = createRunner({
     api, home, registry, store: createRunsStore({ dir: paths(home).runs }), probes: () => sync.probes(), log,
     env: d.env, onLoad: (n) => relay?.sendLoad(n), onRevoked: revokedBy,

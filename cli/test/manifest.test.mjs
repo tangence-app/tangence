@@ -86,6 +86,25 @@ test("sync: sent on start, every 5 minutes only when changed, and on a catalog c
   assert.deepEqual(clock.pending(), []);
 });
 
+test("sync: cli_version rides with each send but stays out of the hash", async (t) => {
+  const { dir, cleanup } = tempDir();
+  t.after(cleanup);
+  saveConnector(dir, defaultConnector({ label: "Linux" }));
+  const puts = [];
+  const api = { putCapabilities: async (m) => { puts.push(m); return { accepted: true, changed: true }; } };
+  const clock = manualClock();
+  const registry = createRegistry([createFakeAdapter({ kind: "claude_code" })]);
+  const sync = createManifestSync({ api, home: dir, registry, clock, cliVersion: "9.8.7" });
+  const first = await sync.sync({ force: true });
+  assert.equal(puts[0].cli_version, "9.8.7");
+  const { cli_version: _v, ...manifest } = puts[0];
+  assert.equal(first.hash, manifestHash(manifest), "hash covers the manifest only");
+  assert.equal((await sync.sync()).sent, false, "same manifest, nothing sent");
+  const bare = createManifestSync({ api, home: dir, registry, clock });
+  await bare.sync({ force: true });
+  assert.ok(!("cli_version" in puts[1]), "no version given, no field");
+});
+
 test("sync: a failed send is retried at the next tick; a 401 propagates", async (t) => {
   const { dir, cleanup } = tempDir();
   t.after(cleanup);

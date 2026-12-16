@@ -123,13 +123,14 @@ export function buildManifest({ cfg, probes, missing = [] }) {
 }
 
 /**
- * Keeps the backend's copy of the manifest current.
+ * Keeps the backend's copy of the manifest current. `cliVersion` (this package's version) is sent with each manifest
+ * but kept out of its hash.
  * @returns {{start(): Promise<void>, stop(): void, sync({force}?): Promise<{sent: boolean, hash: string}>,
  *   probes(): Map<string, object>, missing(): string[]}}
  */
 export function createManifestSync({
   api, home, registry, log = silentLogger, git = runGit, intervalMs = MANIFEST_INTERVAL_MS,
-  clock = { setInterval, clearInterval }, probeTimeoutMs = PROBE_TIMEOUT_MS,
+  clock = { setInterval, clearInterval }, probeTimeoutMs = PROBE_TIMEOUT_MS, cliVersion = null,
 }) {
   let lastSent = null;
   let latest = new Map();
@@ -161,7 +162,9 @@ export function createManifestSync({
     const hash = manifestHash(manifest);
     if (!force && hash === lastSent) return { sent: false, hash };
     try {
-      const res = await api.putCapabilities(manifest);
+      // `cli_version` rides along outside the hash: the backend keeps the machine's version current with it, and the
+      // forced send at start carries a fresh version after an upgrade.
+      const res = await api.putCapabilities(cliVersion ? { ...manifest, cli_version: cliVersion } : manifest);
       lastSent = hash;
       log.event("manifest_sent", { changed: res?.changed === true, count: manifest.repos.length });
       return { sent: true, hash };
