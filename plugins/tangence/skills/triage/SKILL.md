@@ -95,6 +95,10 @@ stop for the user partway (OK a production step, pick wording) is still `delegat
 - Filed by an agent (anything but `owner`) and clearly noise, obsolete (a check on work since merged) or a
   duplicate: drop it with `drop_reason` (`obsolete`, `duplicate` with `duplicate_of`, `declined` or `other`) and
   no `route`. Not when a person set its route: that one stays, and your report says it looks like noise.
+- Noise includes an agent's own filing (not `asked`) that breaks the filing rules: a check of the filer's own
+  work, a decision or budget approval (that was an `ask`), or a `found` task whose `why_not_now` names no real
+  blocker, only scope, branch or an unknown cause (not that it needs its own plan or lives where that session
+  couldn't reach). A missing `origin.blocker` alone isn't noise: tasks filed before that rule have none.
 - Written by a person (`owner`) and looking already fixed, obsolete or duplicated: never drop it. Route it
   `schedule` + `hold: "decision"`, with the evidence (the commit, the file, the other task) in the `note`. Step 5
   sends the user a `triage_drop` ask about it.
@@ -144,11 +148,9 @@ parent, work on the same target branch, changes to the same files, or a blocker 
    answers (drop it, keep it as delegate, keep it as do), and an unanswered ask never drops the task.
 3. When no one is reading (a run Tangence sent you, the `tick` skill) and a task is held for another decision, you
    may also `ask` that choice: `kind: "choice"`, the `task_id` and the options you found.
-- Pass a new `idempotency_key` (≤ 64 characters), such as `triage-<UTC timestamp>-<n>`, on every write that takes
-  one: `create_tasks`, `update_tasks`, `triage_tasks`, `complete_tasks`, `release_tasks`, `ask`, `delete_tasks`,
-  `undo_changes`. Reads, `start_batch` and `check_in` take no key, and an argument a tool doesn't list fails. Reuse a
-  key only to retry that exact call: the server keeps each key for 24 hours with its arguments, and the same key
-  with other arguments fails with `idempotency_mismatch`.
+- Pass a new `idempotency_key` (≤ 64 characters), such as `triage-<UTC timestamp>-<n>`, on `triage_tasks` and `ask`;
+  reads and `check_in` take none. Reuse a key only to retry that exact call: the server keeps it 24 hours with its
+  arguments, and the same key with other arguments fails with `idempotency_mismatch`.
 - Read `results`. `skipped` is expected for a task whose route a person set (`routed`: send it again without
   `route` or `hold`, in a new call), a closed or claimed one, an owner's task you tried to drop
   (`owner_task_protected`: route it as step 3 says, in a new call) or a batch whose tasks don't fit
