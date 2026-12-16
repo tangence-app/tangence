@@ -2,6 +2,24 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.5.0 (unreleased)
+
+Triage assesses every new task, whoever filed it, and batches only tasks that go together. Needs the Tangence
+server with the triage marker (`list_tasks` with `untriaged`, `pending.untriaged`, `triaged_at` on tasks).
+
+- `/tangence:triage` reads the project's untriaged tasks (`list_tasks` with `untriaged: true`), whatever their
+  route, not only the inbox. A route an agent filed a task with is a suggestion: triage confirms or changes it, and
+  sends a job only you can do (a device check, watching a release) to `do` or `schedule`, or drops it. A route you
+  set stays: triage only fills the task in (priority if unset, labels, blockers, parent, branch, a batch).
+- A batch holds 2 to 5 ready delegate tasks that gain from being done together: the same parent, the same branch,
+  the same files, or a blocker chain. A lone ready task gets no batch; Tangence queues it on its own. A queued
+  single task (`ticket: true` in `get_project`'s batches) can be pulled into a batch.
+- `/tangence:tick` triages when `pending.untriaged` is above 0, instead of `pending.inbox`.
+- `/tangence:file` and `/tangence:work` no longer say agents' tasks wait for your tap: by default, what triage makes
+  ready goes to agents without one (the project setting can still keep agents' tasks for your approval).
+- The connector's triage prompt says the same: the untriaged tasks of the project, `list_tasks` with
+  `untriaged: true` in the fallback, and a run scoped to task ids skips any already triaged.
+
 ## 2.4.1 (2026-12-16)
 
 A triage reads the default branch as it is now, not the branch your checkout happens to be on.
