@@ -76,11 +76,9 @@ open the files. Check whether it is already fixed or overtaken. Then look at who
   a phone, watching a release, a step in their account) is not agent work: route it `do`, or `schedule` with a
   decision hold, or drop it when it is noise or obsolete.
 - **A person's route:** anything else (`triage.by.kind` `user` or `chat`, or no `triage` and an `author` that isn't
-  `agent`). Send no `route` and no `hold`; the task keeps its route and gets the rest of the assessment (note,
-  priority, labels, blockers, parent, branch, a batch). If the route looks wrong, say so in your report.
-- **Unsure:** send no `route`. A routed task keeps its route either way.
-
-The routes:
+  `agent`), and any route when you can't tell. Send no `route` and no `hold`; the task keeps its route and gets
+  the rest of the assessment (note, priority, labels, blockers, parent, branch, a batch). If the route looks wrong,
+  say so in your report.
 
 | Route | Use it when |
 |---|---|
@@ -121,7 +119,7 @@ A batch is 2 to 5 tasks one agent does together: one session, one branch, one PR
 `delegate` tasks**: routed `delegate` in this call or before, not waiting on a date or an open blocker, with no open
 sub-tasks and no open blocking ask. And only tasks that gain from being done together: sub-tasks of the same
 parent, work on the same target branch, changes to the same files, or a blocker chain (one unblocks the next).
-**A lone ready task gets no batch:** Tangence queues it for an agent on its own.
+**A lone ready task gets no batch:** Tangence queues it on its own. Batches are optional; a poor one costs a review.
 - **Join a batch first.** A `proposed` batch in `get_project` with `curated_at` null that a ready task fits (same
   parent, branch or files): `add_to_batches` with its `batch_id` and the `task_ids`. A batch the user edited
   (`curated_at` set) is theirs: leave it. A queue ticket (`ticket: true`) is not a batch you add to: when its task
@@ -135,8 +133,6 @@ parent, work on the same target branch, changes to the same files, or a blocker 
   - Tasks that only share an area, and parts of unrelated epics: no, unless they share a worktree or would
     conflict as two PRs.
   - Never two different target branches in one batch.
-- Batches are optional: Tangence queues a ready task you leave out on its own, and a poor batch costs the user a
-  review.
 
 ## 5. Record
 
