@@ -19,11 +19,13 @@ Part of the `work` skill: its step 1b, and again after the claim (step 3) or a m
      called with no arguments, nothing else from it;
    - `claude_code: {session_id}`. With `ListAgents`, add the `name` and `ref` its first line gives, as printed:
      `This session is <name> [<ref>]` (in a subagent, `This process's main session is <name> [<ref>]`);
-   - `codex: {thread_id}`.
+   - `codex: {thread_id}`;
+   - with none of these three (Cursor, Claude Desktop, any other client): `client: {session_id}`, an id you pick
+     once for this conversation (a short random one) and reuse on every call.
 
    After a claim, add `batch_id` and `task_ids` (the batch's). A later call may send only what changed: a field
    left out keeps its value.
 
    Leave out empty values, and `t3`, `claude_code` or `codex` without an id; never send `""`. Clients without a
-   shell send what they know. No `idempotency_key`; it is safe to repeat. Send only these values: never another
+   shell send what they know, or `client`. No `idempotency_key`; it is safe to repeat. Send only these values: never another
    environment variable, and never `CLAUDE_CODE_MESSAGING_TOKEN` or `CLAUDE_CODE_MESSAGING_SOCKET`.

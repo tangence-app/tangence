@@ -2,6 +2,33 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.6.0 (unreleased)
+
+Agents do the work instead of filing it. Needs the Tangence server with the agent-filing rules (`create_tasks` with
+`blocker` and `step`, and the skip reasons `blocker_required`, `step_required`, `check_in_required` and
+`session_budget`).
+
+- A new Claude Code hook: subagents don't file Tangence tasks. A `create_tasks` call from a subagent (the hook input
+  carries `agent_id`) or from a T3 Code delegated thread is refused unless every task is a `plan` step, and the
+  subagent is told to finish the work if it's in reach, or list it under Leftovers in its report for the agent that
+  started it. Main sessions are untouched. It is a POSIX `sh` script with no other dependency; on Windows it runs in
+  Git Bash, and without Git Bash it doesn't run (the server's rules still apply). Cursor gets the skills, not the
+  hook: its hooks can't tell a subagent's call apart.
+- `/tangence:file` is rewritten around leftovers: do it now (yourself or with a subagent), else put it in your
+  report, else `ask`, and file a task only when no agent in the session can do it. It lists what is never filed
+  (checks of your own change, inherited or flaky test failures, nits, decisions and budget approvals, anything whose
+  only reason is scope or branch), the new `blocker` (`needs_plan`, `out_of_reach`) and `step` (`account`,
+  `payment`, `signature`, `device`), the check-in a filing needs, and the session budget (3 a day). Its trigger no
+  longer says "when you'd leave a follow-up for later".
+- `/tangence:work` and a run Tangence sends do work found outside the batch when it's in reach, and put a check
+  they didn't make in the task's summary as `Not checked: …`. The connector's batch prompt says the same, and asks
+  subagents for a Leftovers list.
+- `/tangence:triage` drops an agent's task that breaks the filing rules (a `found` whose reason is only scope,
+  branch or an unknown cause, a check of the filer's own work, a decision) as noise. A task you wrote stays
+  protected.
+- A client with no T3, Claude Code or Codex session id (Cursor, Claude Desktop) checks in with an id it picks for
+  the conversation (`client: {session_id}`), so it can file too.
+
 ## 2.5.0 (2026-12-16)
 
 Triage assesses every new task, whoever filed it, and batches only tasks that go together. Needs the Tangence

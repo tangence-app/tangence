@@ -1,0 +1,17 @@
+{
+  "description": "Subagents don't file Tangence tasks, plan steps aside: they report leftovers to the agent that started them.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^mcp__(plugin_tangence_)?tangence__create_tasks$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/subagent-filing.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

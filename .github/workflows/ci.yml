@@ -35,6 +35,9 @@ jobs:
       - name: Manifests and JSON
         run: node scripts/check-manifests.mjs
 
+      - name: Plugin hook (subagents don't file tasks)
+        run: node --test scripts/hook.test.mjs
+
       - name: Install Claude Code
         run: npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
@@ -49,6 +52,24 @@ jobs:
 
       - name: mcp-publisher validate
         run: ./mcp-publisher validate server.json
+
+  hook-macos:
+    # The plugin's hook is a POSIX sh script: run its tests on macOS too (BSD awk, macOS's /bin/sh). The validate job
+    # runs them on Ubuntu.
+    runs-on: macos-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+
+      - name: Plugin hook (subagents don't file tasks)
+        run: node --test scripts/hook.test.mjs
 
   cli:
     # The connector CLI supports Node 22.4+ (engines in cli/package.json): test the oldest major and the current one.

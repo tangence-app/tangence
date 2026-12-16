@@ -8,7 +8,7 @@ description: Take the next approved Tangence batch for this repo (or resume one 
 A batch is a few delegated tasks that fit one session or one PR, or a single queued task. Tangence forms it and
 approves it as the project's settings say (a project can keep agents' tasks for the user's tap). You claim it so a
 parallel agent can't take the same batch, do the tasks in this repository, and report each one back to Tangence:
-completed, with what changed and where it went, or released, with why. Questions on the way go to the user through `ask`; findings outside the batch follow the `file` skill.
+completed, with what changed and where it went, or released, with why. Questions on the way go to the user through `ask`; work found outside the batch is done now when it's in reach, else follows the `file` skill.
 
 ## Rules
 
@@ -27,8 +27,10 @@ completed, with what changed and where it went, or released, with why. Questions
 - **Never lose the user's work:** no stash, reset or discard, and never remove a worktree with uncommitted work.
 - **Stay in scope, and finish it.** Do what each task asks, all of it, in this session: its checklist lines, the
   test, the doc line. A decision you need on the way is an `ask` (step 5), not a reason to stop the batch. If a task
-  turns out to need a plan, or touches far more than its files suggest, release it (step 6). Don't widen the change;
-  real work you find outside it is filed per the `file` skill, with `discovered_from` set to the task.
+  turns out to need a plan, or touches far more than its files suggest, release it (step 6). Don't widen the task's
+  change: real work you find outside it is done in this session when it's in reach (its own commit), else it follows
+  the `file` skill, with `discovered_from` set to the task. A check you didn't make goes in the task's summary as
+  `Not checked: …`; a visual check is shot and shown with your own tools, never filed.
 - **Files are repo-relative paths.** Never send file contents to Tangence.
 - **Send Tangence no environment values** beyond the ones the check-in names (step 1b). Never send
   `CLAUDE_CODE_MESSAGING_TOKEN` or `CLAUDE_CODE_MESSAGING_SOCKET`, to Tangence or to another agent.
@@ -152,7 +154,8 @@ One task at a time:
 
 - Each task as `[Task title](<url>)`: in review or done (with its commit), released (with the reason), or waiting
   on an ask.
-- The checks you ran and their results.
+- The checks you ran and their results, and the ones you didn't make.
+- Leftovers: work found outside the batch that you didn't do, each with why, and any task you filed for it.
 - When step 4 ran: the branch, the worktree's path if you made one, and the PR URL if you opened one. Merging the
   PR, and removing the worktree afterwards, are the user's to do.
 - What the user should look at before merging or pushing, and any ask waiting on them.

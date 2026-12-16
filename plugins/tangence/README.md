@@ -19,8 +19,25 @@ task In review until its PR is merged. You keep your attention on the decisions.
   that branch and opens a PR. Merging stays yours; the merge moves the tasks to done.
 - **`/tangence:tick`** is one scheduled pass for this checkout: triage new tasks, resume or start at most one batch.
   When nothing waits it makes one call and stops. The repository README says how to schedule it.
-- **`/tangence:file`** holds the rules for leftovers: finish what is in scope now, file a task only with a reason,
-  ask you through Tangence when no one is reading, and drop a duplicate rather than delete it.
+- **`/tangence:file`** holds the rules for leftovers: finish what an agent can finish now, put the rest in the
+  report, ask you through Tangence when no one is reading, file a task only when no agent in the session can do it,
+  and drop a duplicate rather than delete it.
+
+## Subagents don't file tasks
+
+The plugin adds one hook, in Claude Code: when a subagent calls `create_tasks`, it is refused unless every task is
+a `plan` step, and the subagent is told to finish the work if it's in reach, or list it under Leftovers in its
+report. The agent that started it decides. A T3 Code delegated thread counts as a subagent. Your main session files
+as before, under the `file` skill's rules.
+
+- The hook is a POSIX `sh` script ([`hooks/subagent-filing.sh`](hooks/subagent-filing.sh)), with no `jq`, Node or
+  Python. On Windows, Claude Code runs hooks in Git Bash ([hooks reference](https://code.claude.com/docs/en/hooks));
+  without Git Bash it falls back to PowerShell, the script doesn't run, and the Tangence server's own rules still
+  apply.
+- It covers the plugin's own server and a user-level server named `tangence`. A Tangence server you added under
+  another name isn't covered; the server's own rules still apply there.
+- Cursor gets the skills, not the hook: its hook input marks no subagent's tool call, and on Windows it runs hooks
+  through PowerShell ([Cursor hooks](https://cursor.com/docs/agent/hooks)).
 
 The skills find the project from a `Tangence project: <id>` line in your repo's `CLAUDE.md` or `AGENTS.md`, or
 from the repo's GitHub remote when a project has that repo connected. If neither gives one, the agent asks which
