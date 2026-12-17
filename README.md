@@ -113,6 +113,7 @@ connection; on a read-only connection they return a message saying how to reconn
 | `ask` | write | Ask you a question, a choice, a review or an approval |
 | `delete_tasks` | write | Delete up to 20 tasks filed by mistake; each needs its current title |
 | `undo_changes` | write | Undo a change set this connection made in the last 7 days |
+| `upload_images` | write | Get one upload link per image, to attach screenshots to a task, a completion or an ask |
 | `cleanup_board` | read | One project's board for a cleanup: open tasks (yours and agents'), recent closes, batches, asks, and what changed |
 | `cleanup_tasks` | write | Record a cleanup as one change set: close shipped tasks, drop or merge agents' noise, group, clean batches, ask you about yours |
 
