@@ -136,11 +136,13 @@ export function parentLine(sentAs, { subagents, planned = false, planning = fals
   const parentId = sentAs?.parent_id;
   if (typeof parentId !== "string" || !ID.test(parentId)) return "";
   const how = subagents ? "implement it with subagents" : "implement it";
+  // Where the plan file goes matches skills/work/parent-batch.md: the repo's rules, else docs/<topic>-plan.md.
+  const where = "where the repo's rules say (else `docs/<topic>-plan.md`)";
   const plan = planning
-    ? "Your plan covers the whole task; once it's approved, save it as a file under `docs/` in the repo, then "
+    ? `Your plan covers the whole task; once it's approved, save it as a file ${where}, then `
     : planned
-      ? "Save your approved plan as a file under `docs/` in the repo if it isn't one yet, then "
-      : "First write a plan file for the whole task under `docs/` in the repo, then ";
+      ? `Save your approved plan as a file ${where} if it isn't one yet, then `
+      : `First write a plan file for the whole task ${where}, then `;
   return `This batch is the open sub-tasks of task \`${parentId}\`, sent as one run. ${plan}`
     + `${how}, closing each sub-task with \`complete_tasks\` as it lands.`;
 }

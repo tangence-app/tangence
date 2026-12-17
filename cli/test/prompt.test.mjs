@@ -236,18 +236,18 @@ test("triage view line: the branch it reads, fresh or as last fetched; nothing w
     "only a triage reads a worktree");
 });
 
-test("a parent send (sent_as): a plan file under docs/, then the sub-tasks land one by one; nothing in headless plan mode", () => {
+test("a parent send (sent_as): a plan file where the repo's rules say, then the sub-tasks land one by one; nothing in headless plan mode", () => {
   const sent = { sent_as: { parent_id: "t_golden_parent" } };
   const work = buildPrompt(batch({}, sent));
   const line = parentLine(sent.sent_as, { subagents: true });
   assert.ok(work.includes(line), "work mode carries the line");
   assert.match(line, /open sub-tasks of task `t_golden_parent`/);
-  assert.match(line, /First write a plan file for the whole task under `docs\/`[^]*implement it with subagents, closing each sub-task with `complete_tasks` as it lands\./);
+  assert.match(line, /First write a plan file for the whole task where the repo's rules say \(else `docs\/<topic>-plan\.md`\)[^]*implement it with subagents, closing each sub-task with `complete_tasks` as it lands\./);
   assert.ok(work.indexOf(line) < work.indexOf("Without the Tangence work skill"), "before the work order");
   assert.match(buildPrompt(batch({ use_subagents: false }, sent)), /then implement it, closing each sub-task/);
   // The approved plan's continue run: the plan exists, so only its file is asked for.
   const cont = buildPrompt({ ...CASES["continue-approved"], ...sent });
-  assert.match(cont, /Save your approved plan as a file under `docs\/` in the repo if it isn't one yet/);
+  assert.match(cont, /Save your approved plan as a file where the repo's rules say \(else `docs\/<topic>-plan\.md`\) if it isn't one yet/);
   // Headless plan mode plans first, and so does a plan revision; the line would ask for a file edit they forbid.
   for (const run of [batch({ plan_mode: true }, sent), { ...CASES["continue-changes"], ...sent }]) {
     assert.ok(!buildPrompt(run).includes("sent as one run"), JSON.stringify(run.target));
@@ -262,11 +262,11 @@ test("a parent send planned in the session (T3 Code plan mode): the plan covers 
   const prompt = buildPrompt(batch({ adapter: "t3_code", plan_mode: true }, sent));
   const line = parentLine(sent.sent_as, { subagents: true, planning: true });
   assert.ok(prompt.includes(line), "the interactive plan prompt carries the line");
-  assert.match(line, /open sub-tasks of task `t_golden_parent`, sent as one run\. Your plan covers the whole task; once it's approved, save it as a file under `docs\/` in the repo, then implement it with subagents, closing each sub-task with `complete_tasks` as it lands\./);
+  assert.match(line, /open sub-tasks of task `t_golden_parent`, sent as one run\. Your plan covers the whole task; once it's approved, save it as a file where the repo's rules say \(else `docs\/<topic>-plan\.md`\), then implement it with subagents, closing each sub-task with `complete_tasks` as it lands\./);
   assert.ok(prompt.indexOf(line) > prompt.indexOf("Plan mode: plan the batch first"), "after the plan-mode line");
   assert.ok(prompt.indexOf(line) < prompt.indexOf("Read the batch with"), "before the read order");
   assert.match(buildPrompt(batch({ adapter: "t3_code", plan_mode: true, use_subagents: false }, sent)),
-    /save it as a file under `docs\/` in the repo, then implement it, closing each sub-task/);
+    /save it as a file where the repo's rules say \(else `docs\/<topic>-plan\.md`\), then implement it, closing each sub-task/);
   assert.ok(!buildPrompt(batch({ adapter: "t3_code", plan_mode: true }, sent)).includes("First write a plan file"));
 });
 
