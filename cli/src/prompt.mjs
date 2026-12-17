@@ -111,6 +111,22 @@ function workOrder(batchId, projectId, headless) {
     + `${LINES.leftovers} ${LINES.data}` + (headless ? ` ${LINES.ownCheckout}` : "");
 }
 
+/**
+ * A parent send (`run.sent_as`, forge-ai D7): the batch is a task's open sub-tasks, sent as one run. Until the work
+ * skill has its parent instructions, two lines: where the plan goes, then how the sub-tasks land. "" for any other
+ * batch. `planned`: the plan is already approved (a continue run), so only its file is asked for.
+ */
+export function parentLine(sentAs, { subagents, planned = false }) {
+  if (sentAs == null) return "";
+  const parentId = id(sentAs.parent_id, "sent_as.parent_id");
+  const how = subagents ? "implement it with subagents" : "implement it";
+  return `This batch is the open sub-tasks of task \`${parentId}\`, sent as one run. `
+    + (planned
+      ? "Save your approved plan as a file under `docs/` in the repo if it isn't one yet, then "
+      : "First write a plan file for the whole task under `docs/` in the repo, then ")
+    + `${how}, closing each sub-task with \`complete_tasks\` as it lands.`;
+}
+
 function readOrder(batchId, projectId) {
   return "Read the batch with `get_project` (project_id "
     + `\`${projectId}\`, where batch \`${batchId}\` is listed) and its tasks with \`get_tasks\`. ${LINES.data}`;
@@ -118,7 +134,7 @@ function readOrder(batchId, projectId) {
 
 /**
  * @param {object} run  the claimed run: {kind: "batch"|"triage"|"continue", project_id, batch_id?, task_ids?, note?,
- *   target: {adapter, plan_mode, use_subagents}}
+ *   sent_as?: {parent_id} (a parent send), target: {adapter, plan_mode, use_subagents}}
  * @param {object} [o]
  * @param {{client: string, id: string}|null} [o.session]  the session id the adapter fixed before the start
  * @param {{branch: string, fetched: boolean}|null} [o.view]  a triage run's worktree at `origin/<branch>`
@@ -142,6 +158,8 @@ export function buildPrompt(run, { session = null, view = null } = {}) {
       parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\`. ${LINES.nobody} Use the `
         + "Tangence MCP and follow the Tangence work skill from its step 3 for this batch: call `start_batch` with "
         + `this batch id. ${LINES.noOther}`);
+      const parent = parentLine(run.sent_as, { subagents: target.use_subagents === true });
+      if (parent) parts.push(parent);
       parts.push(workOrder(batchId, projectId, !interactive));
     } else if (interactive) {
       parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\`. ${LINES.nobody} The owner `
@@ -166,6 +184,8 @@ export function buildPrompt(run, { session = null, view = null } = {}) {
       parts.push(`The owner approved your plan in Tangence. Follow your plan: work batch \`${batchId}\` in project `
         + `\`${projectId}\` with the Tangence work skill from its step 3: call \`start_batch\` with this batch id`
         + `${interactive ? " before any edit" : ""}. ${LINES.noOther} ${LINES.nobody}`);
+      const parent = parentLine(run.sent_as, { subagents: target.use_subagents === true, planned: true });
+      if (parent) parts.push(parent);
       parts.push(workOrder(batchId, projectId, !interactive));
     } else {
       parts.push(`The person who sent this batch asked for changes to your plan for batch \`${batchId}\` in project `

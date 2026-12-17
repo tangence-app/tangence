@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildPrompt, fenceNote, sessionLine, viewLine, PromptError, LINES } from "../src/prompt.mjs";
+import { buildPrompt, fenceNote, sessionLine, viewLine, parentLine, PromptError, LINES } from "../src/prompt.mjs";
 
 const GOLDEN = path.join(path.dirname(fileURLToPath(import.meta.url)), "golden");
 // Fixture ids that aren't 24-hex (check-forbidden.sh rejects those in tracked files).
@@ -212,4 +212,29 @@ test("triage view line: the branch it reads, fresh or as last fetched; nothing w
   assert.equal(buildPrompt(CASES.triage, { view: null }), buildPrompt(CASES.triage), "no view: the prompt as before");
   assert.ok(!buildPrompt(CASES.batch, { view: { branch: "main", fetched: true } }).includes("read-only copy"),
     "only a triage reads a worktree");
+});
+
+test("a parent send (sent_as): a plan file under docs/, then the sub-tasks land one by one; nothing in plan mode", () => {
+  const sent = { sent_as: { parent_id: "t_golden_parent" } };
+  const work = buildPrompt(batch({}, sent));
+  const line = parentLine(sent.sent_as, { subagents: true });
+  assert.ok(work.includes(line), "work mode carries the line");
+  assert.match(line, /open sub-tasks of task `t_golden_parent`/);
+  assert.match(line, /First write a plan file for the whole task under `docs\/`[^]*implement it with subagents, closing each sub-task with `complete_tasks` as it lands\./);
+  assert.ok(work.indexOf(line) < work.indexOf("Without the Tangence work skill"), "before the work order");
+  assert.match(buildPrompt(batch({ use_subagents: false }, sent)), /then implement it, closing each sub-task/);
+  // The approved plan's continue run: the plan exists, so only its file is asked for.
+  const cont = buildPrompt({ ...CASES["continue-approved"], ...sent });
+  assert.match(cont, /Save your approved plan as a file under `docs\/` in the repo if it isn't one yet/);
+  // Plan mode plans first; the line would ask for a file edit it forbids.
+  for (const run of [batch({ plan_mode: true }, sent), batch({ adapter: "t3_code", plan_mode: true }, sent),
+    { ...CASES["continue-changes"], ...sent }]) {
+    assert.ok(!buildPrompt(run).includes("sent as one run"), JSON.stringify(run.target));
+  }
+  // Any other batch is unchanged (the goldens pin it); a malformed parent id is refused.
+  assert.equal(buildPrompt(batch({}, { sent_as: null })), buildPrompt(CASES.batch));
+  assert.equal(parentLine(undefined, { subagents: true }), "");
+  for (const bad of [{}, { parent_id: "a b" }, { parent_id: "x`y" }]) {
+    assert.throws(() => buildPrompt(batch({}, { sent_as: bad })), (e) => e instanceof PromptError && e.code === "bad_id");
+  }
 });
