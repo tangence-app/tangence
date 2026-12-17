@@ -9,8 +9,10 @@ import path from "node:path";
 import { execFileSync, spawn as nodeSpawn } from "node:child_process";
 import {
   checkGitArgs, checkRef, gitArgv, gitEnv, execGit, runReadOnlyGit, runLimits, cleanupRefusal, FIXED_CONFIG,
-  SUBCOMMANDS, ALLOWED_HINT, CLEANUP_REFUSALS, OUTPUT_MAX_BYTES, EMPTY_TREES,
+  SUBCOMMANDS, ALLOWED_HINT, CLEANUP_REFUSALS, OUTPUT_MAX_BYTES, EMPTY_TREES, resolveGit, absolutePath, utf8Cut,
+  parseGitVersion, supportsAttrTree, probeGit,
 } from "../src/read-only-git.mjs";
+import { isAlive } from "../src/spawn.mjs";
 import { tempDir } from "../testkit/index.mjs";
 
 const posix = process.platform !== "win32";
@@ -86,7 +88,14 @@ const ESCAPES = {
     ["cat-file", "--path=a.txt", "HEAD"], ["cat-file", "--filters=x", "HEAD"]],
   "signatures": [["log", "--format=%G?"], ["log", "--pretty=format:%GK"], ["show", "--format=%GS"],
     ["log", "--format=%h %GG"], ["branch", "-r", "--format=%(signature)"], ["ls-tree", "HEAD", "--format=%( signature:key)"],
-    ["log", "--pretty=%gG"]],
+    ["log", "--pretty=%GT"], ["log", "--format=%%G?"], ["branch", "-r", "--sort=signature"],
+    ["branch", "-r", "--sort=-signature:key"]],
+  "option values that reach further": [["log", "--diff-merges=remerge"], ["log", "--diff-merges=r"],
+    ["show", "--diff-merges=dense"], ["log", "--diff-merges="], ["log", "--pretty=evil"], ["show", "--format=evil"],
+    ["log", "--pretty=onelinex"], ["branch", "-r", "--sort=%(refname)"], ["branch", "-r", "--sort="],
+    ["ls-tree", "HEAD", "--format=named"]],
+  "a diff against the working tree": [["diff"], ["diff", "HEAD"], ["diff", "--stat"], ["diff", "HEAD", "--", "a.txt"],
+    ["diff", "--merge-base", "origin/main"], ["diff", "-R", "HEAD~1"], ["diff", "--", "a.txt"]],
   "-- tricks": [["--", "log"], ["log", "--end-of-options", "--output=x"], ["grep", "--", "x"], ["cat-file", "--", "HEAD"],
     ["rev-parse", "--", "x"], ["merge-base", "--", "x"], ["range-diff", "--", "x"], ["cherry", "--", "x"],
     ["ls-tree", "--", "x"], ["log", "--=x"]],
@@ -160,7 +169,16 @@ test("what passes is rewritten safely: forced options first, short values attach
   const ok = (args) => { const r = checkGitArgs(args); assert.ok(r.ok, `${JSON.stringify(args)}: ${r.reason}`); return r; };
   assert.deepEqual(ok(["log"]).args, ["--no-ext-diff", "--no-textconv", "--no-color"]);
   assert.deepEqual(ok(["show"]).args, ["--no-ext-diff", "--no-textconv", "--no-color"]);
-  assert.deepEqual(ok(["diff", "HEAD~1", "HEAD"]).args, ["--no-ext-diff", "--no-textconv", "--no-color", "HEAD~1", "HEAD"]);
+  assert.deepEqual(ok(["diff", "HEAD~1", "HEAD"]).args, ["--no-ext-diff", "--no-textconv", "--no-color", "HEAD~1", "HEAD",
+    "--"], "diff's revisions always end with --: git reads none as a path");
+  assert.deepEqual(ok(["diff", "HEAD~1..HEAD", "--", "a.txt"]).args.slice(3), ["HEAD~1..HEAD", "--", "a.txt"]);
+  assert.deepEqual(ok(["diff", "--cached"]).args.slice(3), ["--cached", "--"]);
+  assert.deepEqual(ok(["diff", "--merge-base", "a", "b"]).args.slice(3), ["--merge-base", "a", "b", "--"]);
+  // Reflog placeholders, git's own pretty names, the reading --diff-merges values, a sort field.
+  for (const args of [["log", "--format=%gd %gs %h"], ["log", "--pretty=oneline"], ["log", "--format=format:%h"],
+    ["log", "--pretty=tformat:%s"], ["show", "--pretty=fuller"], ["log", "--diff-merges=first-parent"],
+    ["log", "--diff-merges=cc"], ["log", "--diff-merges=off"], ["branch", "-r", "--sort=-committerdate"],
+    ["branch", "-r", "--sort=version:refname"]]) ok(args);
   assert.deepEqual(ok(["grep", "-n", "TODO"]).args, ["--no-textconv", "--no-color", "-n", "-eTODO"]);
   assert.deepEqual(ok(["grep", "-e", "-x"]).args, ["--no-textconv", "--no-color", "-e-x"], "a pattern that looks like an option");
   assert.deepEqual(ok(["grep", "-e", "--output=x", "HEAD"]).args, ["--no-textconv", "--no-color", "-e--output=x", "HEAD"]);
@@ -174,10 +192,10 @@ test("what passes is rewritten safely: forced options first, short values attach
   assert.deepEqual(ok(["log", "-n5", "-S", "needle"]).args.slice(3), ["-n5", "-Sneedle"]);
   assert.deepEqual(ok(["log", "-S", "-x"]).args.slice(3), ["-S-x"], "a value attached is never read as an option");
   assert.deepEqual(ok(["log", "-20", "--oneline"]).args.slice(3), ["-20", "--oneline"]);
-  assert.deepEqual(ok(["diff", "HEAD", "--", "--output=x"]).args.slice(3), ["HEAD", "--", "--output=x"],
+  assert.deepEqual(ok(["diff", "HEAD~1", "HEAD", "--", "--output=x"]).args.slice(3), ["HEAD~1", "HEAD", "--", "--output=x"],
     "after --, a path even if it looks like an option");
-  assert.deepEqual(ok(["log", "--format=$(touch x); rm -rf / | cat > y"]).args.slice(3),
-    ["--format=$(touch x); rm -rf / | cat > y"], "shell characters mean nothing: there is no shell");
+  assert.deepEqual(ok(["log", "--format=%h $(touch x); rm -rf / | cat > y"]).args.slice(3),
+    ["--format=%h $(touch x); rm -rf / | cat > y"], "shell characters mean nothing: there is no shell");
   assert.equal(ok(["patch-id", "--stable"]).sub, "patch-id");
   assert.deepEqual(Object.keys(SUBCOMMANDS).sort(), ["branch", "cat-file", "cherry", "diff", "grep", "log", "ls-tree",
     "merge-base", "patch-id", "range-diff", "rev-list", "rev-parse", "show"]);
@@ -190,6 +208,7 @@ test("gitArgv: --no-pager, one -C (the view), the fixed config, then the checked
   assert.deepEqual(argv.slice(-3), ["log", "--no-ext-diff", "-1"]);
   assert.deepEqual(argv.slice(3, -5), FIXED_CONFIG.flatMap((c) => ["-c", c]));
   assert.deepEqual(argv.slice(-5, -3), ["-c", `attr.tree=${EMPTY_TREES.sha1}`], "no in-tree .gitattributes");
+  assert.ok(FIXED_CONFIG.includes(`core.attributesFile=${os.devNull}`), "no attributes file of the repo's config");
   assert.equal(gitArgv("/v", "log", [], { format: "sha256" }).at(-2), `attr.tree=${EMPTY_TREES.sha256}`);
   assert.equal(gitArgv("/v", "log", [], { format: "x" }).at(-2), `attr.tree=${EMPTY_TREES.sha1}`);
   for (const c of ["core.pager=cat", "core.fsmonitor=false", "protocol.allow=never", "log.showSignature=false",
@@ -219,6 +238,50 @@ test("gitEnv: built from nothing; no GIT_* of the caller, no global or system co
   assert.equal(env.GIT_NO_LAZY_FETCH, "1");
   assert.deepEqual(Object.keys(gitEnv({ Path: "C:\\bin", SystemRoot: "C:\\Windows" })).filter((k) => !k.startsWith("GIT")
     && !["HOME", "PAGER", "XDG_CONFIG_HOME"].includes(k)).sort(), ["Path", "SystemRoot"]);
+  if (posix) {
+    assert.equal(gitEnv({ PATH: "/usr/bin:.:bin::./x:/opt/git/bin" }).PATH, "/usr/bin:/opt/git/bin", "absolute folders only");
+    assert.equal(gitEnv({ PATH: "/usr/bin" }, { dir: "/srv/me/.tangence/triage/run_1" }).GIT_CEILING_DIRECTORIES,
+      "/srv/me/.tangence/triage", "git looks for no repo above the view");
+  }
+});
+
+test("resolveGit: git's full path from PATH's absolute folders only, never a relative folder or the current one", () => {
+  const seen = [];
+  const exists = (f) => { seen.push(f); return f.endsWith("/opt/git/bin/git") || f === "C:\\Git\\cmd\\git.exe"; };
+  assert.equal(resolveGit({ PATH: ".:bin:./tools:/usr/local/bin:/opt/git/bin" }, { platform: "linux", exists }),
+    "/opt/git/bin/git");
+  assert.deepEqual(seen, ["/usr/local/bin/git", "/opt/git/bin/git"], "relative entries are never looked at");
+  assert.equal(resolveGit({ Path: ".;tools;C:\\Git\\cmd" }, { platform: "win32", exists }), "C:\\Git\\cmd\\git.exe");
+  assert.equal(resolveGit({ PATH: ".:bin" }, { platform: "linux", exists: () => true }), null);
+  assert.equal(resolveGit({}, { platform: "linux", exists: () => true }), null);
+  assert.deepEqual(absolutePath("/a::b:/c", { delimiter: ":", isAbsolute: path.posix.isAbsolute }), ["/a", "/c"]);
+});
+
+test("resolveGit ignores a git planted in the repo, even with `.` on PATH", { skip: !posix }, (t) => {
+  const tmp = tempDir("tangence-plant-");
+  t.after(tmp.cleanup);
+  const marker = path.join(tmp.dir, "PLANTED");
+  trap(tmp.dir, "git", marker);
+  const real = resolveGit(process.env);
+  assert.ok(real && path.isAbsolute(real));
+  const cwd = process.cwd();
+  process.chdir(tmp.dir);
+  try {
+    assert.equal(resolveGit({ PATH: `.:git-bin:${process.env.PATH}` }), real);
+  } finally {
+    process.chdir(cwd);
+  }
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test("the git version: attr.tree from 2.46", () => {
+  assert.deepEqual(parseGitVersion("git version 2.46.0\n"), [2, 46]);
+  assert.deepEqual(parseGitVersion("git version 2.39.5 (Apple Git-154)"), [2, 39]);
+  assert.equal(parseGitVersion("nope"), null);
+  assert.equal(supportsAttrTree([2, 46]), true);
+  assert.equal(supportsAttrTree([3, 0]), true);
+  assert.equal(supportsAttrTree([2, 45]), false);
+  assert.equal(supportsAttrTree(null), false);
 });
 
 // ---- against a real repo -------------------------------------------------------------------------------------------
@@ -296,17 +359,16 @@ test("nothing the repo's config or the caller's environment names ever runs", { 
     GIT_EXTERNAL_DIFF: prog, GIT_SSH_COMMAND: prog, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.pager",
     GIT_CONFIG_VALUE_0: prog, GIT_CONFIG_PARAMETERS: `'core.pager'='${prog}'`, GIT_EDITOR: prog,
   };
+  // And outside the tree: the repo's info/attributes, and an attributes file its config names.
+  fs.mkdirSync(path.join(repo, ".git", "info"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".git", "info", "attributes"), "*.txt diff=evil filter=evil\n");
+  fs.writeFileSync(path.join(root, "attrs"), "*.txt diff=evil filter=evil\n");
+  git(repo, "config", "core.attributesFile", path.join(root, "attrs"));
   const calls = [["log", "-p", "-1"], ["log", "--format=%h %s", "-2"], ["show", "HEAD"], ["show", "HEAD:a.txt"],
-    ["diff", "HEAD~1", "HEAD"], ["diff", "HEAD~1"], ["grep", "four"], ["grep", "four", "HEAD"], ["cat-file", "-p", "HEAD:a.txt"],
-    ["range-diff", "HEAD~4..HEAD~2", "HEAD~3..HEAD"], ["rev-parse", "HEAD"], ["branch", "-r"], ["diff"], ["diff", "HEAD"],
-    ["diff", "--stat"], ["grep", "four", "--", "a.txt"]];
-  // `attr.tree` (git 2.46+) keeps in-tree attributes out; an older git ignores it (the README says so).
-  const [major, minor] = git(repo, "--version").match(/(\d+)\.(\d+)/).slice(1).map(Number);
-  const attrTree = major > 2 || (major === 2 && minor >= 46);
-  const needsAttrTree = (args) => args[0] === "range-diff"
-    || (args[0] === "diff" && args.slice(1).filter((a) => !a.startsWith("-")).length < 2);
+    ["diff", "HEAD~1", "HEAD"], ["diff", "--cached"], ["diff", "--cached", "HEAD~1"], ["grep", "four"],
+    ["grep", "four", "HEAD"], ["cat-file", "-p", "HEAD:a.txt"], ["rev-parse", "HEAD"], ["branch", "-r"],
+    ["grep", "four", "--", "a.txt"], ["log", "-p", "--diff-merges=cc", "-2"]];
   for (const args of calls) {
-    if (!attrTree && needsAttrTree(args)) continue;
     // A stale stat makes git read the work tree's file again, through its clean filter if one applied.
     const later = new Date(Date.now() + 5000);
     fs.utimesSync(path.join(repo, "a.txt"), later, later);
@@ -314,6 +376,15 @@ test("nothing the repo's config or the caller's environment names ever runs", { 
     assert.equal(r.isError, false, `${JSON.stringify(args)}: ${r.text}`);
     assert.equal(fs.existsSync(marker), false, `${JSON.stringify(args)} ran a program`);
   }
+  // Refused here: a diff of the working tree (a clean filter), and range-diff while the config defines programs.
+  for (const args of [["diff"], ["diff", "HEAD"], ["diff", "HEAD~1"], ["diff", "--stat"],
+    ["range-diff", "HEAD~4..HEAD~2", "HEAD~3..HEAD"], ["log", "-p", "--diff-merges=remerge", "-1"]]) {
+    const r = await runReadOnlyGit({ args }, { dir: repo, env, attrTree: true });
+    assert.equal(r.refused, true, JSON.stringify(args));
+    assert.equal(fs.existsSync(marker), false, `${JSON.stringify(args)} ran a program`);
+  }
+  assert.match((await runReadOnlyGit({ args: ["range-diff", "HEAD~2..HEAD~1", "HEAD~1..HEAD"] }, { dir: repo, env,
+    attrTree: true })).text, /its git config defines a diff, filter or merge program/);
   // GIT_DIR was ignored: the view's own history, not the bare remote's (they match here, so check the work tree).
   const diff = await runReadOnlyGit({ args: ["diff", "HEAD~2", "HEAD~1"] }, { dir: repo, env });
   assert.match(diff.text, /\+four/, "a real diff, not a text conversion");
@@ -362,16 +433,30 @@ test("diff never reads outside the repo, and grep never falls back to no-index",
 test("execGit: no shell, output cut at the cap with git stopped, a hard timeout", { skip: !posix }, async () => {
   const seen = [];
   const spy = (cmd, argv, opts) => { seen.push({ cmd, argv, opts }); return nodeSpawn(process.execPath, ["-e", "1"], opts); };
-  await execGit(["log"], { env: { PATH: "/usr/bin" }, spawn: spy });
-  assert.equal(seen[0].cmd, "git");
+  await execGit(["log"], { env: { PATH: "/usr/bin" }, spawn: spy, git: "/opt/git/bin/git" });
+  assert.equal(seen[0].cmd, "/opt/git/bin/git", "git by its full path");
   assert.equal(seen[0].opts.shell, false);
+  assert.equal(seen[0].opts.cwd, os.tmpdir(), "run from the temp folder, never the repo");
+  assert.equal(seen[0].opts.detached, true, "its own process group");
   assert.deepEqual(seen[0].opts.env, { PATH: "/usr/bin" });
+  const relative = await execGit(["log"], { spawn: spy, git: "git" });
+  assert.equal(seen.length, 1, "a git that isn't a full path never runs");
+  assert.match(relative.stderr, /wasn't found/);
 
   const loud = (cmd, argv, opts) => nodeSpawn(process.execPath,
     ["-e", "process.stdout.write('x'.repeat(200000)); setTimeout(() => {}, 10000)"], opts);
   const cut = await execGit(["log"], { spawn: loud, maxBytes: 1000 });
   assert.equal(cut.cut, true);
   assert.equal(cut.stdout.length, 1000);
+  // Cut on a character boundary: "é" is 2 bytes, so 1001 bytes hold 500 of them and half of one.
+  const wide = (cmd, argv, opts) => nodeSpawn(process.execPath,
+    ["-e", "process.stdout.write('é'.repeat(5000)); setTimeout(() => {}, 10000)"], opts);
+  const cutWide = await execGit(["log"], { spawn: wide, maxBytes: 1001 });
+  assert.equal(cutWide.stdout, "é".repeat(500));
+  assert.deepEqual(utf8Cut(Buffer.from("aé€"), 4), Buffer.from("aé"));
+  assert.deepEqual(utf8Cut(Buffer.from("aé€"), 6), Buffer.from("aé€"));
+  assert.deepEqual(utf8Cut(Buffer.from("aé"), 2), Buffer.from("a"));
+  assert.ok(OUTPUT_MAX_BYTES <= 50_000, "under Claude Code's MCP output limit (25,000 tokens)");
 
   const slow = (cmd, argv, opts) => nodeSpawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], opts);
   const started = Date.now();
@@ -381,6 +466,43 @@ test("execGit: no shell, output cut at the cap with git stopped, a hard timeout"
 
   const missing = await execGit(["log"], { spawn: () => { throw new Error("ENOENT"); } });
   assert.equal(missing.code, null);
+
+  // A timeout stops what git started too: its whole process group.
+  const forks = (cmd, argv, opts) => nodeSpawn(process.execPath, ["-e", "const c = require('child_process').spawn("
+    + "process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'ignore' }); process.stdout.write(String(c.pid));"
+    + " setTimeout(() => {}, 20000)"], opts);
+  const group = await execGit(["log"], { spawn: forks, timeoutMs: 300 });
+  assert.equal(group.timedOut, true);
+  const grandchild = Number(group.stdout);
+  assert.ok(grandchild > 0);
+  const end = Date.now() + 3000;
+  while (isAlive(grandchild) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(isAlive(grandchild), false, "git's own child was stopped");
+});
+
+test("range-diff below git 2.46 is refused in words; probeGit says which git and whether it reads attr.tree", async () => {
+  const calls = [];
+  const exec = async (argv) => { calls.push(argv); return { code: 0, stdout: "", stderr: "" }; };
+  const old = await runReadOnlyGit({ args: ["range-diff", "a..b", "c..d"] }, { dir: "/v", exec, attrTree: false });
+  assert.equal(old.refused, true);
+  assert.match(old.text, /range-diff needs git 2\.46 or later/);
+  assert.equal(calls.length, 0);
+  // Other calls are unaffected by the version.
+  assert.equal((await runReadOnlyGit({ args: ["log", "-1"] }, { dir: "/v", exec, attrTree: false })).refused, false);
+  const p = await probeGit({ PATH: "/x" }, { resolve: () => "/opt/git", exec: async (argv, o) => {
+    assert.deepEqual(argv, ["--version"]);
+    assert.equal(o.git, "/opt/git");
+    return { code: 0, stdout: "git version 2.45.2\n" };
+  } });
+  assert.deepEqual(p, { git: "/opt/git", version: [2, 45], attrTree: false });
+  assert.deepEqual(await probeGit({}, { resolve: () => null }), { git: null, version: null, attrTree: false });
+});
+
+test("git's stderr on an exit 0 goes through with the output", async () => {
+  const r = await runReadOnlyGit({ args: ["log", "-1"] }, { exec: async () => ({ code: 0, stdout: "abc\n",
+    stderr: "warning: refname 'x' is ambiguous.\n" }) });
+  assert.equal(r.isError, false);
+  assert.equal(r.text, "abc\n\n[git said] warning: refname 'x' is ambiguous.");
 });
 
 test("runReadOnlyGit reports a cut output and a timeout in words", async () => {

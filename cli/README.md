@@ -75,15 +75,20 @@ pass its own server off as Tangence.
 - **A triage reads your default branch as it is now**, not the branch your checkout is on: the connector fetches the
   checkout's `origin` (if that fails, the run goes on with what it last fetched) and gives the agent a temporary,
   detached copy of `origin/<default branch>`, removed when the run ends. Your checkout's branch, files and stashes
-  are never touched. With no default branch known, the triage reads the checkout as it is.
+  are never touched. With no default branch known, the triage reads the checkout as it is. On Claude Code a triage
+  has Read, Grep, Glob and the Tangence MCP, nothing else: no shell, no edits, no web, no subagents.
 - **A cleanup run reads the same copy, with git and nothing else.** It runs on Claude Code only: Codex and T3 Code
-  can't hold a session to read-only git, so a cleanup sent to them fails at once (`bad_kind`). The agent can't edit
-  files or run a shell. It reads history through one `git` tool the connector serves for the run: `log`, `show`,
-  `diff`, `grep`, `branch -r`, `cherry`, `patch-id`, `range-diff`, `merge-base`, `rev-parse`, `rev-list`,
-  `ls-tree` and `cat-file`, with their reading options and paths inside the repo. No pager, external diff, text
-  conversion, filter or network, and none of your global git settings or `GIT_*` variables. Your repo's own
-  `.git/config` and `.git/info/attributes` still apply, and so do its `.gitattributes` with git older than 2.46. The
-  run stops after the turns and minutes Tangence gives it, and a run past its minutes fails `timed_out`.
+  can't hold a session to read-only git, so a cleanup sent to them fails at once (`bad_kind`). Without the copy
+  (no default branch known, or the worktree can't be made) a cleanup fails (`no_view`): it never reads your
+  checkout. The agent has Read, Grep, Glob, the Tangence MCP and one `git` tool the connector serves for the run:
+  no shell, no edits, no web, no subagents (a Claude Code without `--restricted` fails the run). The tool runs `log`,
+  `show`, `diff` (two revisions or the index), `grep`, `branch -r`, `cherry`, `patch-id`, `range-diff`,
+  `merge-base`, `rev-parse`, `rev-list`, `ls-tree` and `cat-file`, with their reading options and paths inside the
+  repo, using the `git` found on an absolute `PATH` entry. No pager, external diff, text conversion, filter,
+  network, `.gitattributes` or global git settings or `GIT_*` variables. Your repo's own `.git/config` and
+  `.git/info/attributes` still shape the output, but no program they name runs: range-diff is off in a repo whose
+  config names one, and with git older than 2.46 (`tangence doctor` says so). The run stops after the turns and
+  minutes Tangence gives it (60 minutes when it gives none), and a run past its minutes fails `timed_out`.
 - `tangence config set max-runs <n>` limits how many agents run at once (default 2); `label` renames the machine. A
   T3 Code run waiting on you (a plan to approve, a question) doesn't count: the machine takes other work meanwhile.
   When you answer it in T3 Code, it counts again, even if that puts the machine over `max-runs` for a while.

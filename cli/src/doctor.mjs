@@ -9,7 +9,7 @@ import { probeAdapters } from "./manifest.mjs";
 import { describeState } from "./service.mjs";
 import { terminalSafe } from "./pair.mjs";
 import { lockHolder } from "./lock.mjs";
-import { cleanupRefusal } from "./read-only-git.mjs";
+import { cleanupRefusal, probeGit } from "./read-only-git.mjs";
 
 export const MIN_NODE = [22, 4];
 /** How to add the Tangence MCP to each agent (05's adapters may return their own `setup_command` in the probe). */
@@ -63,7 +63,7 @@ const MARK = { ok: "ok  ", warn: "warn", fail: "FAIL", info: "-   " };
  */
 export async function runDoctor({
   home, api, registry, out, service, nodeVersion = process.versions.node, probe = upgradeProbe, git = runGit,
-  probeTimeoutMs = 15_000,
+  probeTimeoutMs = 15_000, gitProbe = probeGit,
   connectorLive = async () => lockHolder(home) !== null || (await service().catch(() => null))?.state === "running",
 }) {
   let failed = false;
@@ -206,11 +206,23 @@ export async function runDoctor({
     if (!byKind.has(kind)) line("info", `${kind}: not supported by this version yet.`);
   }
   // Cleanup runs need read-only git and nothing else in a shell: say which agents here can't, and why.
+  let cleanupHere = false;
   for (const p of probes) {
     const adapter = byKind.get(p.kind);
     if (!adapter || cfg.adapters?.[p.kind] === false || !p.available) continue;
     const why = cleanupRefusal(adapter);
     if (why) line("info", why);
+    else cleanupHere = true;
+  }
+  // The git the cleanup's `git` tool runs: found on PATH, and new enough to keep range-diff off the repo's attributes.
+  if (cleanupHere) {
+    let g = null;
+    try { g = await gitProbe(process.env); } catch { g = null; }
+    if (!g?.git) line("warn", "git wasn't found on PATH: cleanup runs can't read the repo's history.");
+    else if (!g.attrTree) {
+      line("info", `git ${g.version ? g.version.join(".") : "(version unknown)"}: cleanup runs here can't use range-diff `
+        + "(it needs git 2.46 or later, to read attributes from an empty tree).");
+    }
   }
 
   // 6. Service

@@ -39,7 +39,15 @@ test("tools/call runs the checked call in the server's folder; errors and unknow
   const ok = await s.handle({ jsonrpc: "2.0", id: 1, method: "tools/call",
     params: { name: "git", arguments: { args: ["log", "--oneline"] } } });
   assert.deepEqual(ok.result, { content: [{ type: "text", text: "abc123 c1" }], isError: false });
-  assert.deepEqual(seen[0], { call: { args: ["log", "--oneline"], input: null }, o: { dir: "/view", env: { PATH: "/bin" } } });
+  assert.deepEqual(seen[0], { call: { args: ["log", "--oneline"], input: null }, o: { dir: "/view", env: { PATH: "/bin" },
+    git: null, attrTree: false } });
+  const probed = createGitMcp({ dir: "/view", git: "/opt/git/bin/git", attrTree: true, run: async (call, o) => {
+    seen.push({ call, o });
+    return { isError: false, text: "" };
+  } });
+  await probed.handle({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "git", arguments: { args: ["log"] } } });
+  assert.deepEqual([seen.at(-1).o.git, seen.at(-1).o.attrTree], ["/opt/git/bin/git", true], "what the start found");
+  seen.pop();
   const bad = await s.handle({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "git", arguments: { args: ["show"] } } });
   assert.equal(bad.result.isError, true);
   await s.handle({ jsonrpc: "2.0", id: 3, method: "tools/call",
@@ -136,6 +144,34 @@ test("the real script over stdio, as Claude Code starts it: reads the folder it 
     child.stdin.end();
     const code = await new Promise((r) => child.on("exit", r));
     assert.equal(code, 0);
+  });
+
+test("the real script, started in a view holding a `git` with `.` on PATH, runs the real git", { skip: !posix },
+  async (t) => {
+    const tmp = tempDir("tangence-gitmcp-plant-");
+    t.after(tmp.cleanup);
+    const repo = path.join(tmp.dir, "view");
+    fs.mkdirSync(repo);
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "init",
+      "--quiet", "-b", "main"], { cwd: repo, stdio: "pipe" });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit",
+      "--quiet", "--allow-empty", "-m", "real"], { cwd: repo, stdio: "pipe" });
+    const marker = path.join(tmp.dir, "PLANTED");
+    for (const dir of [repo, path.join(repo, "bin")]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "git"), `#!/bin/sh\ntouch "${marker}"\necho planted\n`);
+      fs.chmodSync(path.join(dir, "git"), 0o755);
+    }
+    const child = spawn(process.execPath, [GIT_MCP_PATH, repo], { cwd: repo, stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, PATH: `.:bin:${process.env.PATH}` } });
+    t.after(() => child.kill());
+    const call = rpc(child);
+    await call("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t" } });
+    const log = await call("tools/call", { name: "git", arguments: { args: ["log", "--format=%s"] } });
+    assert.deepEqual(log.result, { content: [{ type: "text", text: "real\n" }], isError: false });
+    assert.equal(fs.existsSync(marker), false, "the planted git never ran");
+    child.stdin.end();
+    await new Promise((r) => child.on("exit", r));
   });
 
 test("the script refuses to start without an absolute folder", { skip: !posix }, () => {

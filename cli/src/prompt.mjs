@@ -125,9 +125,10 @@ function workOrder(batchId, projectId, headless) {
 }
 
 /**
- * A parent send (`run.sent_as`, forge-ai D7): the batch is a task's open sub-tasks, sent as one run. Until the work
- * skill has its parent instructions, two lines: where the plan goes, then how the sub-tasks land. "" for any other
- * batch, and for a malformed `sent_as` (the run goes on as a plain batch). `planned`: the plan is already approved
+ * A parent send (`run.sent_as`, forge-ai D7): the batch is a task's open sub-tasks, sent as one run. The work skill's
+ * `parent-batch.md` has the full steps; this line holds the two that must hold without the skill too: where the plan
+ * goes, then how the sub-tasks land. "" for any other batch, and for a malformed `sent_as` (the run goes on as a
+ * plain batch). `planned`: the plan is already approved
  * (a continue run), so only its file is asked for. `planning`: plan mode in the session (T3 Code), the plan not yet
  * approved, so the file comes after the approval.
  */
@@ -174,7 +175,10 @@ export function buildPrompt(run, { session = null, view = null } = {}) {
   const target = run.target ?? {};
   const adapter = typeof target.adapter === "string" ? target.adapter : "";
   const planMode = target.plan_mode === true && !READ_ONLY_KINDS.includes(kind);
-  const subagents = target.use_subagents === true ? LINES.subagentsOn : LINES.subagentsOff;
+  // Triage and cleanup never spawn subagents (a subagent's definition can carry its own tools and servers): the
+  // adapter denies the tool too.
+  const subagents = target.use_subagents === true && !READ_ONLY_KINDS.includes(kind) ? LINES.subagentsOn
+    : LINES.subagentsOff;
   const interactive = INTERACTIVE_PLAN_ADAPTERS.includes(adapter);
   const parts = [];
   let reply = LINES.replyWork;
@@ -242,9 +246,11 @@ export function buildPrompt(run, { session = null, view = null } = {}) {
       + "`list_tasks` with limit 100 and sort \"updated\" for the open tasks, as context only; then one "
       + "`triage_tasks` call per 50 assessments: a route for an inbox task, the same or a better one for a route an "
       + "agent set, none for a route a person set (it stays); priority, labels, hard `blocked_by`/`blocks`, "
-      + "`parent_id`, `branch` for an active worktree, `drop_reason` only for a task an agent filed, and "
-      + "`new_batches`/`add_to_batches` of 2 to 5 ready leaf delegate tasks that go together (same parent, branch "
-      + "or files, or a blocker chain), never a batch of one; no `files` or `related_to`. A task a person wrote that "
+      + "`parent_id`, `branch` for an active worktree, `drop_reason` only for a task an agent filed, "
+      + "`new_batches`/`add_to_batches` of 2 to 5 of the owner's ready leaf delegate tasks (reason owner or asked) "
+      + "that go together (same parent, branch or files, or a blocker chain), never a batch of one, and agents' "
+      + "tasks under an open parent that fits (`parent_id`) or, 2 or more with one outcome, under a `new_parents` "
+      + "entry titled in the owner's words; no `files` or `related_to`. A task a person wrote that "
       + "looks obsolete goes to schedule with hold \"decision\" and a `triage_drop` ask. "
       + LINES.data);
     const reads = viewLine(view);

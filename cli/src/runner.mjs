@@ -24,8 +24,9 @@
 // never touched. It still takes the checkout like any headless run.
 // A cleanup run reads the same view, on an adapter that can hold it to read-only git (read-only-git.mjs; any other
 // fails `agent_error`/`bad_kind` before anything starts), at `ask` like triage. Its caps (`limits`, from the claim):
-// `max_deep_checks` goes into the prompt, `max_turns` to the adapter, and `wall_minutes` is a hard stop: the agent is
-// cancelled that long after its start and the run ends failed `timed_out`/`wall_time` (also after a restart).
+// `max_deep_checks` goes into the prompt, `max_turns` to the adapter, and `wall_minutes` (60 when missing) is a hard
+// stop: the agent is cancelled that long after its start and the run ends failed `timed_out`/`wall_time` (also after
+// a restart). With no view of the default branch, a cleanup run fails `agent_error`/`no_view`: never the checkout.
 import fs from "node:fs";
 import { loadConnector, capAutonomy } from "./config.mjs";
 import { buildPrompt, INTERACTIVE_PLAN_ADAPTERS, READ_ONLY_KINDS } from "./prompt.mjs";
@@ -43,6 +44,8 @@ export const FREED_CLAIM_MS = 1_000;
 export const PROBE_TIMEOUT_MS = 15_000;
 /** A minute of a run's `limits.wall_minutes` (tests shorten it). */
 export const WALL_MINUTE_MS = 60_000;
+/** A cleanup run's hard stop when the claim gives no `limits.wall_minutes` (an older backend). */
+export const CLEANUP_WALL_MINUTES = 60;
 /** Codes an adapter may throw from `start()` that the runner reports as they are (plan R20). */
 export const START_ERROR_CODES = Object.freeze([
   "repo_missing", "adapter_unavailable", "model_unavailable", "tangence_mcp_missing", "t3_not_running", "t3_auth",
@@ -648,6 +651,12 @@ export function createRunner({
         log, env });
       if (!view) entry.view = null;
       if (cancelledBeforeSpawn("triage_view")) return;
+      // Triage falls back to the checkout as it is; cleanup never does: the live checkout holds what the copy
+      // doesn't (gitignored secrets, uncommitted work), and it reads with git as well as files.
+      if (!view && run.kind === "cleanup") {
+        log.event("run_start_failed", { run_id: runId, adapter: kind, code: "agent_error", detail_code: "no_view" });
+        return fail("agent_error", "no_view");
+      }
     }
     if (cancelledBeforeSpawn("launch")) return;
     // The session id the agent will have, when the adapter fixes it before the start: the prompt hands it over for
@@ -659,11 +668,15 @@ export function createRunner({
     try { prompt = buildPrompt(run, { session, view: readFrom }); } catch { return fail("agent_error", "bad_run"); }
     if (stopped) return; // the record stays "claimed": the next connector reports connector_restarted
     persist(entry, { status: "starting" });
+    // A cleanup run's hard stop, fixed before the start (60 minutes when the claim gives none) and saved with the pid,
+    // so a connector restarted before `start` returns adopts the agent with its deadline.
+    const wallMinutes = runLimits(run).wallMinutes ?? (run.kind === "cleanup" ? CLEANUP_WALL_MINUTES : null);
+    const wallDeadline = wallMinutes ? clock.now() + wallMinutes * wallMinuteMs : null;
     // The adapter calls this as soon as the agent exists, before `start` resolves: a connector that dies in between
     // still finds the pid (or the external ids) in the run file and can adopt or stop the agent.
     const onSpawn = (info = {}) => {
       try {
-        const patch = {};
+        const patch = wallDeadline ? { wall_deadline: wallDeadline } : {};
         if (Number.isInteger(info?.pid) && info.pid > 0) {
           patch.pid = info.pid;
           patch.pid_started = pidStartTime(info.pid);
@@ -700,8 +713,6 @@ export function createRunner({
     entry.handle = started.handle;
     entry.adapter = adapter;
     const external = cleanExternal(started.external) ?? entry.record.external ?? null;
-    const { wallMinutes } = runLimits(run);
-    const wallDeadline = wallMinutes ? clock.now() + wallMinutes * wallMinuteMs : null;
     const fields = {
       ...(wallDeadline ? { wall_deadline: wallDeadline } : {}),
       pid,

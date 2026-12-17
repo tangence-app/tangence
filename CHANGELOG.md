@@ -22,7 +22,11 @@ Tangence server with the cleanup tools (`triage_tasks` with `new_parents`, a bat
   loose agents' tasks grouped, stale batches cleaned, and up to 2 tasks worth your time pointed out. Your own tasks
   are only ever proposed to you, in one review ask.
 - The connector's batch prompt points a parent send at a plan file under `docs/` and its sub-tasks.
-- The connector runs the weekly cleanup on a project with read-only git. <!-- 05 -->
+- The connector runs a new run kind, `cleanup`, on Claude Code only (Codex and T3 Code refuse it: their shell can't
+  be held to read-only git). The session reads a fresh copy of the default branch with Read, Grep, Glob, the
+  Tangence MCP and a `tangence-git` tool that runs read-only git; nothing else, no subagents. It stops at the run's
+  wall time (60 minutes unless the run sets one), even across a connector restart.
+- Triage runs on Claude Code get the same limits: Read, Grep, Glob and the Tangence MCP, no shell, no subagents.
 
 ## 2.6.0 (2026-12-16)
 

@@ -110,8 +110,21 @@ test("every prompt carries exactly one subagents line", () => {
     const on = p.includes(LINES.subagentsOn);
     const off = p.includes(LINES.subagentsOff);
     assert.ok(on !== off, p);
-    assert.equal(on, run.target.use_subagents === true);
+    assert.equal(on, run.target.use_subagents === true && !["triage", "cleanup"].includes(run.kind), run.kind);
   }
+});
+
+test("triage and cleanup never spawn subagents, whatever the target says (their session has no Agent tool)", () => {
+  for (const kind of ["triage", "cleanup"]) {
+    const base = kind === "cleanup" ? CASES.cleanup : CASES.triage;
+    for (const use of [true, false, undefined]) {
+      const p = buildPrompt({ ...base, target: { ...base.target, use_subagents: use } });
+      assert.ok(p.includes(LINES.subagentsOff), `${kind} ${use}`);
+      assert.ok(!p.includes(LINES.subagentsOn), `${kind} ${use}`);
+    }
+  }
+  assert.ok(buildPrompt({ ...CASES.batch, target: { ...CASES.batch.target, use_subagents: true } })
+    .includes(LINES.subagentsOn), "a batch still may");
 });
 
 test("plan mode: headless never calls start_batch; work mode does; triage ignores plan mode", () => {
@@ -197,7 +210,9 @@ test("triage every task: untriaged scope, any route, a person's route stays, no 
     assert.match(p, /^Triage the untriaged tasks of project `prj_golden_1`/, name);
     assert.ok(!p.includes("inbox\"]") && !p.includes("left the inbox"), `${name}: no inbox-only scope`);
     assert.match(p, /none for a route a person set \(it stays\)/, name);
-    assert.match(p, /of 2 to 5 ready leaf delegate tasks/, name);
+    assert.match(p, /of 2 to 5 of the owner's ready leaf delegate tasks \(reason owner or asked\)/, name);
+    assert.match(p, /agents' tasks under an open parent that fits \(`parent_id`\)/, name);
+    assert.match(p, /under a `new_parents` entry titled in the owner's words/, name);
     assert.match(p, /never a batch of one/, name);
   }
   assert.match(buildPrompt(CASES.triage), /`list_tasks` with `untriaged: true`, following `next_cursor`/);
@@ -299,7 +314,7 @@ test("cleanup without limits or a run id: no budget line, the fallback without r
   assert.match(p, /then one `cleanup_tasks` call with the board's `as_of`/);
   assert.ok(!p.includes("run_id"));
   assert.ok(!p.includes("Plan mode"));
-  assert.ok(p.includes(LINES.subagentsOn));
+  assert.ok(p.includes(LINES.subagentsOff), "use_subagents: true is ignored for cleanup");
   for (const limits of [null, {}, { max_deep_checks: -1 }, { max_deep_checks: "5" }, { max_deep_checks: 2.5 }, []]) {
     assert.ok(!buildPrompt({ ...CASES.cleanup, limits }).includes("Deep checks"), JSON.stringify(limits));
   }

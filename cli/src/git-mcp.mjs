@@ -2,11 +2,14 @@
 // The read-only git MCP server of a cleanup run (read-only-git.mjs): the agent's CLI starts it over stdio for the run
 // (`node git-mcp.mjs <view>`), and its one tool, `git`, runs read-only git in that folder. JSON-RPC 2.0, one message
 // per line; no dependency. Nothing is logged: arguments and output stay between the agent and git.
+// Claude Code starts it in the view: at its start it finds git once, on PATH's absolute folders only, and moves to the
+// temp folder, so neither a `git` planted in the repo nor the repo as the current folder plays any part.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { GIT_SERVER, GIT_TOOL, ARGS_MAX, ARG_MAX_CHARS, runReadOnlyGit } from "./read-only-git.mjs";
+import { GIT_SERVER, GIT_TOOL, ARGS_MAX, ARG_MAX_CHARS, probeGit, runReadOnlyGit } from "./read-only-git.mjs";
 
 export const GIT_MCP_PATH = fileURLToPath(import.meta.url);
 const PROTOCOL_DEFAULT = "2025-06-18";
@@ -34,9 +37,10 @@ export const TOOL = Object.freeze({
 
 /**
  * The server's message handler for folder `dir`: `handle(message)` → the response, or null for a notification.
- * `run`: runReadOnlyGit (tests pass their own).
+ * `run`: runReadOnlyGit (tests pass their own); `git`, `attrTree`: what `probeGit` found at the start.
  */
-export function createGitMcp({ dir, env = process.env, run = runReadOnlyGit, version = "0" }) {
+export function createGitMcp({ dir, env = process.env, run = runReadOnlyGit, version = "0", git = null,
+  attrTree = false }) {
   const reply = (id, result) => ({ jsonrpc: "2.0", id, result });
   const error = (id, code, message) => ({ jsonrpc: "2.0", id, error: { code, message } });
   return {
@@ -66,7 +70,7 @@ export function createGitMcp({ dir, env = process.env, run = runReadOnlyGit, ver
           }
           let out;
           try {
-            out = await run({ args: a.args, input: a.input ?? null }, { dir, env });
+            out = await run({ args: a.args, input: a.input ?? null }, { dir, env, git, attrTree });
           } catch {
             out = { isError: true, text: "git failed to run." };
           }
@@ -98,7 +102,7 @@ export function serve(server, { input = process.stdin, output = process.stdout }
   return new Promise((resolve) => rl.on("close", () => { chain.then(resolve); }));
 }
 
-function main() {
+async function main() {
   const dir = process.argv[2];
   if (typeof dir !== "string" || !path.isAbsolute(dir) || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
     process.stderr.write("tangence-git: the folder to read is missing\n");
@@ -108,7 +112,10 @@ function main() {
   try {
     version = JSON.parse(fs.readFileSync(path.join(path.dirname(GIT_MCP_PATH), "..", "package.json"), "utf8")).version;
   } catch { /* "0" */ }
-  serve(createGitMcp({ dir, version })).then(() => process.exit(0));
+  try { process.chdir(os.tmpdir()); } catch { /* git runs from the temp folder anyway (execGit's cwd) */ }
+  const { git, attrTree } = await probeGit(process.env);
+  if (!git) process.stderr.write("tangence-git: git wasn't found on PATH's absolute folders\n");
+  serve(createGitMcp({ dir, version, git, attrTree })).then(() => process.exit(0));
 }
 
 const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };

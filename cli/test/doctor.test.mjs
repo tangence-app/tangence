@@ -166,3 +166,29 @@ test("doctor strips control characters from what adapters and servers report (se
   assert.match(text, /fix it/);
   assert.match(text, /ok {4}codex/, "a version that is not a version number is dropped before (manifest), never printed raw");
 });
+
+test("doctor: with an agent that runs cleanup, the git here is named when it can't serve it fully", async (t) => {
+  const { home } = setup(t);
+  saveCredentials(home, { machine_id: ids.machine(), token: CANARIES.token, relay_url: "https://relay.example.com",
+    label: "Linux", account_email: "m•••@e•••.com" });
+  const claude = { ...createFakeAdapter({ kind: "claude_code", probe: { tangence_mcp: true, version: "2.1.0" } }),
+    readOnlyGit: true };
+  const run = async (gitProbe, adapters = [claude]) => {
+    const lines = [];
+    await runDoctor({ home, api: okApi(), registry: createRegistry(adapters), out: (l) => lines.push(l),
+      nodeVersion: "24.1.0", service: async () => ({ state: "not_installed" }), probe: async () => ({ status: 101 }),
+      gitProbe });
+    return lines.join("\n");
+  };
+  const old = await run(async () => ({ git: "/usr/bin/git", version: [2, 39], attrTree: false }));
+  assert.match(old, /- {5}git 2\.39: cleanup runs here can't use range-diff \(it needs git 2\.46 or later/);
+  assert.ok(!old.includes("claude_code can't run cleanup"));
+  const none = await run(async () => ({ git: null, version: null, attrTree: false }));
+  assert.match(none, /warn {2}git wasn't found on PATH: cleanup runs can't read the repo's history\./);
+  const fine = await run(async () => ({ git: "/usr/bin/git", version: [2, 50], attrTree: true }));
+  assert.ok(!/range-diff|git wasn't found/.test(fine), fine);
+  // No agent here runs cleanup: git isn't asked about.
+  let asked = 0;
+  await run(async () => { asked += 1; return { git: null }; }, [createFakeAdapter({ kind: "claude_code" })]);
+  assert.equal(asked, 0);
+});

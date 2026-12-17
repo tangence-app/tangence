@@ -14,22 +14,33 @@
 // - revisions and paths are relative and stay inside the repo: no leading `/`, `\`, `~` or drive, no `..` segment;
 //   after `--`, pathspecs follow the same rule. So `diff` never falls back to `--no-index` (which reads files outside
 //   the repo when a path points outside it), and `grep.fallbackToNoIndex` is off;
-// - formats can't verify signatures (`%G…`, `%(signature…)`, `--show-signature`): that runs gpg;
+// - formats can't verify signatures (`%G…`, `%(signature…)`, `--show-signature`, a `--pretty=<name>` the repo's
+//   config could define): that runs gpg; `%g…` (reflog) is fine. Every option value is checked (`--diff-merges=`
+//   takes no `remerge`, which writes objects and can run a merge driver);
+// - `diff` compares two revisions (or the index, `--cached`), never the working tree, where a clean filter would run;
+//   its revisions are always followed by `--`, so git never reads one as a path;
 // - `branch` only lists remote branches (`-r` required, `--list` forced: no name creates or renames a branch);
 // - `cat-file` has no `--filters`, `--textconv` or `--batch*`; `patch-id` reads the output of another allowed command
 //   (`input`), never a file;
 // - forced: `--no-ext-diff --no-textconv --no-color` for log, show and diff (and `--no-textconv` for grep), so no
 //   external diff or text conversion program runs; `core.pager=cat`, `GIT_PAGER=cat`, `--no-pager`;
 //   `core.fsmonitor=false`; `protocol.allow=never` and `GIT_NO_LAZY_FETCH=1` (no network, even for a partial clone);
-//   `GIT_OPTIONAL_LOCKS=0` (no index refresh written); `attr.tree` at the empty tree, so the repo's `.gitattributes`
-//   name no text conversion or filter program (range-diff's inner log takes no `--no-textconv`, and a worktree diff
-//   would run a clean filter); git before 2.46 ignores that key;
-// - the environment: PATH only (and SystemRoot on Windows), then fixed values. No GIT_* variable of the agent's or the
+//   `GIT_OPTIONAL_LOCKS=0` (no index refresh written); `attr.tree` at the empty tree and `core.attributesFile` at the
+//   null device, so neither the tree's `.gitattributes` nor a global attributes file applies. `$GIT_DIR/info/attributes`
+//   still does, and the repo's `.gitattributes` names drivers that its `.git/config` may define as programs (a
+//   `diff.<x>.textconv`, a `filter.<x>.clean`): the forced options keep them out of log, show, diff and grep, but
+//   range-diff's inner log takes no `--no-textconv`, so range-diff is refused while the repo's config defines any
+//   such program, and refused outright with git before 2.46 (no `attr.tree`);
+// - git is found once, on PATH's absolute folders only, and run by its full path from the temp folder (`-C` names the
+//   repo), so no `git` planted in the repo or the working folder runs; `GIT_CEILING_DIRECTORIES` is the repo's parent;
+// - the environment: PATH (its absolute folders) only (and SystemRoot on Windows), then fixed values. No GIT_* variable of the agent's or the
 //   connector's reaches git (GIT_DIR, GIT_CONFIG_*, GIT_EXTERNAL_DIFF, GIT_SSH_COMMAND…); the global and system
 //   configs and attributes are off (GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM, GIT_ATTR_NOSYSTEM, HOME and
 //   XDG_CONFIG_HOME at the null device), so neither defines a driver, a pager or a hook for this call. The repo's own
 //   `.git/config` is the owner's and still applies (see the README's note on cleanup runs).
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { spawn as nodeSpawn } from "node:child_process";
 
 /** The MCP server's name in the agent's config and its one tool: Claude Code calls it `mcp__tangence-git__git`. */
@@ -38,19 +49,33 @@ export const GIT_TOOL = "git";
 
 export const ARGS_MAX = 64;
 export const ARG_MAX_CHARS = 1000;
-/** What one call returns at most; the rest is cut with a line that says so. */
-export const OUTPUT_MAX_BYTES = 400_000;
+/**
+ * What one call returns at most; the rest is cut with a line that says so. Claude Code refuses an MCP result over
+ * `MAX_MCP_OUTPUT_TOKENS` (25,000 tokens by default) and saves it to a file this session can't read: 40 KB stays well
+ * under that, even for text that takes 2 characters a token (hashes, diffs).
+ */
+export const OUTPUT_MAX_BYTES = 40_000;
 export const GIT_TIMEOUT_MS = 30_000;
 
 const NUM = /^\d{1,6}$/;
-const WORD = /^[a-z][a-z-]{0,30}$/;
 
 // ---- value checks --------------------------------------------------------------------------------------------------
 
 const num = (v) => (NUM.test(v) ? null : "expects a number");
-const word = (v) => (WORD.test(v) ? null : "expects a plain word");
 const text = (v) => (v.length <= ARG_MAX_CHARS ? null : "is too long");
-const format = (v) => (/%G|%\(\s*signature/i.test(v) ? "can't verify signatures (that runs gpg)" : text(v));
+/** git's own pretty formats; any other plain name is a `pretty.<name>` of the repo's config, which could hold `%G`. */
+const PRETTY_NAMES = ["oneline", "short", "medium", "full", "fuller", "reference", "email", "mboxrd", "raw"];
+const format = (v) => {
+  // `%G…` verifies a signature (gpg); `%g…` is the reflog's, and fine. `%(signature…)`: for-each-ref's, the same.
+  if (/%G/.test(v) || /%\(\s*signature/i.test(v)) return "can't verify signatures (that runs gpg)";
+  if (!v.includes("%") && !/^t?format:/.test(v) && !PRETTY_NAMES.includes(v)) {
+    return `expects a format with %-placeholders or one of ${PRETTY_NAMES.join(", ")}`;
+  }
+  return text(v);
+};
+/** A `--sort=` key: a plain field name, never one that verifies a signature. */
+const sortKey = (v) => (/^-?[a-z][a-z:-]{0,40}$/.test(v) && !v.includes("signature") ? null
+  : "expects a field name, such as -committerdate");
 const rev = (v) => checkRef(v);
 const stat = (v) => (/^\d{1,5}(,\d{1,5}){0,2}$/.test(v) ? null : "expects <width>[,<name-width>[,<count>]]");
 const filter = (v) => (/^[ACDMRTUXBacdmrtuxb*]{1,16}$/.test(v) ? null : "expects diff-filter letters");
@@ -99,8 +124,10 @@ const WALK = {
     "--pretty", "--no-notes", "--timestamp"),
   "--format=": format, "--pretty=": format, "--date=": text, "--since=": text, "--after=": text, "--until=": text,
   "--before=": text, "--author=": text, "--committer=": text, "--grep=": text, "--max-count=": num, "--skip=": num,
-  "--decorate=": oneOf("short", "full", "auto", "no"), "--diff-merges=": word, "--min-parents=": num,
-  "--max-parents=": num,
+  "--decorate=": oneOf("short", "full", "auto", "no"), "--min-parents=": num, "--max-parents=": num,
+  // Never `remerge`: it re-merges the parents, which runs the repo's merge drivers.
+  "--diff-merges=": oneOf("off", "none", "on", "first-parent", "1", "separate", "m", "combined", "c", "dense-combined",
+    "cc"),
 };
 const WALK_SHORT = { "-n": num };
 
@@ -115,7 +142,12 @@ export const SUBCOMMANDS = Object.freeze({
   show: { opts: { ...WALK, ...DIFF }, short: { ...WALK_SHORT, ...DIFF_SHORT }, numeric: true,
     forced: ["--no-ext-diff", "--no-textconv", "--no-color"], positional: "refs", paths: true },
   diff: { opts: { ...DIFF, ...flags("--cached", "--staged", "--merge-base") }, short: DIFF_SHORT,
-    forced: ["--no-ext-diff", "--no-textconv", "--no-color"], positional: "refs", paths: true },
+    forced: ["--no-ext-diff", "--no-textconv", "--no-color"], positional: "refs", paths: true, revsOnly: true,
+    // The view is a fresh checkout: the working tree holds nothing two revisions don't, and reading it would run
+    // the repo's clean filters.
+    needs: (parsed) => (parsed.options.some((o) => o === "--cached" || o === "--staged")
+      || parsed.positionals.length >= 2 || parsed.positionals.some((p) => p.includes("..")) ? null
+      : "diff compares two revisions (`A B` or `A..B`) or the index (`--cached`), never the working tree") },
   grep: {
     opts: {
       ...flags("-n", "--line-number", "-i", "--ignore-case", "-w", "--word-regexp", "-v", "--invert-match", "-l",
@@ -133,7 +165,7 @@ export const SUBCOMMANDS = Object.freeze({
   branch: {
     opts: { ...flags("-r", "--remotes", "--list", "-v", "-vv", "--verbose", "--no-color", "--no-abbrev"),
       "--contains=": rev, "--no-contains=": rev, "--merged=": rev, "--no-merged=": rev, "--points-at=": rev,
-      "--sort=": text, "--format=": format, "--abbrev=": num },
+      "--sort=": sortKey, "--format=": format, "--abbrev=": num },
     short: {}, forced: ["--list", "--no-color"], positional: "refs", paths: false,
     needs: (parsed) => (parsed.options.some((o) => o === "-r" || o === "--remotes") ? null
       : "branch is read-only here: `branch -r`, listing the remote branches"),
@@ -271,7 +303,9 @@ function parse(args) {
   const parsed = { options, positionals, pathspecs };
   const need = spec.needs?.(parsed);
   if (need) refuse(need);
-  const out = [...(spec.forced ?? []), ...options, ...positionals, ...(pathspecs.length ? ["--", ...pathspecs] : [])];
+  // `revsOnly`: a `--` always follows the revisions, so git reads none of them as a path.
+  const dashes = pathspecs.length || spec.revsOnly ? ["--", ...pathspecs] : [];
+  const out = [...(spec.forced ?? []), ...options, ...positionals, ...dashes];
   return { sub, args: out };
 }
 
@@ -288,7 +322,7 @@ export function checkInput(input) {
 /** The config every call carries (`-c`), whatever the repo's own config says. */
 export const FIXED_CONFIG = Object.freeze([
   "core.pager=cat", "core.fsmonitor=false", "protocol.allow=never", "log.showSignature=false",
-  "grep.fallbackToNoIndex=false", "color.ui=false", "submodule.recurse=false",
+  "grep.fallbackToNoIndex=false", "color.ui=false", "submodule.recurse=false", `core.attributesFile=${os.devNull}`,
 ]);
 
 /** The empty tree, by object format: `attr.tree` points there, so no in-tree `.gitattributes` applies. */
@@ -296,6 +330,15 @@ export const EMPTY_TREES = Object.freeze({
   sha1: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
   sha256: "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
 });
+
+/** The first git that reads `attr.tree`: older ones ignore it and read the tree's `.gitattributes`. */
+export const ATTR_TREE_VERSION = Object.freeze([2, 46]);
+
+/**
+ * The repo config keys that name a program git may run on file content: a text conversion or external diff, a
+ * filter, a merge driver. range-diff is refused while the repo's config defines any (`--get-regexp`).
+ */
+export const DRIVER_KEYS_RE = "^(diff\\..+\\.(textconv|command)|filter\\..+\\.(clean|smudge|process)|merge\\..+\\.driver)$";
 
 /** git's argv for a checked call in `dir`; `format`: the repo's object format (sha1 when unknown). */
 export function gitArgv(dir, sub, args, { format = "sha1" } = {}) {
@@ -306,20 +349,67 @@ export function gitArgv(dir, sub, args, { format = "sha1" } = {}) {
 const formats = new Map();
 
 /** The object format of the repo at `dir` (one `rev-parse` per folder), "sha1" when git can't say. */
-async function objectFormat(dir, env, exec) {
+async function objectFormat(dir, env, exec, git) {
   if (formats.has(dir)) return formats.get(dir);
-  const r = await exec(gitArgv(dir, "rev-parse", ["--show-object-format"]), { env });
+  const r = await exec(gitArgv(dir, "rev-parse", ["--show-object-format"]), { env, git });
   const format = r.code === 0 && Object.hasOwn(EMPTY_TREES, r.stdout.trim()) ? r.stdout.trim() : "sha1";
   if (r.code === 0) formats.set(dir, format);
   return format;
 }
 
-/** git's environment, built from nothing: PATH (and SystemRoot) of `env`, then fixed values. */
-export function gitEnv(env = process.env) {
+/** The folders of a PATH value that are absolute (a relative one would be read from wherever git runs). */
+export function absolutePath(value, { delimiter = path.delimiter, isAbsolute = path.isAbsolute } = {}) {
+  return String(value ?? "").split(delimiter).filter((d) => d && isAbsolute(d));
+}
+
+/**
+ * git's full path, looked up once on PATH's absolute folders only (`git`, or `git.exe` on Windows), or null. Never the
+ * current folder, which Windows would search first and which, for the git server, is the repo itself.
+ */
+export function resolveGit(env = process.env, { platform = process.platform, exists = isExecutable } = {}) {
+  const win = platform === "win32";
+  const dirs = absolutePath(env.PATH ?? env.Path, win ? { delimiter: ";", isAbsolute: path.win32.isAbsolute }
+    : { delimiter: ":", isAbsolute: path.posix.isAbsolute });
+  for (const d of dirs) {
+    const file = (win ? path.win32 : path.posix).join(d, win ? "git.exe" : "git");
+    if (exists(file)) return file;
+  }
+  return null;
+}
+
+function isExecutable(file) {
+  try {
+    if (!fs.statSync(file).isFile()) return false;
+    if (process.platform !== "win32") fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** `git version 2.47.1…` → `[2, 47]`, or null. */
+export function parseGitVersion(text) {
+  const m = /git version (\d+)\.(\d+)/.exec(String(text));
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+/** True when `version` (`[major, minor]`) reads `attr.tree`; false when older or unknown. */
+export function supportsAttrTree(version) {
+  if (!Array.isArray(version)) return false;
+  const [a, b] = ATTR_TREE_VERSION;
+  return version[0] > a || (version[0] === a && version[1] >= b);
+}
+
+/**
+ * git's environment, built from nothing: PATH's absolute folders (and SystemRoot) of `env`, then fixed values.
+ * `dir`: the repo, whose parent is `GIT_CEILING_DIRECTORIES` (git looks for no repo above it).
+ */
+export function gitEnv(env = process.env, { dir = null } = {}) {
   const out = {};
-  if (typeof env.PATH === "string") out.PATH = env.PATH;
-  else if (typeof env.Path === "string") out.Path = env.Path;
+  const key = typeof env.PATH === "string" ? "PATH" : typeof env.Path === "string" ? "Path" : null;
+  if (key) out[key] = absolutePath(env[key]).join(path.delimiter);
   if (typeof env.SystemRoot === "string") out.SystemRoot = env.SystemRoot;
+  if (typeof dir === "string" && path.isAbsolute(dir)) out.GIT_CEILING_DIRECTORIES = path.dirname(dir);
   return Object.assign(out, {
     HOME: os.devNull, XDG_CONFIG_HOME: os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull,
     GIT_ATTR_NOSYSTEM: "1", GIT_PAGER: "cat", PAGER: "cat", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1",
@@ -327,13 +417,50 @@ export function gitEnv(env = process.env) {
   });
 }
 
-/** Runs git once: `{code, stdout, stderr, cut, timedOut}`. Never a shell. */
-export function execGit(argv, { env, input = null, timeoutMs = GIT_TIMEOUT_MS, spawn = nodeSpawn,
-  maxBytes = OUTPUT_MAX_BYTES } = {}) {
+/**
+ * `buf` cut to at most `max` bytes on a UTF-8 character boundary (a character split by the cap is left out whole).
+ */
+export function utf8Cut(buf, max) {
+  if (buf.length <= max) return buf;
+  let end = max;
+  // Back to the first byte of the character at `end` (continuation bytes are 10xxxxxx).
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end);
+}
+
+let foundGit;
+/** `resolveGit` of the connector's own PATH, once: for a caller that didn't pass the git it found. */
+function defaultGit() {
+  if (foundGit === undefined) foundGit = resolveGit(process.env);
+  return foundGit;
+}
+
+/** Stops git and anything it started: its process group on POSIX (spawned detached), else git itself. */
+function killTree(child) {
+  try {
+    if (process.platform !== "win32" && Number.isInteger(child.pid)) process.kill(-child.pid, "SIGKILL");
+    else child.kill("SIGKILL");
+  } catch {
+    try { child.kill("SIGKILL"); } catch { /* gone */ }
+  }
+}
+
+/**
+ * Runs git once: `{code, stdout, stderr, cut, timedOut}`. Never a shell. `git`: its full path (`resolveGit`), run
+ * from `cwd` (the temp folder by default: `-C` names the repo).
+ */
+export function execGit(argv, { env, git = null, input = null, timeoutMs = GIT_TIMEOUT_MS, spawn = nodeSpawn,
+  maxBytes = OUTPUT_MAX_BYTES, cwd = os.tmpdir() } = {}) {
   return new Promise((resolve) => {
+    if (git === null) git = defaultGit();
+    if (typeof git !== "string" || !path.isAbsolute(git)) {
+      resolve({ code: null, stdout: "", stderr: "git wasn't found on PATH", cut: false, timedOut: false });
+      return;
+    }
     let child;
     try {
-      child = spawn("git", argv, { env, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+      child = spawn(git, argv, { env, cwd, shell: false, windowsHide: true, detached: process.platform !== "win32",
+        stdio: ["pipe", "pipe", "pipe"] });
     } catch {
       resolve({ code: null, stdout: "", stderr: "git couldn't start", cut: false, timedOut: false });
       return;
@@ -344,14 +471,14 @@ export function execGit(argv, { env, input = null, timeoutMs = GIT_TIMEOUT_MS, s
     let cut = false;
     let timedOut = false;
     let done = false;
-    const timer = setTimeout(() => { timedOut = true; try { child.kill("SIGKILL"); } catch { /* gone */ } }, timeoutMs);
+    const timer = setTimeout(() => { timedOut = true; killTree(child); }, timeoutMs);
     child.stdout.on("data", (b) => {
       if (cut) return;
       if (outBytes + b.length > maxBytes) {
-        out.push(b.subarray(0, maxBytes - outBytes));
-        outBytes = maxBytes;
+        // One byte past the cap is kept, so `utf8Cut` sees whether the cap splits a character.
+        out.push(b.subarray(0, maxBytes - outBytes + 1));
         cut = true;
-        try { child.kill("SIGKILL"); } catch { /* gone */ }
+        killTree(child);
         return;
       }
       out.push(b);
@@ -362,7 +489,9 @@ export function execGit(argv, { env, input = null, timeoutMs = GIT_TIMEOUT_MS, s
       if (done) return;
       done = true;
       clearTimeout(timer);
-      resolve({ code, stdout: Buffer.concat(out).toString("utf8"), stderr: err.slice(0, 8000), cut, timedOut });
+      const all = Buffer.concat(out);
+      const stdout = (cut ? utf8Cut(all, maxBytes) : all).toString("utf8");
+      resolve({ code, stdout, stderr: err.slice(0, 8000), cut, timedOut });
     };
     child.on("error", () => finish(null));
     child.on("close", (code) => finish(cut ? 0 : code));
@@ -371,11 +500,25 @@ export function execGit(argv, { env, input = null, timeoutMs = GIT_TIMEOUT_MS, s
   });
 }
 
+/** What the git server learns once, at its start: git's full path and whether it reads `attr.tree`. */
+export async function probeGit(env = process.env, { exec = execGit, resolve = resolveGit } = {}) {
+  const git = resolve(env);
+  if (!git) return { git: null, version: null, attrTree: false };
+  const r = await exec(["--version"], { env: gitEnv(env), git });
+  const version = r.code === 0 ? parseGitVersion(r.stdout) : null;
+  return { git, version, attrTree: supportsAttrTree(version) };
+}
+
+let probed;
+const defaultProbe = () => (probed ??= probeGit(process.env));
+
 /**
  * One tool call: checks `args` (and patch-id's `input`), runs git in `dir`, and answers
  * `{refused, text, isError}`: the output, git's stderr and exit code when it failed, or the refusal.
+ * `git`: git's full path; `attrTree`: that git reads `attr.tree` (`probeGit`).
  */
-export async function runReadOnlyGit({ args, input = null }, { dir, env = process.env, exec = execGit } = {}) {
+export async function runReadOnlyGit({ args, input = null }, { dir, env = process.env, exec = execGit, git = null,
+  attrTree = null } = {}) {
   const checked = checkGitArgs(args);
   if (!checked.ok) return refusal(checked.reason);
   let stdin = null;
@@ -387,14 +530,30 @@ export async function runReadOnlyGit({ args, input = null }, { dir, env = proces
   } else if (input != null) {
     return refusal("`input` is for patch-id only");
   }
-  const clean = gitEnv(env);
-  const format = await objectFormat(dir, clean, exec);
+  // `attrTree` not given (a caller other than the git server): this git, as the connector's PATH finds it.
+  if (checked.sub === "range-diff" && !(attrTree ?? (await defaultProbe()).attrTree)) {
+    return refusal("range-diff needs git 2.46 or later here (older git reads the repo's .gitattributes, which can "
+      + "name a text conversion program); compare with log, cherry or patch-id instead");
+  }
+  const clean = gitEnv(env, { dir });
+  const run = (argv, o = {}) => exec(argv, { env: clean, git, ...o });
+  const format = await objectFormat(dir, clean, exec, git);
+  if (checked.sub === "range-diff") {
+    // Its inner log takes no `--no-textconv`: refused while the repo's config defines a program git could run.
+    const drivers = await run(gitArgv(dir, "config", ["--get-regexp", DRIVER_KEYS_RE], { format }));
+    if (drivers.code !== 1) {
+      return refusal(drivers.code === 0
+        ? "range-diff is off in this repo: its git config defines a diff, filter or merge program; compare with log, "
+          + "cherry or patch-id instead"
+        : "range-diff couldn't check this repo's git config");
+    }
+  }
   if (from) {
-    const first = await exec(gitArgv(dir, from.sub, from.args, { format }), { env: clean });
+    const first = await run(gitArgv(dir, from.sub, from.args, { format }));
     if (first.code !== 0) return result(first);
     stdin = first.stdout;
   }
-  return result(await exec(gitArgv(dir, checked.sub, checked.args, { format }), { env: clean, input: stdin }));
+  return result(await run(gitArgv(dir, checked.sub, checked.args, { format }), { input: stdin }));
 }
 
 function refusal(reason) {
@@ -406,11 +565,14 @@ function result(r) {
   const parts = [r.stdout];
   if (r.cut) parts.push(`[output cut at ${OUTPUT_MAX_BYTES} bytes: narrow the command]`);
   const failed = r.code !== 0;
-  if (failed && r.stderr.trim()) parts.push(r.stderr.trim());
+  // git's stderr always goes through: on a failure, and on an exit 0 that still says something went wrong (a
+  // revision it skipped, a warning).
+  const err = r.stderr.trim();
+  if (err) parts.push(failed ? err : `[git said] ${err}`);
   if (failed) parts.push(`[git exited ${r.code ?? "without a code"}]`);
   const text = parts.filter((p) => p !== "").join("\n");
   // grep and diff --exit-code end 1 on "nothing found / differences": an answer, not an error.
-  return { refused: false, isError: failed && !(r.code === 1 && !r.stderr.trim()), text: text || "(no output)" };
+  return { refused: false, isError: failed && !(r.code === 1 && !err), text: text || "(no output)" };
 }
 
 // ---- which adapters can run cleanup -----------------------------------------------------------------------------------
