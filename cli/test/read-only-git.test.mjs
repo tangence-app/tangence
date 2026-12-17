@@ -89,7 +89,8 @@ const ESCAPES = {
   "signatures": [["log", "--format=%G?"], ["log", "--pretty=format:%GK"], ["show", "--format=%GS"],
     ["log", "--format=%h %GG"], ["branch", "-r", "--format=%(signature)"], ["ls-tree", "HEAD", "--format=%( signature:key)"],
     ["log", "--pretty=%GT"], ["log", "--format=%%G?"], ["branch", "-r", "--sort=signature"],
-    ["branch", "-r", "--sort=-signature:key"]],
+    ["branch", "-r", "--sort=-signature:key"], ["log", "--format=%+G?"], ["log", "--format=%-GK"],
+    ["log", "--format=% GS"], ["branch", "-r", "--format=%(*signature)"], ["branch", "-r", "--format=%( * signature:key)"]],
   "option values that reach further": [["log", "--diff-merges=remerge"], ["log", "--diff-merges=r"],
     ["show", "--diff-merges=dense"], ["log", "--diff-merges="], ["log", "--pretty=evil"], ["show", "--format=evil"],
     ["log", "--pretty=onelinex"], ["branch", "-r", "--sort=%(refname)"], ["branch", "-r", "--sort="],
@@ -209,6 +210,9 @@ test("gitArgv: --no-pager, one -C (the view), the fixed config, then the checked
   assert.deepEqual(argv.slice(3, -5), FIXED_CONFIG.flatMap((c) => ["-c", c]));
   assert.deepEqual(argv.slice(-5, -3), ["-c", `attr.tree=${EMPTY_TREES.sha1}`], "no in-tree .gitattributes");
   assert.ok(FIXED_CONFIG.includes(`core.attributesFile=${os.devNull}`), "no attributes file of the repo's config");
+  for (const key of ["gpg.program", "gpg.openpgp.program", "gpg.ssh.program", "gpg.x509.program"]) {
+    assert.ok(FIXED_CONFIG.includes(`${key}=${os.devNull}`), `${key} cut off`);
+  }
   assert.equal(gitArgv("/v", "log", [], { format: "sha256" }).at(-2), `attr.tree=${EMPTY_TREES.sha256}`);
   assert.equal(gitArgv("/v", "log", [], { format: "x" }).at(-2), `attr.tree=${EMPTY_TREES.sha1}`);
   for (const c of ["core.pager=cat", "core.fsmonitor=false", "protocol.allow=never", "log.showSignature=false",

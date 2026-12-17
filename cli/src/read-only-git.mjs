@@ -66,8 +66,10 @@ const text = (v) => (v.length <= ARG_MAX_CHARS ? null : "is too long");
 /** git's own pretty formats; any other plain name is a `pretty.<name>` of the repo's config, which could hold `%G`. */
 const PRETTY_NAMES = ["oneline", "short", "medium", "full", "fuller", "reference", "email", "mboxrd", "raw"];
 const format = (v) => {
-  // `%G…` verifies a signature (gpg); `%g…` is the reflog's, and fine. `%(signature…)`: for-each-ref's, the same.
-  if (/%G/.test(v) || /%\(\s*signature/i.test(v)) return "can't verify signatures (that runs gpg)";
+  // `%G…` verifies a signature (gpg), also behind a `+`, `-` or space modifier (`%+G?`); `%g…` is the reflog's, and
+  // fine. `%(signature…)`: for-each-ref's, the same, also as `%(*signature…)`. The gpg programs are cut off in
+  // FIXED_CONFIG too, should a spelling get past this.
+  if (/%[+\- ]?G/.test(v) || /%\(\s*\*?\s*signature/i.test(v)) return "can't verify signatures (that runs gpg)";
   if (!v.includes("%") && !/^t?format:/.test(v) && !PRETTY_NAMES.includes(v)) {
     return `expects a format with %-placeholders or one of ${PRETTY_NAMES.join(", ")}`;
   }
@@ -323,6 +325,9 @@ export function checkInput(input) {
 export const FIXED_CONFIG = Object.freeze([
   "core.pager=cat", "core.fsmonitor=false", "protocol.allow=never", "log.showSignature=false",
   "grep.fallbackToNoIndex=false", "color.ui=false", "submodule.recurse=false", `core.attributesFile=${os.devNull}`,
+  // No signature program can run, whatever a format or the repo's config asks for: each points at the null device.
+  `gpg.program=${os.devNull}`, `gpg.openpgp.program=${os.devNull}`, `gpg.ssh.program=${os.devNull}`,
+  `gpg.x509.program=${os.devNull}`,
 ]);
 
 /** The empty tree, by object format: `attr.tree` points there, so no in-tree `.gitattributes` applies. */
