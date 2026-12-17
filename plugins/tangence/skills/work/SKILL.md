@@ -5,9 +5,10 @@ description: Take the next approved Tangence batch for this repo (or resume one 
 
 # Work a Tangence batch
 
-A batch is a few delegated tasks that fit one session or one PR, or a single queued task. Tangence forms it and
-approves it as the project's settings say (a project can keep agents' tasks for the user's tap). You claim it so a
-parallel agent can't take the same batch, do the tasks in this repository, and report each one back to Tangence:
+A batch is a few of the owner's delegated tasks that fit one session or one PR, a single queued task, or a parent
+sent with its open sub-tasks as one run. Tangence forms it and approves it as the project's settings say (a
+project can keep agents' tasks for the user's tap). You claim it so a parallel agent can't take the same batch, do
+the tasks in this repository, and report each one back to Tangence:
 completed, with what changed and where it went, or released, with why. Questions on the way go to the user through `ask`; work found outside the batch is done now when it's in reach, else follows the `file` skill.
 
 ## Rules
@@ -68,7 +69,8 @@ the server has no `check_in` tool.
   `claimed` ones on another session or an answer. When the project has untriaged tasks, suggest `/tangence:triage`.
   Stop.
 - Show the batch: its `kind`, name, rationale, and each task's title, route note, checklist and files. A `plan`
-  batch: claim it (step 3), then follow [`plan-batch.md`](plan-batch.md) instead of steps 4 to 6.
+  batch: claim it (step 3), then follow [`plan-batch.md`](plan-batch.md) instead of steps 4 to 6. A batch with
+  `sent_as` (a parent sent as one run): follow [`parent-batch.md`](parent-batch.md) alongside steps 3 to 7.
 
 ## 3. Claim it
 

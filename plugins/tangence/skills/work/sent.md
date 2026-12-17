@@ -19,7 +19,7 @@ from the Tangence app or their phone, and the session was started for it.
 - **Plan mode** (your prompt says so): read the batch with `get_project` and `get_tasks`. Don't call `start_batch`
   and change no file while you plan. End with the plan as your last message: the user reviews it. In T3 Code the
   plan is approved in this session, or in Tangence, which then sends a new message in this thread. Either way, once
-  it is approved, call `start_batch` with the batch id before any edit, then work from step 3b. A later run told
+  it is approved, call `start_batch` with the batch id before any edit, then work from step 3's `check_in`. A later run told
   to follow your plan does the same. Asked for changes instead, stay in plan mode: revise the plan, again without
   `start_batch` or edits, and end with the revised plan.
 - **Leftovers follow the same rule as in any session:** work you find outside the batch is done in this run when

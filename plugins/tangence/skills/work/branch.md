@@ -29,5 +29,5 @@ Only when the batch has a `branch` and one of its `bases` is this checkout's rep
   4. Else switch here: `git switch <branch>` if it exists (a resumed batch), else
      `git switch -c <branch> <remote>/<default>`.
 
-**Check in again** whenever you move to another branch or worktree, here or later: run the step 3b command
+**Check in again** whenever you move to another branch or worktree, here or later: run step 1b's command
 where you now work, then `check_in` with `project_id`, `branch` and `worktree` (a field left out keeps its value).
