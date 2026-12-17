@@ -214,7 +214,7 @@ test("triage view line: the branch it reads, fresh or as last fetched; nothing w
     "only a triage reads a worktree");
 });
 
-test("a parent send (sent_as): a plan file under docs/, then the sub-tasks land one by one; nothing in plan mode", () => {
+test("a parent send (sent_as): a plan file under docs/, then the sub-tasks land one by one; nothing in headless plan mode", () => {
   const sent = { sent_as: { parent_id: "t_golden_parent" } };
   const work = buildPrompt(batch({}, sent));
   const line = parentLine(sent.sent_as, { subagents: true });
@@ -226,15 +226,33 @@ test("a parent send (sent_as): a plan file under docs/, then the sub-tasks land 
   // The approved plan's continue run: the plan exists, so only its file is asked for.
   const cont = buildPrompt({ ...CASES["continue-approved"], ...sent });
   assert.match(cont, /Save your approved plan as a file under `docs\/` in the repo if it isn't one yet/);
-  // Plan mode plans first; the line would ask for a file edit it forbids.
-  for (const run of [batch({ plan_mode: true }, sent), batch({ adapter: "t3_code", plan_mode: true }, sent),
-    { ...CASES["continue-changes"], ...sent }]) {
+  // Headless plan mode plans first, and so does a plan revision; the line would ask for a file edit they forbid.
+  for (const run of [batch({ plan_mode: true }, sent), { ...CASES["continue-changes"], ...sent }]) {
     assert.ok(!buildPrompt(run).includes("sent as one run"), JSON.stringify(run.target));
   }
-  // Any other batch is unchanged (the goldens pin it); a malformed parent id is refused.
+  // Any other batch is unchanged (the goldens pin it).
   assert.equal(buildPrompt(batch({}, { sent_as: null })), buildPrompt(CASES.batch));
   assert.equal(parentLine(undefined, { subagents: true }), "");
-  for (const bad of [{}, { parent_id: "a b" }, { parent_id: "x`y" }]) {
-    assert.throws(() => buildPrompt(batch({}, { sent_as: bad })), (e) => e instanceof PromptError && e.code === "bad_id");
+});
+
+test("a parent send planned in the session (T3 Code plan mode): the plan covers the whole task, its file once approved", () => {
+  const sent = { sent_as: { parent_id: "t_golden_parent" } };
+  const prompt = buildPrompt(batch({ adapter: "t3_code", plan_mode: true }, sent));
+  const line = parentLine(sent.sent_as, { subagents: true, planning: true });
+  assert.ok(prompt.includes(line), "the interactive plan prompt carries the line");
+  assert.match(line, /open sub-tasks of task `t_golden_parent`, sent as one run\. Your plan covers the whole task; once it's approved, save it as a file under `docs\/` in the repo, then implement it with subagents, closing each sub-task with `complete_tasks` as it lands\./);
+  assert.ok(prompt.indexOf(line) > prompt.indexOf("Plan mode: plan the batch first"), "after the plan-mode line");
+  assert.ok(prompt.indexOf(line) < prompt.indexOf("Read the batch with"), "before the read order");
+  assert.match(buildPrompt(batch({ adapter: "t3_code", plan_mode: true, use_subagents: false }, sent)),
+    /save it as a file under `docs\/` in the repo, then implement it, closing each sub-task/);
+  assert.ok(!buildPrompt(batch({ adapter: "t3_code", plan_mode: true }, sent)).includes("First write a plan file"));
+});
+
+test("a malformed sent_as gives no parent line; the run goes on", () => {
+  for (const bad of [{}, { parent_id: "a b" }, { parent_id: "x`y" }, { parent_id: 7 }, "t_golden_parent", []]) {
+    assert.equal(parentLine(bad, { subagents: true }), "", JSON.stringify(bad));
+    assert.equal(buildPrompt(batch({}, { sent_as: bad })), buildPrompt(CASES.batch), JSON.stringify(bad));
+    assert.equal(buildPrompt(batch({ adapter: "t3_code", plan_mode: true }, { sent_as: bad })),
+      buildPrompt(batch({ adapter: "t3_code", plan_mode: true })), JSON.stringify(bad));
   }
 });

@@ -114,16 +114,20 @@ function workOrder(batchId, projectId, headless) {
 /**
  * A parent send (`run.sent_as`, forge-ai D7): the batch is a task's open sub-tasks, sent as one run. Until the work
  * skill has its parent instructions, two lines: where the plan goes, then how the sub-tasks land. "" for any other
- * batch. `planned`: the plan is already approved (a continue run), so only its file is asked for.
+ * batch, and for a malformed `sent_as` (the run goes on as a plain batch). `planned`: the plan is already approved
+ * (a continue run), so only its file is asked for. `planning`: plan mode in the session (T3 Code), the plan not yet
+ * approved, so the file comes after the approval.
  */
-export function parentLine(sentAs, { subagents, planned = false }) {
-  if (sentAs == null) return "";
-  const parentId = id(sentAs.parent_id, "sent_as.parent_id");
+export function parentLine(sentAs, { subagents, planned = false, planning = false }) {
+  const parentId = sentAs?.parent_id;
+  if (typeof parentId !== "string" || !ID.test(parentId)) return "";
   const how = subagents ? "implement it with subagents" : "implement it";
-  return `This batch is the open sub-tasks of task \`${parentId}\`, sent as one run. `
-    + (planned
+  const plan = planning
+    ? "Your plan covers the whole task; once it's approved, save it as a file under `docs/` in the repo, then "
+    : planned
       ? "Save your approved plan as a file under `docs/` in the repo if it isn't one yet, then "
-      : "First write a plan file for the whole task under `docs/` in the repo, then ")
+      : "First write a plan file for the whole task under `docs/` in the repo, then ";
+  return `This batch is the open sub-tasks of task \`${parentId}\`, sent as one run. ${plan}`
     + `${how}, closing each sub-task with \`complete_tasks\` as it lands.`;
 }
 
@@ -168,6 +172,8 @@ export function buildPrompt(run, { session = null, view = null } = {}) {
       parts.push("Plan mode: plan the batch first. Don't call `start_batch` while planning. Once the plan is "
         + "approved (in this session, or in Tangence, which then sends you a message here), call `start_batch` with "
         + `this batch id before any edit, then follow the Tangence work skill from its step 3. ${LINES.noOther}`);
+      const parent = parentLine(run.sent_as, { subagents: target.use_subagents === true, planning: true });
+      if (parent) parts.push(parent);
       parts.push(readOrder(batchId, projectId));
     } else {
       parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\` to plan. ${LINES.nobody}`);
