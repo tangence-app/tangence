@@ -62,6 +62,9 @@ test("doctor: a healthy setup passes and lists every file with its mode; problem
   assert.ok(text.includes(`Add it: ${MCP_SETUP.claude_code}`));
   assert.match(text, /ok {4}codex 0\.0\.0-fake/);
   assert.match(text, /- {5}t3_code: not supported by this version yet\./);
+  // Cleanup runs: an agent that can't be held to read-only git is named, with why (the fakes can't).
+  assert.match(text, /- {5}Codex can't run cleanup: its shell can't be limited to read-only git/);
+  assert.match(text, /- {5}claude_code can't run cleanup: it has no read-only git\./);
   assert.match(text, /Service: not installed/);
   assert.match(text, /Files the CLI wrote \(\d+\)/);
   assert.ok(text.includes(`0600 file ${path.join(home, "credentials.json")}`));

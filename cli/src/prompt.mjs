@@ -14,6 +14,8 @@ export class PromptError extends Error {
 }
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** The kinds that only read code: plan mode never applies, and the run reads a view of the default branch. */
+export const READ_ONLY_KINDS = Object.freeze(["triage", "cleanup"]);
 export const NOTE_MAX_CHARS = 2000;
 /** Adapters whose plan waits in the session for the owner (T3 Code); the others plan headless (R9). */
 export const INTERACTIVE_PLAN_ADAPTERS = Object.freeze(["t3_code"]);
@@ -43,6 +45,13 @@ export const LINES = Object.freeze({
     + "in the `complete_tasks` summary of the task it concerns or the `release_tasks` reason.",
   replyTriage: "Anything the note asks you to say or answer goes where the sender reads it in Tangence: the `note` "
     + "of the `triage_tasks` assessment it concerns (or of the first one).",
+  replyCleanup: "Anything the note asks you to say or answer goes where the sender reads it in Tangence: the "
+    + "`evidence` of the `cleanup_tasks` action it concerns (or of the first one).",
+  // A cleanup run has no shell: git only through the connector's read-only git tool (read-only-git.mjs).
+  cleanupGit: "You have no shell. For git, call the `git` tool of the `tangence-git` server with the arguments as a "
+    + "list, without `git`: `{\"args\": [\"log\", \"--oneline\", \"-20\", \"origin/main\"]}`. It runs in your "
+    + "working folder and only reads: log, show, diff, grep, branch -r, cherry, patch-id, range-diff, merge-base, "
+    + "rev-parse, rev-list, ls-tree, cat-file. A refused call says why.",
   // Claude Code and Codex start in the owner's own checkout (review 05 #2); T3 Code makes a worktree.
   ownCheckout: "You run in the owner's own checkout: before any change, run `git status --porcelain`. If it prints "
     + "anything, change nothing: `release_tasks` with route `delegate` and the reason, then stop. Switch branches "
@@ -79,14 +88,18 @@ const BRANCH = /^[A-Za-z0-9._/-]{1,200}$/;
  * `origin/<branch>`, fetched for this run (`fetched` false: the fetch failed, so as last fetched). "" without a view
  * (the agent reads the checkout as it is) or for a branch name that isn't plain.
  */
-export function viewLine(view) {
+export function viewLine(view, { gitTool = false } = {}) {
   const branch = view?.branch;
   if (typeof branch !== "string" || !BRANCH.test(branch) || branch.includes("..") || branch.startsWith("-")) return "";
   const when = view.fetched === false ? "as last fetched (this run's fetch failed)" : "fetched for this run";
+  // A cleanup run reads git through its `git` tool (`gitTool`), never a shell.
+  const how = gitTool
+    ? "with the `git` tool, `[\"branch\", \"-r\"]` lists the remote ones and `[\"show\", \"origin/<branch>:<path>\"]` "
+      + "reads a file on one."
+    : "with a shell, `git branch -r` lists the remote ones and `git show origin/<branch>:<path>` reads a file on one.";
   return `Your working folder is a read-only copy of \`origin/${branch}\`, the default branch, ${when}: read the `
     + "code there, not on the branch the owner's checkout is on. The active feature branches are `get_project`'s "
-    + "`worktrees`; with a shell, `git branch -r` lists the remote ones and `git show origin/<branch>:<path>` reads "
-    + "a file on one.";
+    + `\`worktrees\`; ${how}`;
 }
 
 /**
@@ -136,12 +149,22 @@ function readOrder(batchId, projectId) {
     + `\`${projectId}\`, where batch \`${batchId}\` is listed) and its tasks with \`get_tasks\`. ${LINES.data}`;
 }
 
+/** A cleanup run's budget line: how many tasks it checks against code or history (`limits.max_deep_checks`). */
+export function deepCheckLine(limits) {
+  const n = limits?.max_deep_checks;
+  if (!Number.isInteger(n) || n < 0 || n > 10_000) return "";
+  if (n === 0) return "Deep checks: none this run. Decide from the board alone; leave a task you can't settle that way.";
+  return `Deep checks: at most ${n} this run (a task checked against the code or the git history counts once). `
+    + "Past that, decide from the board alone, and leave a task you can't settle that way.";
+}
+
 /**
- * @param {object} run  the claimed run: {kind: "batch"|"triage"|"continue", project_id, batch_id?, task_ids?, note?,
- *   sent_as?: {parent_id} (a parent send), target: {adapter, plan_mode, use_subagents}}
+ * @param {object} run  the claimed run: {kind: "batch"|"triage"|"continue"|"cleanup", project_id, batch_id?,
+ *   task_ids?, note?, sent_as?: {parent_id} (a parent send), limits?: {max_deep_checks, max_turns, wall_minutes}
+ *   (cleanup), target: {adapter, plan_mode, use_subagents}}
  * @param {object} [o]
  * @param {{client: string, id: string}|null} [o.session]  the session id the adapter fixed before the start
- * @param {{branch: string, fetched: boolean}|null} [o.view]  a triage run's worktree at `origin/<branch>`
+ * @param {{branch: string, fetched: boolean}|null} [o.view]  a triage or cleanup run's worktree at `origin/<branch>`
  * @returns {string}
  */
 export function buildPrompt(run, { session = null, view = null } = {}) {
@@ -150,7 +173,7 @@ export function buildPrompt(run, { session = null, view = null } = {}) {
   const projectId = id(run.project_id, "project_id");
   const target = run.target ?? {};
   const adapter = typeof target.adapter === "string" ? target.adapter : "";
-  const planMode = target.plan_mode === true && kind !== "triage";
+  const planMode = target.plan_mode === true && !READ_ONLY_KINDS.includes(kind);
   const subagents = target.use_subagents === true ? LINES.subagentsOn : LINES.subagentsOff;
   const interactive = INTERACTIVE_PLAN_ADAPTERS.includes(adapter);
   const parts = [];
@@ -226,8 +249,22 @@ export function buildPrompt(run, { session = null, view = null } = {}) {
       + LINES.data);
     const reads = viewLine(view);
     if (reads) parts.push(reads);
+  } else if (kind === "cleanup") {
+    reply = LINES.replyCleanup;
+    const runId = typeof run.run_id === "string" && ID.test(run.run_id) ? run.run_id : null;
+    parts.push(`Clean up project \`${projectId}\` with the Tangence cleanup skill. Read code, never edit it. `
+      + LINES.nobody);
+    const budget = deepCheckLine(run.limits);
+    if (budget) parts.push(budget);
+    parts.push(LINES.cleanupGit);
+    const reads = viewLine(view, { gitTool: true });
+    if (reads) parts.push(reads);
+    parts.push("Without the Tangence cleanup skill, use the Tangence MCP tools: `cleanup_board` with project_id "
+      + `\`${projectId}\` to read the board, then one \`cleanup_tasks\` call with ${runId ? `run_id \`${runId}\`, ` : ""}`
+      + "the board's `as_of` and all your actions, each with its evidence. A refused action carries a hint: follow "
+      + `it; don't retry the same action. ${LINES.data}`);
   } else {
-    throw new PromptError("bad_kind", "kind must be batch, triage or continue");
+    throw new PromptError("bad_kind", "kind must be batch, triage, continue or cleanup");
   }
 
   const own = sessionLine(session);

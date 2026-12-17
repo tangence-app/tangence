@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildPrompt, fenceNote, sessionLine, viewLine, parentLine, PromptError, LINES } from "../src/prompt.mjs";
+import { buildPrompt, fenceNote, sessionLine, viewLine, parentLine, deepCheckLine, PromptError, LINES } from "../src/prompt.mjs";
 
 const GOLDEN = path.join(path.dirname(fileURLToPath(import.meta.url)), "golden");
 // Fixture ids that aren't 24-hex (check-forbidden.sh rejects those in tracked files).
@@ -36,6 +36,13 @@ const CASES = {
     use_subagents: true } },
   "continue-changes": { kind: "continue", project_id: P, batch_id: B, note: "Split step 2 into two commits.",
     target: { adapter: "codex", plan_mode: true, use_subagents: false } },
+  // A cleanup run as the backend claims it (brief 05): no batch, no task ids, plan mode off, its caps in `limits`.
+  "cleanup": { kind: "cleanup", run_id: "run_golden_1", project_id: P, batch_id: null, task_ids: [], note: null,
+    plan_mode: false, limits: { max_deep_checks: 20, max_turns: 200, wall_minutes: 45 },
+    target: { adapter: "claude_code", plan_mode: false, use_subagents: false } },
+  // From an older backend: no limits; plan mode set by mistake changes nothing.
+  "cleanup-no-limits": { kind: "cleanup", project_id: P, target: { adapter: "claude_code", plan_mode: true,
+    use_subagents: true } },
 };
 
 const SID = "3d9c8f2e-1b4a-4c6d-9e8f-0a1b2c3d4e5f";
@@ -255,4 +262,83 @@ test("a malformed sent_as gives no parent line; the run goes on", () => {
     assert.equal(buildPrompt(batch({ adapter: "t3_code", plan_mode: true }, { sent_as: bad })),
       buildPrompt(batch({ adapter: "t3_code", plan_mode: true })), JSON.stringify(bad));
   }
+});
+
+// ---- cleanup runs (brief 05 step 5) ---------------------------------------------------------------------------------
+
+test("golden: cleanup-view (the view, a note, the session)", () => golden("cleanup-view", buildPrompt(
+  { ...CASES.cleanup, note: "Go easy on the design tasks.", limits: { max_deep_checks: 0, max_turns: null, wall_minutes: 30 } },
+  { view: { branch: "main", fetched: false }, session: { client: "claude_code", id: SID } })));
+
+test("cleanup: the skill first, read-only, the budget, git through its tool, the view, the fallback", () => {
+  const p = buildPrompt(CASES.cleanup);
+  assert.ok(p.startsWith("Clean up project `prj_golden_1` with the Tangence cleanup skill. Read code, never edit it. "));
+  assert.ok(p.includes(LINES.nobody));
+  assert.ok(p.includes(deepCheckLine(CASES.cleanup.limits)));
+  assert.ok(p.includes("Deep checks: at most 20 this run"));
+  assert.ok(p.includes(LINES.cleanupGit));
+  assert.match(LINES.cleanupGit, /^You have no shell\. For git, call the `git` tool of the `tangence-git` server/);
+  assert.match(p, /Without the Tangence cleanup skill, use the Tangence MCP tools: `cleanup_board` with project_id `prj_golden_1` to read the board, then one `cleanup_tasks` call with run_id `run_golden_1`, the board's `as_of` and all your actions, each with its evidence\./);
+  assert.match(p, /A refused action carries a hint: follow it; don't retry the same action\./);
+  assert.ok(p.includes(LINES.data));
+  assert.ok(p.includes(LINES.subagentsOff));
+  // The order: what to do, the budget, how to read git, then the fallback.
+  const at = (x) => p.indexOf(x);
+  assert.ok(at("Clean up project") < at("Deep checks") && at("Deep checks") < at(LINES.cleanupGit)
+    && at(LINES.cleanupGit) < at("Without the Tangence cleanup skill"));
+  // Never a work or triage instruction, never plan mode, never the owner's checkout.
+  for (const word of ["start_batch", "complete_tasks", "triage_tasks", "Plan mode", LINES.ownCheckout, "git status"]) {
+    assert.ok(!p.includes(word), word);
+  }
+  for (const word of ["please", "Please", "must always", "MUST"]) assert.ok(!p.includes(word), word);
+});
+
+test("cleanup without limits or a run id: no budget line, the fallback without run_id; plan mode ignored", () => {
+  const p = buildPrompt(CASES["cleanup-no-limits"]);
+  assert.ok(!p.includes("Deep checks"));
+  assert.match(p, /then one `cleanup_tasks` call with the board's `as_of`/);
+  assert.ok(!p.includes("run_id"));
+  assert.ok(!p.includes("Plan mode"));
+  assert.ok(p.includes(LINES.subagentsOn));
+  for (const limits of [null, {}, { max_deep_checks: -1 }, { max_deep_checks: "5" }, { max_deep_checks: 2.5 }, []]) {
+    assert.ok(!buildPrompt({ ...CASES.cleanup, limits }).includes("Deep checks"), JSON.stringify(limits));
+  }
+  assert.ok(!buildPrompt({ ...CASES.cleanup, run_id: "bad id`" }).includes("run_id"), "a malformed run id is left out");
+});
+
+test("deepCheckLine: at most N, none at 0, nothing when malformed", () => {
+  assert.equal(deepCheckLine({ max_deep_checks: 3 }), "Deep checks: at most 3 this run (a task checked against the code "
+    + "or the git history counts once). Past that, decide from the board alone, and leave a task you can't settle that way.");
+  assert.equal(deepCheckLine({ max_deep_checks: 0 }),
+    "Deep checks: none this run. Decide from the board alone; leave a task you can't settle that way.");
+  for (const bad of [undefined, null, {}, { max_deep_checks: null }, { max_deep_checks: 10_001 }]) {
+    assert.equal(deepCheckLine(bad), "", JSON.stringify(bad));
+  }
+});
+
+test("cleanup view line: the git tool, never a shell; triage's line unchanged", () => {
+  const view = { branch: "main", fetched: true };
+  const p = buildPrompt(CASES.cleanup, { view });
+  const line = viewLine(view, { gitTool: true });
+  assert.ok(p.includes(line));
+  assert.match(line, /with the `git` tool, `\["branch", "-r"\]` lists the remote ones and `\["show", "origin\/<branch>:<path>"\]` reads a file on one\.$/);
+  assert.ok(!p.includes("with a shell"));
+  assert.ok(p.indexOf(LINES.cleanupGit) < p.indexOf(line) && p.indexOf(line) < p.indexOf("Without the Tangence cleanup skill"));
+  assert.match(viewLine(view), /with a shell, `git branch -r` lists/, "triage keeps its line");
+  assert.equal(buildPrompt(CASES.cleanup, { view: null }).includes("read-only copy"), false);
+});
+
+test("cleanup: the note's answer goes in the evidence of a cleanup_tasks action", () => {
+  const p = buildPrompt({ ...CASES.cleanup, note: "Leave the billing tasks." });
+  assert.ok(p.indexOf(LINES.data) < p.indexOf(LINES.note));
+  assert.equal(p.trim().split("\n").at(-1), LINES.replyCleanup);
+  assert.match(LINES.replyCleanup, /the `evidence` of the `cleanup_tasks` action it concerns/);
+});
+
+test("cleanup is a kind; anything else still isn't", () => {
+  assert.doesNotThrow(() => buildPrompt(CASES.cleanup));
+  for (const kind of ["Cleanup", "clean", "deploy", "", null]) {
+    assert.throws(() => buildPrompt({ ...CASES.cleanup, kind }), { code: "bad_kind" }, String(kind));
+  }
+  assert.throws(() => buildPrompt({ ...CASES.cleanup, project_id: "x y" }), { code: "bad_id" });
 });

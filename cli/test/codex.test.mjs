@@ -6,8 +6,9 @@ import { fileURLToPath } from "node:url";
 import {
   createCodexAdapter, codexArgv, mapCodexLine, parseFeatures, parseMcpJson, resumeThreadId, readLastMessage,
   trustedServers, codexCatalog, codexHome, readModelsCache, probeSandbox, codexNativeBin, sandboxDoctorLines,
-  apparmorProfile, runSandbox,
+  apparmorProfile, runSandbox, runMode as codexRunMode,
 } from "../src/adapters/codex.mjs";
+import { cleanupRefusal, CLEANUP_REFUSALS } from "../src/read-only-git.mjs";
 import { capture } from "../src/adapters/cli-tools.mjs";
 import { createRegistry } from "../src/adapters/index.mjs";
 import { runDoctor } from "../src/doctor.mjs";
@@ -873,3 +874,20 @@ test("codex triage: -C and the agent's cwd are the run's worktree (triage-view);
     assert.equal(rec.argv[rec.argv.indexOf("-s") + 1], "read-only");
     assert.deepEqual(listed, [workdir]);
   });
+
+test("codex refuses a cleanup run before anything starts: its shell can't be held to read-only git (D15)", async (t) => {
+  const tmp = tempDir();
+  t.after(tmp.cleanup);
+  const spawned = [];
+  const a = createCodexAdapter({ env: { PATH: "" }, exec: async (...args) => { spawned.push(args); return { code: 0, stdout: "" }; } });
+  assert.notEqual(a.readOnlyGit, true);
+  assert.equal(cleanupRefusal(a), CLEANUP_REFUSALS.codex);
+  const run = { id: ids.run("c1"), kind: "cleanup", project_id: ids.project(), batch_id: null, task_ids: [],
+    limits: { max_deep_checks: 5, max_turns: 50, wall_minutes: 30 },
+    target: { adapter: "codex", model: "gpt-6.2-sol", reasoning: "medium", plan_mode: false, autonomy: "ask" } };
+  await assert.rejects(a.start(run, { checkout: tmp.dir, prompt: "p", outPath: path.join(tmp.dir, "x.out") }),
+    { code: "agent_error", detail_code: "bad_kind" });
+  assert.equal(spawned.length, 0, "nothing read or run");
+  assert.equal(fs.existsSync(path.join(tmp.dir, "x.out")), false);
+  assert.equal(codexRunMode(run), "triage", "were it ever started: the read-only sandbox");
+});

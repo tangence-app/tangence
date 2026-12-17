@@ -9,6 +9,7 @@ import { probeAdapters } from "./manifest.mjs";
 import { describeState } from "./service.mjs";
 import { terminalSafe } from "./pair.mjs";
 import { lockHolder } from "./lock.mjs";
+import { cleanupRefusal } from "./read-only-git.mjs";
 
 export const MIN_NODE = [22, 4];
 /** How to add the Tangence MCP to each agent (05's adapters may return their own `setup_command` in the probe). */
@@ -203,6 +204,13 @@ export async function runDoctor({
   }
   for (const kind of ADAPTER_KINDS) {
     if (!byKind.has(kind)) line("info", `${kind}: not supported by this version yet.`);
+  }
+  // Cleanup runs need read-only git and nothing else in a shell: say which agents here can't, and why.
+  for (const p of probes) {
+    const adapter = byKind.get(p.kind);
+    if (!adapter || cfg.adapters?.[p.kind] === false || !p.available) continue;
+    const why = cleanupRefusal(adapter);
+    if (why) line("info", why);
   }
 
   // 6. Service

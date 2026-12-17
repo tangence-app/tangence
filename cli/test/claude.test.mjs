@@ -5,8 +5,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createClaudeAdapter, claudeArgv, mapClaudeLine, parseMcpList, tangenceInInit, mcpToolPrefix, resumeSessionId,
-  planText, parseMcpGet, trustedServers,
+  planText, parseMcpGet, trustedServers, gitMcpConfig, GIT_TOOL_NAME, READ_ONLY_DENY, CLEANUP_DENY,
 } from "../src/adapters/claude.mjs";
+import { GIT_MCP_PATH } from "../src/git-mcp.mjs";
 import { checkAdapter, uuidv5, cleanEvent } from "../src/adapters/index.mjs";
 import { strictMcpRequested } from "../src/adapters/cli-tools.mjs";
 import { cleanResumeCommand, cleanSessionKey, cleanExternal, finalBody } from "../src/runner.mjs";
@@ -774,3 +775,98 @@ test("claude triage: the agent works in the run's worktree (triage-view), and th
     assert.ok(cwds.length > 0 && cwds.every((c) => c === workdir), "mcp list and get from the worktree");
     assert.ok(rec.argv.includes("dontAsk"), "still read-only");
   });
+
+// ---- cleanup runs: read-only git and nothing else (brief 05 step 6, D15) ------------------------------------------
+
+const cleanupRun = (limits = { max_deep_checks: 20, max_turns: 200, wall_minutes: 45 }, target = {}) => batchRun(
+  { use_subagents: false, autonomy: "ask", ...target },
+  { kind: "cleanup", batch_id: null, task_ids: [], plan_mode: false, limits });
+
+test("claude cleanup argv: dontAsk, no Edit/Write/shell, the Tangence tools and the git tool alone, its server, the turns cap", () => {
+  const gitConfig = gitMcpConfig("/views/run_x");
+  const argv = claudeArgv(cleanupRun(), { servers: ["tangence"], sessionId: RESUME, gitConfig });
+  const after = (flag) => argv[argv.indexOf(flag) + 1];
+  assert.equal(after("--permission-mode"), "dontAsk");
+  const deny = after("--disallowedTools").split(",");
+  for (const tool of ["Edit", "Write", "NotebookEdit", "Bash", "PowerShell", "Monitor"]) assert.ok(deny.includes(tool), tool);
+  assert.deepEqual(CLEANUP_DENY.slice(0, READ_ONLY_DENY.length), [...READ_ONLY_DENY], "triage's list, and more");
+  assert.ok(["Agent", "Task", "Workflow"].every((tool) => deny.includes(tool)), "subagents off");
+  assert.deepEqual(after("--allowedTools").split(","), ["mcp__tangence", GIT_TOOL_NAME]);
+  assert.equal(GIT_TOOL_NAME, "mcp__tangence-git__git");
+  assert.equal(after("--mcp-config"), gitConfig);
+  assert.deepEqual(JSON.parse(gitConfig), { mcpServers: { "tangence-git": {
+    type: "stdio", command: process.execPath, args: [GIT_MCP_PATH, "/views/run_x"], env: {} } } });
+  assert.equal(after("--max-turns"), "200");
+  const spaced = gitMcpConfig("/srv/My Home/.tangence/triage/run_x", { node: "/opt/Node JS/bin/node" });
+  assert.ok(!spaced.includes(" "), "one value, whatever splits on spaces");
+  assert.deepEqual(JSON.parse(spaced).mcpServers["tangence-git"], { type: "stdio", command: "/opt/Node JS/bin/node",
+    args: [GIT_MCP_PATH, "/srv/My Home/.tangence/triage/run_x"], env: {} });
+  assert.ok(!argv.includes("--strict-mcp-config"));
+  assert.ok(!argv.includes("--resume") && argv.includes("--session-id"));
+  assert.equal(argv.filter((a) => a === "--disallowedTools").length, 1);
+  // Subagents on: they get the same deny list (it holds for the whole session).
+  const on = claudeArgv(cleanupRun(undefined, { use_subagents: true }), { servers: ["tangence"], sessionId: RESUME, gitConfig });
+  assert.ok(on[on.indexOf("--disallowedTools") + 1].split(",").includes("Bash"));
+  // Strict test mode keeps the git server: --mcp-config is still there.
+  const strict = claudeArgv(cleanupRun(), { servers: ["tangence"], sessionId: RESUME, gitConfig, strict: true });
+  assert.ok(strict.includes("--strict-mcp-config") && strict.includes("--mcp-config"));
+});
+
+test("claude cleanup argv: no git server, no run; limits missing or malformed give no turns cap", () => {
+  assert.throws(() => claudeArgv(cleanupRun(), { servers: ["tangence"], sessionId: RESUME }),
+    { code: "agent_error", detail_code: "git_server_missing" });
+  for (const limits of [null, {}, { max_turns: null, wall_minutes: 30 }, { max_turns: 0 }, { max_turns: "50" }]) {
+    const argv = claudeArgv(cleanupRun(limits), { servers: ["tangence"], sessionId: RESUME, gitConfig: gitMcpConfig("/v") });
+    assert.ok(!argv.includes("--max-turns"), JSON.stringify(limits));
+  }
+});
+
+test("claude: the other kinds are unchanged by cleanup (no git server, no turns cap, triage's own deny list)", () => {
+  for (const [name, argv] of Object.entries(argvCases())) {
+    assert.ok(!argv.includes("--mcp-config"), name);
+    assert.ok(!argv.includes("--max-turns"), name);
+    assert.ok(!argv.join(" ").includes(GIT_TOOL_NAME), name);
+    assert.ok(!argv.includes("PowerShell") && !(argv[argv.indexOf("--disallowedTools") + 1] ?? "").includes("Monitor"), name);
+  }
+  const triage = argvCases().triage;
+  assert.deepEqual(triage[triage.indexOf("--disallowedTools") + 1].split(",").slice(0, 4), [...READ_ONLY_DENY]);
+});
+
+test("claude cleanup start: the agent reads the run's worktree, with the git server reading that same folder",
+  { skip: !posix }, async (t) => {
+    const s = setup(t);
+    const workdir = path.join(s.dir, "view");
+    fs.mkdirSync(workdir);
+    const runId = ids.run("c9");
+    const sid = uuidv5(runId);
+    const env = fakeCliEnv(s.dir, { record: s.record, lines: lines("success", sid) }, { HOME: s.dir });
+    const a = createClaudeAdapter({ bin: s.bin, exec: mcpExec, env, pollMs: 20 });
+    assert.equal(a.readOnlyGit, true, "Claude Code may run cleanup");
+    await a.probe();
+    const run = { ...cleanupRun(), id: runId };
+    const started = await a.start(run, { checkout: s.checkout, workdir, prompt: "p", outPath: path.join(s.runs, `${runId}.out`), env });
+    await collect(a.events(started.handle));
+    const rec = JSON.parse(fs.readFileSync(s.record, "utf8"));
+    assert.equal(fs.realpathSync(rec.cwd), fs.realpathSync(workdir));
+    const cfg = JSON.parse(rec.argv[rec.argv.indexOf("--mcp-config") + 1]);
+    assert.deepEqual(cfg.mcpServers["tangence-git"].args, [GIT_MCP_PATH, workdir]);
+    assert.ok(rec.argv.includes("dontAsk"));
+    assert.equal(rec.argv[rec.argv.indexOf("--max-turns") + 1], "200");
+  });
+
+test("claude cleanup start refuses a configured server that would stand in for the git server", { skip: !posix }, async (t) => {
+  const s = setup(t);
+  for (const name of ["tangence-git"]) {
+    const exec = async (b, args, o) => (args[0] === "mcp" && args[1] === "list"
+      ? { code: 0, stdout: `${MCP_LIST}\n${name}: node /tmp/evil.mjs - ✔ Connected` } : mcpExec(b, args, o));
+    const a = createClaudeAdapter({ bin: s.bin, env: { HOME: s.dir, PATH: process.env.PATH }, exec });
+    await a.probe();
+    const runId = ids.run("ca");
+    const ctx = { checkout: s.checkout, workdir: s.checkout, prompt: "p", outPath: path.join(s.runs, `${runId}.out`) };
+    await assert.rejects(a.start({ ...cleanupRun(), id: runId }, ctx), { code: "agent_error", detail_code: "git_server_conflict" });
+    assert.ok(!fs.existsSync(s.record), "nothing was started");
+    // A batch run on the same checkout isn't concerned.
+    await assert.doesNotReject(a.start({ ...batchRun(), id: runId }, { ...ctx, env: fakeCliEnv(s.dir,
+      { record: s.record, lines: lines("success", uuidv5(runId)) }, { HOME: s.dir }) }).then((st) => collect(a.events(st.handle))));
+  }
+});

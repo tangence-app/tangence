@@ -1,8 +1,8 @@
 # tangence
 
 The Tangence connector. It pairs this computer with your Tangence account, lists the checkouts you allow, and
-starts your coding agent on them when you send a batch or a triage from the app or your phone: a T3 Code thread, or
-a headless Claude Code or Codex session.
+starts your coding agent on them when you send a batch, a triage or a cleanup from the app or your phone: a T3 Code
+thread, or a headless Claude Code or Codex session.
 
 Needs Node.js 22.4 or later. No dependencies.
 
@@ -76,6 +76,14 @@ pass its own server off as Tangence.
   checkout's `origin` (if that fails, the run goes on with what it last fetched) and gives the agent a temporary,
   detached copy of `origin/<default branch>`, removed when the run ends. Your checkout's branch, files and stashes
   are never touched. With no default branch known, the triage reads the checkout as it is.
+- **A cleanup run reads the same copy, with git and nothing else.** It runs on Claude Code only: Codex and T3 Code
+  can't hold a session to read-only git, so a cleanup sent to them fails at once (`bad_kind`). The agent can't edit
+  files or run a shell. It reads history through one `git` tool the connector serves for the run: `log`, `show`,
+  `diff`, `grep`, `branch -r`, `cherry`, `patch-id`, `range-diff`, `merge-base`, `rev-parse`, `rev-list`,
+  `ls-tree` and `cat-file`, with their reading options and paths inside the repo. No pager, external diff, text
+  conversion, filter or network, and none of your global git settings or `GIT_*` variables. Your repo's own
+  `.git/config` and `.git/info/attributes` still apply, and so do its `.gitattributes` with git older than 2.46. The
+  run stops after the turns and minutes Tangence gives it, and a run past its minutes fails `timed_out`.
 - `tangence config set max-runs <n>` limits how many agents run at once (default 2); `label` renames the machine. A
   T3 Code run waiting on you (a plan to approve, a question) doesn't count: the machine takes other work meanwhile.
   When you answer it in T3 Code, it counts again, even if that puts the machine over `max-runs` for a while.
@@ -141,7 +149,7 @@ Everything lives in `~/.tangence/` (folder mode 0700, files 0600; `TANGENCE_HOME
 | `connector.json` | the label, `max_runs`, `max_autonomy`, the adapters you turned on, and your checkouts (slot id to path) |
 | `t3-session.json` | the T3 Code session token, when you use T3 Code |
 | `runs/<run_id>.json`, `.out`, `.last` | each run's record, the agent's output and Codex's last message, deleted after 7 days |
-| `triage/<run_id>/` | a triage run's copy of the default branch (a git worktree of your checkout), while it runs |
+| `triage/<run_id>/` | a triage or cleanup run's copy of the default branch (a git worktree of your checkout), while it runs |
 | `logs/connector.log` | the service's log on macOS (on Linux it goes to the journal: `tangence service logs`) |
 | `connector.lock` | the running connector's process id, while `tangence connect` runs (one connector per machine) |
 

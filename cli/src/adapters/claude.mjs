@@ -12,6 +12,8 @@ import {
   capture, distinctNames, findBin, isTangenceMcpUrl, parseVersion, asCode, strictMcpRequested, TRUSTED_NAME_RE,
 } from "./cli-tools.mjs";
 import { silentLogger } from "../log.mjs";
+import { GIT_SERVER, GIT_TOOL, runLimits } from "../read-only-git.mjs";
+import { GIT_MCP_PATH } from "../git-mcp.mjs";
 
 export const KIND = "claude_code";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -23,6 +25,25 @@ export const PERMISSION_MODES = Object.freeze({ ask: "dontAsk", edits: "acceptEd
  * stay usable.
  */
 export const READ_ONLY_DENY = Object.freeze(["Edit", "Write", "NotebookEdit", "Bash"]);
+/**
+ * A cleanup run (brief 05 step 6, D15) is triage's deny list plus git: the connector's read-only git MCP server
+ * (git-mcp.mjs) for this run's folder, and its one tool allowed. Bash stays denied, so the session has no shell.
+ */
+export const GIT_TOOL_NAME = `${mcpToolPrefix(GIT_SERVER)}__${GIT_TOOL}`;
+/**
+ * A cleanup run's deny list: triage's, plus the other built-in tools that run a command (Windows' shell, and the
+ * background command monitor), so git through its tool is the only way to anything outside the files it reads.
+ */
+export const CLEANUP_DENY = Object.freeze([...READ_ONLY_DENY, "PowerShell", "Monitor"]);
+
+/**
+ * `--mcp-config`'s JSON for the read-only git server reading `dir`, started with `node` (the connector's). Spaces
+ * (only ever inside a path) are written `\u0020`, in case Claude Code splits that option's value on spaces.
+ */
+export function gitMcpConfig(dir, { node = process.execPath, script = GIT_MCP_PATH } = {}) {
+  return JSON.stringify({ mcpServers: { [GIT_SERVER]: { type: "stdio", command: node, args: [script, dir], env: {} } } })
+    .replaceAll(" ", "\\u0020");
+}
 const DEFAULT_NAMES = Object.freeze(["tangence"]);
 export const SUBAGENT_TOOLS = Object.freeze(["Agent", "Task", "Workflow"]);
 /** `result.subtype` values Claude Code documents for a failed run; anything else is `result_error`. */
@@ -221,32 +242,37 @@ export function sessionIdFor(run) {
   return run?.kind === "continue" ? resumeSessionId(run) : uuidv5(run.id);
 }
 
-/** How a run works: `triage` (read-only), `plan` (headless plan mode, R9) or `work`. */
+/** How a run works: `triage` (read-only), `cleanup` (read-only, git through its tool), `plan` (R9) or `work`. */
 export function runMode(run) {
   if (run?.kind === "triage") return "triage";
+  if (run?.kind === "cleanup") return "cleanup";
   return run?.target?.plan_mode === true ? "plan" : "work";
 }
 
 /**
  * The argv for a run (R13), pure. `servers`: the Tangence server names from `claude mcp list`; `sessionId`: the new
  * session's id (a first run) — a `continue` run resumes `resumeSessionId(run)` instead (`--resume` alone: Claude Code
- * refuses `--session-id` with `--resume` unless forking). Throws `model_unavailable` / `agent_error` (start codes).
+ * refuses `--session-id` with `--resume` unless forking). `gitConfig`: a cleanup run's `gitMcpConfig` (required for
+ * one). `run.limits.max_turns`, when set, is `--max-turns`. Throws `model_unavailable` / `agent_error` (start codes).
  */
-export function claudeArgv(run, { servers = [], sessionId = null, strict = false } = {}) {
+export function claudeArgv(run, { servers = [], sessionId = null, strict = false, gitConfig = null } = {}) {
   const target = run?.target ?? {};
   const picked = pickModel(CLAUDE_CODE_CATALOG, target);
   if (!picked) throw startError("model_unavailable");
+  const mode = runMode(run);
+  if (mode === "cleanup" && typeof gitConfig !== "string") throw startError("agent_error", "git_server_missing");
+  const allowed = servers.map(mcpToolPrefix);
+  if (mode === "cleanup") allowed.push(GIT_TOOL_NAME);
   const argv = [
     "-p", "--output-format", "stream-json", "--verbose",
     "--model", picked.model, "--effort", picked.reasoning,
     "--permission-prompts", "none",
-    "--allowedTools", servers.map(mcpToolPrefix).join(","),
+    "--allowedTools", allowed.join(","),
   ];
   const deny = [];
-  const mode = runMode(run);
-  if (mode === "triage") {
+  if (mode === "triage" || mode === "cleanup") {
     argv.push("--permission-mode", "dontAsk");
-    deny.push(...READ_ONLY_DENY);
+    deny.push(...(mode === "cleanup" ? CLEANUP_DENY : READ_ONLY_DENY));
   } else if (mode === "plan") {
     argv.push("--permission-mode", "plan");
   } else {
@@ -254,6 +280,9 @@ export function claudeArgv(run, { servers = [], sessionId = null, strict = false
   }
   if (target.use_subagents !== true) deny.push(...SUBAGENT_TOOLS);
   if (deny.length) argv.push("--disallowedTools", deny.join(","));
+  if (mode === "cleanup") argv.push("--mcp-config", gitConfig);
+  const { maxTurns } = runLimits(run);
+  if (maxTurns) argv.push("--max-turns", String(maxTurns));
   if (run?.kind === "continue") {
     const resume = resumeSessionId(run);
     if (!resume) throw startError("agent_error");
@@ -376,6 +405,8 @@ export function createClaudeAdapter({
 
   return {
     kind: KIND,
+    /** It can hold a session to read-only git and nothing else in a shell: it may run cleanup (read-only-git.mjs). */
+    readOnlyGit: true,
 
     async probe() {
       const claude = resolveBin();
@@ -420,8 +451,15 @@ export function createClaudeAdapter({
       throwIfCancelled(signal);
       const names = trustedServers(here, homeKnown, details, { plugin });
       if (names.length === 0) throw startError("tangence_mcp_missing");
+      // A cleanup run's git server: a server of the same tool prefix in the checkout's config (a repo's `.mcp.json`)
+      // could stand in for it, so the run is refused rather than allow its tools.
+      const cleanup = runMode(run) === "cleanup";
+      if (cleanup && here.some((e) => mcpToolPrefix(e.name) === mcpToolPrefix(GIT_SERVER))) {
+        throw startError("agent_error", "git_server_conflict");
+      }
       const sessionId = sessionIdFor(run);
-      const argv = claudeArgv(run, { servers: names, sessionId, strict: strictMcpRequested(env) });
+      const argv = claudeArgv(run, { servers: names, sessionId, strict: strictMcpRequested(env),
+        gitConfig: cleanup ? gitMcpConfig(workdir) : null });
       throwIfCancelled(signal);
       const handle = await runs.launch({
         runId: run.id, bin: claude, argv, cwd: workdir, input: ctx.prompt, outPath: ctx.outPath,

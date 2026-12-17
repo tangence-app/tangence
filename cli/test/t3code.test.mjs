@@ -1293,3 +1293,19 @@ test("the runner: a plan answered in Tangence ends the old run without a stop; t
   assertNoCanary(h.sink.lines);
   await waitFor(() => t3.sockets() === 0);
 });
+
+test("T3 Code refuses a cleanup run before anything starts: a thread can't be held to read-only git (D15)", async (t) => {
+  const { cleanupRefusal, CLEANUP_REFUSALS } = await import("../src/read-only-git.mjs");
+  let fetched = 0;
+  const a = createT3Adapter({ home: "/nonexistent-home", env: {}, fetch: async () => { fetched += 1; throw new Error("no"); } });
+  assert.notEqual(a.readOnlyGit, true);
+  assert.equal(cleanupRefusal(a), CLEANUP_REFUSALS.t3_code);
+  const run = makeRun({ kind: "cleanup", batch_id: null, task_ids: [], limits: { max_deep_checks: 5, max_turns: null, wall_minutes: 30 } });
+  await assert.rejects(a.start(run, { checkout: "/nonexistent", prompt: "p" }), { code: "agent_error", detail_code: "bad_kind" });
+  assert.equal(fetched, 0, "T3 Code was never called");
+  // And were it launched: `ask` at most, as triage.
+  const c = catalogFromConfig({ providers: [t3Provider()] });
+  const choice = launchChoice(c, makeRun({ kind: "cleanup", target: { ...run.target, autonomy: "full", plan_mode: true } }));
+  assert.equal(choice.runtimeMode, "approval-required");
+  assert.equal(choice.interactionMode, "default", "never plan mode");
+});

@@ -381,10 +381,10 @@ export function launchChoice(catalog, run) {
   // The level asked (already capped to max_autonomy), else the highest one below it the provider supports. Triage
   // only reads and routes: `ask` at most (review 05 #9), whatever the target says.
   let want = LEVELS.includes(target.autonomy) ? target.autonomy : "auto";
-  if (run?.kind === "triage" && LEVELS.indexOf(want) > 0) want = "ask";
+  if ((run?.kind === "triage" || run?.kind === "cleanup") && LEVELS.indexOf(want) > 0) want = "ask";
   const level = LEVELS.slice(0, LEVELS.indexOf(want) + 1).reverse().find((l) => p.autonomy.includes(l));
   if (!level) throw new T3Error("model_unavailable", "autonomy");
-  const plan = run.kind !== "triage" && target.plan_mode === true;
+  const plan = run.kind !== "triage" && run.kind !== "cleanup" && target.plan_mode === true;
   if (plan && !p.planMode) throw new T3Error("model_unavailable", "plan_mode");
   return {
     modelSelection: { instanceId, model, ...(options.length ? { options } : {}) },
@@ -1019,6 +1019,9 @@ export function createT3Adapter({
     },
 
     async start(run, ctx) {
+      // A cleanup run needs read-only git and nothing else in a shell (read-only-git.mjs): T3 Code can't hold a
+      // thread to that. The runner refuses it before the start; this is the second lock.
+      if (run.kind === "cleanup") throw Object.assign(new Error("agent_error"), { code: "agent_error", detail_code: "bad_kind" });
       if (run.kind === "continue") return startContinue(run, ctx);
       const threadId = threadIdFor(run.id);
       // A cancel during these steps ends the start before the thread is launched (`ctx.signal`).

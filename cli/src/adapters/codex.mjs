@@ -172,7 +172,7 @@ export function resumeThreadId(run) {
 }
 
 export function runMode(run) {
-  if (run?.kind === "triage") return "triage";
+  if (run?.kind === "triage" || run?.kind === "cleanup") return "triage";
   return run?.target?.plan_mode === true ? "plan" : "work";
 }
 
@@ -464,6 +464,9 @@ export function createCodexAdapter({
     },
 
     async start(run, ctx) {
+      // A cleanup run needs read-only git and nothing else in a shell (read-only-git.mjs): Codex's read-only sandbox
+      // still runs any command. The runner refuses it before the start; this is the second lock.
+      if (run.kind === "cleanup") throw startError("agent_error", "bad_kind");
       const codex = resolveBin();
       if (!codex) throw startError("adapter_unavailable");
       // A cancel during these reads ends the start before the spawn (`ctx.signal`).

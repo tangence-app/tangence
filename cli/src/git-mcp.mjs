@@ -1,0 +1,115 @@
+#!/usr/bin/env node
+// The read-only git MCP server of a cleanup run (read-only-git.mjs): the agent's CLI starts it over stdio for the run
+// (`node git-mcp.mjs <view>`), and its one tool, `git`, runs read-only git in that folder. JSON-RPC 2.0, one message
+// per line; no dependency. Nothing is logged: arguments and output stay between the agent and git.
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+import { GIT_SERVER, GIT_TOOL, ARGS_MAX, ARG_MAX_CHARS, runReadOnlyGit } from "./read-only-git.mjs";
+
+export const GIT_MCP_PATH = fileURLToPath(import.meta.url);
+const PROTOCOL_DEFAULT = "2025-06-18";
+
+export const TOOL = Object.freeze({
+  name: GIT_TOOL,
+  title: "Read-only git",
+  description: "Runs one read-only git command in the run's copy of the repo, as an argument list without `git`: "
+    + "[\"log\", \"--oneline\", \"-20\", \"origin/main\"]. Subcommands: log, show, diff, grep, branch -r, cherry, "
+    + "patch-id, range-diff, merge-base, rev-parse, rev-list, ls-tree, cat-file. Long options as --name=value. "
+    + "patch-id reads `input`, a log, show or diff call.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      args: { type: "array", items: { type: "string", maxLength: ARG_MAX_CHARS }, minItems: 1, maxItems: ARGS_MAX,
+        description: "The subcommand, then its arguments." },
+      input: { type: "array", items: { type: "string", maxLength: ARG_MAX_CHARS }, minItems: 1, maxItems: ARGS_MAX,
+        description: "patch-id only: the log, show or diff call whose output it reads." },
+    },
+    required: ["args"],
+    additionalProperties: false,
+  },
+  annotations: { readOnlyHint: true, openWorldHint: false },
+});
+
+/**
+ * The server's message handler for folder `dir`: `handle(message)` → the response, or null for a notification.
+ * `run`: runReadOnlyGit (tests pass their own).
+ */
+export function createGitMcp({ dir, env = process.env, run = runReadOnlyGit, version = "0" }) {
+  const reply = (id, result) => ({ jsonrpc: "2.0", id, result });
+  const error = (id, code, message) => ({ jsonrpc: "2.0", id, error: { code, message } });
+  return {
+    async handle(msg) {
+      if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+        return msg && typeof msg === "object" && "id" in msg ? error(msg.id ?? null, -32600, "Invalid request") : null;
+      }
+      const notification = !("id" in msg);
+      const { id, method, params } = msg;
+      switch (method) {
+        case "initialize":
+          return reply(id, {
+            protocolVersion: typeof params?.protocolVersion === "string" ? params.protocolVersion : PROTOCOL_DEFAULT,
+            capabilities: { tools: {} },
+            serverInfo: { name: GIT_SERVER, version },
+          });
+        case "ping":
+          return notification ? null : reply(id, {});
+        case "tools/list":
+          return reply(id, { tools: [TOOL] });
+        case "tools/call": {
+          if (params?.name !== GIT_TOOL) return error(id, -32602, "Unknown tool");
+          const a = params.arguments;
+          const extra = a && typeof a === "object" ? Object.keys(a).filter((k) => k !== "args" && k !== "input") : [];
+          if (!a || typeof a !== "object" || extra.length) {
+            return reply(id, { content: [{ type: "text", text: "Refused: arguments are {args, input?}." }], isError: true });
+          }
+          let out;
+          try {
+            out = await run({ args: a.args, input: a.input ?? null }, { dir, env });
+          } catch {
+            out = { isError: true, text: "git failed to run." };
+          }
+          return reply(id, { content: [{ type: "text", text: out.text }], isError: out.isError === true });
+        }
+        default:
+          return notification ? null : error(id, -32601, "Method not found");
+      }
+    },
+  };
+}
+
+/** Serves `server` on `input`/`output`, one JSON message per line, answers in order. Resolves when input ends. */
+export function serve(server, { input = process.stdin, output = process.stdout } = {}) {
+  const rl = readline.createInterface({ input, crlfDelay: Infinity });
+  let chain = Promise.resolve();
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    chain = chain.then(async () => {
+      let msg;
+      try { msg = JSON.parse(line); } catch {
+        output.write(`${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`);
+        return;
+      }
+      const res = await server.handle(msg);
+      if (res) output.write(`${JSON.stringify(res)}\n`);
+    });
+  });
+  return new Promise((resolve) => rl.on("close", () => { chain.then(resolve); }));
+}
+
+function main() {
+  const dir = process.argv[2];
+  if (typeof dir !== "string" || !path.isAbsolute(dir) || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+    process.stderr.write("tangence-git: the folder to read is missing\n");
+    process.exit(2);
+  }
+  let version = "0";
+  try {
+    version = JSON.parse(fs.readFileSync(path.join(path.dirname(GIT_MCP_PATH), "..", "package.json"), "utf8")).version;
+  } catch { /* "0" */ }
+  serve(createGitMcp({ dir, version })).then(() => process.exit(0));
+}
+
+const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+if (process.argv[1] && real(process.argv[1]) === real(GIT_MCP_PATH)) main();
