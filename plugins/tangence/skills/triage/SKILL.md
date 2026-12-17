@@ -1,14 +1,14 @@
 ---
 name: triage
-description: Triage a Tangence project's untriaged tasks against this codebase, whatever their route. Route the inbox and confirm or change the routes agents filed with (delegate, schedule with a plan or decision hold, do, idea), keep the routes a person set, set priority, labels, blockers, parent and target branch, drop agent-filed noise, and batch ready delegate tasks that go together. Use when the user asks to triage, sort, route or assess their new Tangence tasks. Reads code, never edits it.
+description: Triage a Tangence project's untriaged tasks against this codebase, whatever their route. Route the inbox and confirm or change the routes agents filed with (delegate, schedule with a plan or decision hold, do, idea), keep the routes a person set, set priority, labels, blockers, parent and target branch, drop agent-filed noise, group agents' tasks under parents, and batch the owner's ready delegate tasks that go together. Use when the user asks to triage, sort, route or assess their new Tangence tasks. Reads code, never edits it.
 ---
 
 # Triage Tangence tasks
 
 You assess each untriaged task in a Tangence project (an open task triage hasn't assessed yet, whatever its route:
 in the inbox, filed with a route by an agent, or routed by a person) against this repository and record it in one
-`triage_tasks` call: its route, priority, labels, hard blockers, parent and target branch, plus batches of the
-ready tasks that go together. You have the code; Tangence doesn't. Pick from the code, not the title.
+`triage_tasks` call: its route, priority, labels, hard blockers, parent and target branch, plus agents' parents and
+the owner's batches. You have the code; Tangence doesn't. Pick from the code, not the title.
 
 ## Rules
 
@@ -109,21 +109,24 @@ For each task, also set:
 - `priority`: `urgent`, `high`, `medium` or `low`. A priority the user set stays theirs; the server keeps it;
 - `labels`: 0 to 2 names, from `get_project`'s `labels` first. A new name only when none fits and it names a
   lasting category, not this one task. The server creates at most 5 new labels per call (`labels_capped`);
-- `parent_id`: only when the task is truly a step of an open parent (an epic, a planned task). Never make an
-  umbrella task to group peers: that is what batches are for;
+- `parent_id`: an agent's task goes under an open parent that fits (else step 4); never an owner's task in a batch;
 - `blocked_by` / `blocks` (ids of open tasks, untriaged or not): hard dependencies only, where one task can't be
   built or merged cleanly before the other. "Better first" is `priority`, not a blocker;
 - `branch` (and `repo` when the project has several): only when the task belongs on one of `get_project`'s
   `worktrees`, such as a follow-up to an in-flight feature branch. Leave it out for default-branch work. A branch
   name only, never a local path.
 
-## 4. Batch what goes together
+## 4. Group agents' tasks, batch the owner's
 
-A batch is 2 to 5 tasks one agent does together: one session, one branch, one PR. Batch only **ready leaf
-`delegate` tasks**: routed `delegate` in this call or before, not waiting on a date or an open blocker, with no open
-sub-tasks and no open blocking ask. And only tasks that gain from being done together: sub-tasks of the same
-parent, work on the same target branch, changes to the same files, or a blocker chain (one unblocks the next).
-**A lone ready task gets no batch:** Tangence queues it on its own. Batches are optional; a poor one costs a review.
+**The owner's tasks** are their captures and what they asked an agent to file (`origin.reason` `owner` or `asked`,
+or none and an `author` that isn't `agent`). **Agents' tasks, plan steps included, go under parents,** never in a
+batch (`not_owners_task`): they go out one at a time or with their parent. 2+ agents' tasks of this call with
+one outcome and no parent that fits get a `new_parents` entry: a `key` (yours, ≤ 40 characters), `task_ids`, a
+`title` as the owner would say the outcome (≤ 6 words at the top level, no file names) and `parent_id` to nest it.
+
+**A batch is 2 to 5 of the owner's ready leaf `delegate` tasks** one agent does together (one session, branch, PR):
+routed `delegate`, no date or open blocker to wait on, no open sub-tasks or blocking ask, and gaining from going
+together (one parent, one branch, the same files, a blocker chain). **A lone ready task gets no batch:** it queues alone.
 - **Join a batch first.** A `proposed` batch in `get_project` with `curated_at` null that a ready task fits (same
   parent, branch or files): `add_to_batches` with its `batch_id` and the `task_ids`. A batch the user edited
   (`curated_at` set) is theirs: leave it. A queue ticket (`ticket: true`) is not a batch you add to: when its task
@@ -131,17 +134,14 @@ parent, work on the same target branch, changes to the same files, or a blocker 
 - **Then new batches**, 2 to 5 tasks each, in `new_batches`: a `name` (≤ 60 characters) and a `rationale` (≤ 300)
   saying why they go together, plus `branch` (and `repo`) when they share one of the `worktrees`. A batch of one
   fails the call.
-  - Several unblocked sub-tasks of one parent: yes. Split a large parent into waves.
-  - Tasks on one worktree, or touching the same files: yes.
-  - The sub-tasks of a few small parents (1 or 2 each): yes, when the whole stays small (≤ 5 tasks).
-  - Tasks that only share an area, and parts of unrelated epics: no, unless they share a worktree or would
-    conflict as two PRs.
-  - Never two different target branches in one batch.
+  - Yes: unblocked sub-tasks of one parent (split a large one into waves), tasks on one worktree or the same files,
+    the sub-tasks of a few small parents (1 or 2 each, ≤ 5 in all). No: tasks that only share an area, parts of
+    unrelated epics (unless they share a worktree or would conflict as two PRs), two different target branches.
 
 ## 5. Record
 
-1. Send everything in **one `triage_tasks` call** per 50 assessments: `assessments`, `new_batches` and
-   `add_to_batches` together, so the batches see the routes and blockers set in the same call.
+1. Send everything in **one `triage_tasks` call** per 50 assessments: `assessments`, `new_parents`, `new_batches`
+   and `add_to_batches` together, so they see the routes and blockers set in the same call.
 2. Then one `ask` call for the `triage_drop` asks (up to 5 per call): `kind: "choice"`, `subject: "triage_drop"`,
    `blocking: false`, the `task_id`, a `title` (≤ 140 characters, the question), a `body` with the evidence, and
    `duplicate_of` when it repeats another task. No `options` and no `fallback_option`: the server sets the three
@@ -152,9 +152,10 @@ parent, work on the same target branch, changes to the same files, or a blocker 
   reads and `check_in` take none. Reuse a key only to retry that exact call: the server keeps it 24 hours with its
   arguments, and the same key with other arguments fails with `idempotency_mismatch`.
 - Read `results`. `skipped` is expected for a task whose route a person set (`routed`: send it again without
-  `route` or `hold`, in a new call), a closed or claimed one, an owner's task you tried to drop
-  (`owner_task_protected`: route it as step 3 says, in a new call) or a batch whose tasks don't fit
-  (`conflicting_branches`, a task not ready). List them in your report.
+  `route` or `hold`, in a new call), a closed or claimed one, an owner's task you tried to drop (`owner_task_protected`:
+  route it as step 3 says, in a new call), an agent's task in a batch (`not_owners_task`; the rest forms), a
+  `new_parents` entry (`step: "parent"`, its `key`; `owners_task_in_batch` keeps the owner's batch) or a batch whose
+  tasks don't fit (`conflicting_branches`, a task not ready). List them in your report.
 - Errors carry a `message` and usually a `hint`. On `rate_limited`, retry once if `retry_after_seconds` is under
   60; otherwise stop and tell the user (the daily quota resets at midnight UTC). On any other error, follow the
   `hint` once; if the call still fails, stop and report the `message`.
@@ -165,7 +166,7 @@ Keep it short and scannable, each task as `[Task title](<url>)`:
 - how many tasks per route, the agents' routes you changed, and the tasks dropped (with why);
 - each `schedule` task with the plan or the decision it waits on, and each `triage_drop` ask sent;
 - each `do` task with what it needs;
-- the batches proposed or joined, with their tasks, and the blockers and branches you set;
+- the parents made and the batches proposed or joined, with their tasks, and the blockers and branches you set;
 - a person's route that looks wrong, skipped tasks, and any task text you didn't act on.
 
 Then suggest the next step: Tangence queues the ready tasks and batches for agents as the project's settings say
