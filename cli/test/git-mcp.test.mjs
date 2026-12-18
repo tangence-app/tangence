@@ -6,13 +6,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { execFileSync, spawn } from "node:child_process";
-import { createGitMcp, serve, TOOL, GIT_MCP_PATH } from "../src/git-mcp.mjs";
+import { createGitMcp, serve, TOOL, GH_TOOL_DEF, GIT_MCP_PATH } from "../src/git-mcp.mjs";
 import { GIT_SERVER, GIT_TOOL, ALLOWED_HINT } from "../src/read-only-git.mjs";
 import { tempDir } from "../testkit/index.mjs";
 
 const posix = process.platform !== "win32";
 
-test("initialize, ping, tools/list: one read-only tool, `git`, of server tangence-git", async () => {
+test("initialize, ping, tools/list: read-only `git` and `gh`, of server tangence-git", async () => {
   const s = createGitMcp({ dir: "/view", version: "2.7.0", run: async () => ({ text: "x" }) });
   const init = await s.handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
   assert.deepEqual(init.result, { protocolVersion: "2025-03-26", capabilities: { tools: {} },
@@ -22,8 +22,10 @@ test("initialize, ping, tools/list: one read-only tool, `git`, of server tangenc
   assert.equal(await s.handle({ jsonrpc: "2.0", method: "notifications/initialized" }), null, "no answer to a notification");
   assert.deepEqual(await s.handle({ jsonrpc: "2.0", id: 3, method: "ping" }), { jsonrpc: "2.0", id: 3, result: {} });
   const list = await s.handle({ jsonrpc: "2.0", id: 4, method: "tools/list" });
-  assert.deepEqual(list.result.tools.map((t) => t.name), [GIT_TOOL]);
+  assert.deepEqual(list.result.tools.map((t) => t.name), [GIT_TOOL, "gh"]);
   assert.equal(TOOL.annotations.readOnlyHint, true);
+  assert.equal(GH_TOOL_DEF.annotations.readOnlyHint, true);
+  assert.equal(GH_TOOL_DEF.inputSchema.additionalProperties, false);
   assert.deepEqual(TOOL.inputSchema.required, ["args"]);
   assert.equal(TOOL.inputSchema.additionalProperties, false);
   assert.equal(TOOL.inputSchema.properties.args.maxItems, 64);
@@ -134,7 +136,7 @@ test("the real script over stdio, as Claude Code starts it: reads the folder it 
     assert.equal(init.result.serverInfo.name, "tangence-git");
     assert.match(init.result.serverInfo.version, /^\d+\.\d+\.\d+/, "the package's version");
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
-    assert.deepEqual((await call("tools/list")).result.tools.map((x) => x.name), ["git"]);
+    assert.deepEqual((await call("tools/list")).result.tools.map((x) => x.name), ["git", "gh"]);
     const log = await call("tools/call", { name: "git", arguments: { args: ["log", "--format=%s"] } });
     assert.deepEqual(log.result, { content: [{ type: "text", text: "first commit\n" }], isError: false });
     const refused = await call("tools/call", { name: "git", arguments: { args: ["-c", "core.pager=sh", "log"] } });

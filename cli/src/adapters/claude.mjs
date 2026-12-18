@@ -14,6 +14,7 @@ import {
 } from "./cli-tools.mjs";
 import { silentLogger } from "../log.mjs";
 import { GIT_SERVER, GIT_TOOL, runLimits } from "../read-only-git.mjs";
+import { GH_TOOL } from "../read-only-gh.mjs";
 import { GIT_MCP_PATH } from "../git-mcp.mjs";
 
 export const KIND = "claude_code";
@@ -37,6 +38,8 @@ export const READ_ONLY_DENY = Object.freeze(["Edit", "Write", "NotebookEdit", "B
 export const CLEANUP_DENY = READ_ONLY_DENY;
 /** The git tool of a cleanup run: the connector's read-only git MCP server (git-mcp.mjs) for the run's folder. */
 export const GIT_TOOL_NAME = `${mcpToolPrefix(GIT_SERVER)}__${GIT_TOOL}`;
+/** The same server's read-only CI tool (read-only-gh.mjs, 2.7.1). */
+export const GH_TOOL_NAME = `${mcpToolPrefix(GIT_SERVER)}__${GH_TOOL}`;
 
 /**
  * `--mcp-config`'s JSON for a read-only run, the only MCP servers it has (`--strict-mcp-config`): each trusted Tangence
@@ -307,7 +310,7 @@ export function claudeArgv(run, { servers = [], sessionId = null, strict = false
     }
   }
   const allowed = servers.map(mcpToolPrefix);
-  if (mode === "cleanup") allowed.push(GIT_TOOL_NAME);
+  if (mode === "cleanup") allowed.push(GIT_TOOL_NAME, GH_TOOL_NAME);
   const argv = [
     "-p", "--output-format", "stream-json", "--verbose",
     "--model", picked.model, "--effort", picked.reasoning,

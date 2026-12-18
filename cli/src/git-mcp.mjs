@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // The read-only git MCP server of a cleanup run (read-only-git.mjs): the agent's CLI starts it over stdio for the run
-// (`node git-mcp.mjs <view>`), and its one tool, `git`, runs read-only git in that folder. JSON-RPC 2.0, one message
+// (`node git-mcp.mjs <view>`). Its tool `git` runs read-only git in that folder, and `gh` (read-only-gh.mjs, 2.7.1)
+// reads that repo's CI. JSON-RPC 2.0, one message
 // per line; no dependency. Nothing is logged: arguments and output stay between the agent and git.
 // Claude Code starts it in the view: at its start it finds git once, on PATH's absolute folders only, and moves to the
 // temp folder, so neither a `git` planted in the repo nor the repo as the current folder plays any part.
@@ -10,6 +11,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { GIT_SERVER, GIT_TOOL, ARGS_MAX, ARG_MAX_CHARS, probeGit, runReadOnlyGit } from "./read-only-git.mjs";
+import { GH_TOOL, resolveGh, runReadOnlyGh } from "./read-only-gh.mjs";
 
 export const GIT_MCP_PATH = fileURLToPath(import.meta.url);
 const PROTOCOL_DEFAULT = "2025-06-18";
@@ -35,12 +37,32 @@ export const TOOL = Object.freeze({
   annotations: { readOnlyHint: true, openWorldHint: false },
 });
 
+export const GH_TOOL_DEF = Object.freeze({
+  name: GH_TOOL,
+  title: "Read-only CI",
+  description: "Reads this repo's GitHub Actions runs with gh, as an argument list without `gh`: "
+    + "[\"run\", \"list\", \"--branch=main\", \"--limit=5\"] or [\"run\", \"view\", \"<run id>\", \"--log-failed\"]. "
+    + "run list: --branch=, --workflow=, --status=, --commit=, --event=, --created=, --user=, --limit=, --json=, --all. "
+    + "run view: --log, --log-failed, --verbose, --exit-status, --job=, --attempt=, --json=.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      args: { type: "array", items: { type: "string", maxLength: ARG_MAX_CHARS }, minItems: 2, maxItems: ARGS_MAX,
+        description: "run list or run view <run id>, then its options." },
+    },
+    required: ["args"],
+    additionalProperties: false,
+  },
+  annotations: { readOnlyHint: true, openWorldHint: true },
+});
+
 /**
  * The server's message handler for folder `dir`: `handle(message)` → the response, or null for a notification.
- * `run`: runReadOnlyGit (tests pass their own); `git`, `attrTree`: what `probeGit` found at the start.
+ * `run`: runReadOnlyGit, `runGh`: runReadOnlyGh (tests pass their own); `git`, `attrTree`: what `probeGit` found at
+ * the start; `gh`: what `resolveGh` found.
  */
-export function createGitMcp({ dir, env = process.env, run = runReadOnlyGit, version = "0", git = null,
-  attrTree = false }) {
+export function createGitMcp({ dir, env = process.env, run = runReadOnlyGit, runGh = runReadOnlyGh, version = "0",
+  git = null, attrTree = false, gh = null }) {
   const reply = (id, result) => ({ jsonrpc: "2.0", id, result });
   const error = (id, code, message) => ({ jsonrpc: "2.0", id, error: { code, message } });
   return {
@@ -60,8 +82,21 @@ export function createGitMcp({ dir, env = process.env, run = runReadOnlyGit, ver
         case "ping":
           return notification ? null : reply(id, {});
         case "tools/list":
-          return reply(id, { tools: [TOOL] });
+          return reply(id, { tools: [TOOL, GH_TOOL_DEF] });
         case "tools/call": {
+          if (params?.name === GH_TOOL) {
+            const a = params.arguments;
+            if (!a || typeof a !== "object" || Object.keys(a).some((k) => k !== "args")) {
+              return reply(id, { content: [{ type: "text", text: "Refused: arguments are {args}." }], isError: true });
+            }
+            let out;
+            try {
+              out = await runGh({ args: a.args }, { dir, env, gh });
+            } catch {
+              out = { isError: true, text: "gh failed to run." };
+            }
+            return reply(id, { content: [{ type: "text", text: out.text }], isError: out.isError === true });
+          }
           if (params?.name !== GIT_TOOL) return error(id, -32602, "Unknown tool");
           const a = params.arguments;
           const extra = a && typeof a === "object" ? Object.keys(a).filter((k) => k !== "args" && k !== "input") : [];
@@ -115,7 +150,8 @@ async function main() {
   try { process.chdir(os.tmpdir()); } catch { /* git runs from the temp folder anyway (execGit's cwd) */ }
   const { git, attrTree } = await probeGit(process.env);
   if (!git) process.stderr.write("tangence-git: git wasn't found on PATH's absolute folders\n");
-  serve(createGitMcp({ dir, version, git, attrTree })).then(() => process.exit(0));
+  const gh = resolveGh(process.env);
+  serve(createGitMcp({ dir, version, git, attrTree, gh })).then(() => process.exit(0));
 }
 
 const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };

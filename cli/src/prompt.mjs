@@ -57,11 +57,14 @@ export const LINES = Object.freeze({
   cleanupGit: "You have no shell. For git, call the `git` tool of the `tangence-git` server with the arguments as a "
     + "list, without `git`: `{\"args\": [\"log\", \"--oneline\", \"-20\", \"origin/main\"]}`. It runs in your "
     + "working folder and only reads: log, show, diff, grep, branch -r, cherry, patch-id, range-diff, merge-base, "
-    + "rev-parse, rev-list, ls-tree, cat-file. A refused call says why.",
+    + "rev-parse, rev-list, ls-tree, cat-file. A refused call says why. Its `gh` tool reads the repo's CI the same "
+    + "way: `{\"args\": [\"run\", \"list\", \"--branch=main\", \"--limit=5\"]}`, then `[\"run\", \"view\", "
+    + "\"<run id>\", \"--log-failed\"]`.",
   // A cleanup run on an adapter without that tool (Codex, T3 Code): git in its shell, held to reading by this line.
   cleanupGitShell: "For git, use the shell in your working folder, with read-only commands only: log, show, diff, "
     + "grep, branch -r, cherry, patch-id, range-diff, merge-base, rev-parse, rev-list, ls-tree, cat-file. Never run "
-    + "one that writes: no commit, checkout, switch, reset, stash, merge, rebase, push or fetch, and no file edit.",
+    + "one that writes: no commit, checkout, switch, reset, stash, merge, rebase, push or fetch, and no file edit. "
+    + "For CI, `gh run list` and `gh run view` (with `--log-failed` or `--json`) only; no other gh command.",
   // Claude Code and Codex start in the owner's own checkout (review 05 #2); T3 Code makes a worktree.
   ownCheckout: "You run in the owner's own checkout: before any change, run `git status --porcelain`. If it prints "
     + "anything, change nothing: `release_tasks` with route `delegate` and the reason, then stop. Switch branches "
