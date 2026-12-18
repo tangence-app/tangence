@@ -2,7 +2,7 @@ Clean up project `prj_golden_1` with the Tangence cleanup skill. Read code, neve
 
 Deep checks: none this run. Decide from the board alone; leave a task you can't settle that way.
 
-You have no shell. For git, call the `git` tool of the `tangence-git` server with the arguments as a list, without `git`: `{"args": ["log", "--oneline", "-20", "origin/main"]}`. It runs in your working folder and only reads: log, show, diff, grep, branch -r, cherry, patch-id, range-diff, merge-base, rev-parse, rev-list, ls-tree, cat-file. A refused call says why.
+You have no shell. For git, call the `git` tool of the `tangence-git` server with the arguments as a list, without `git`: `{"args": ["log", "--oneline", "-20", "origin/main"]}`. It runs in your working folder and only reads: log, show, diff, grep, branch -r, cherry, patch-id, range-diff, merge-base, rev-parse, rev-list, ls-tree, cat-file. A refused call says why. Its `gh` tool reads the repo's CI the same way: `{"args": ["run", "list", "--branch=main", "--limit=5"]}`, then `["run", "view", "<run id>", "--log-failed"]`.
 
 Your working folder is a read-only copy of `origin/main`, the default branch, as last fetched (this run's fetch failed): read the code there, not on the branch the owner's checkout is on. The active feature branches are `get_project`'s `worktrees`; with the `git` tool, `["branch", "-r"]` lists the remote ones and `["show", "origin/<branch>:<path>"]` reads a file on one.
 

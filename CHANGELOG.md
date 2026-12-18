@@ -2,6 +2,18 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.7.1 (2026-12-18)
+
+Cleanup groups your loose tasks and reads CI. Needs the Tangence server from 2026-12-18 (`create_parent` over your
+loose tasks); an older one refuses it and the run asks you instead.
+
+- `/tangence:cleanup` may group your loose tasks under a new parent, as it already could under an existing one. Your
+  tasks in a batch still stay where they are, and cleanup still never renames, closes or drops them.
+- Cleanup reads the repo's CI to settle a failing-test task: it closes once the default branch's latest run passes
+  that suite after a commit that fixed it, citing the commit and the run. On Claude Code, the `tangence-git` server
+  has a second tool, `gh`, that runs `gh run list` and `gh run view <run id>` only (no other repo, no browser, no
+  write), with your gh sign-in. Codex and T3 Code run the same two commands in their shell, as the prompt says.
+
 ## 2.7.0 (2026-12-18)
 
 Batches are the owner's, agents' tasks go under parents, and a weekly cleanup keeps the board readable. Needs the

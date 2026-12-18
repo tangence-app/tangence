@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createClaudeAdapter, claudeArgv, mapClaudeLine, parseMcpList, tangenceInInit, mcpToolPrefix, resumeSessionId,
-  planText, parseMcpGet, trustedServers, gitMcpConfig, GIT_TOOL_NAME, READ_ONLY_DENY, CLEANUP_DENY, READ_ONLY_TOOLS,
+  planText, parseMcpGet, trustedServers, gitMcpConfig, GIT_TOOL_NAME, GH_TOOL_NAME, READ_ONLY_DENY, CLEANUP_DENY, READ_ONLY_TOOLS,
   readOnlyMcpConfig, officialPluginDir, SUBAGENT_TOOLS,
 } from "../src/adapters/claude.mjs";
 import { GIT_MCP_PATH } from "../src/git-mcp.mjs";
@@ -872,10 +872,12 @@ test("claude read-only argv: triage and cleanup have exactly their tools, whatev
       assert.deepEqual(servers["tangence-git"], { type: "stdio", command: GOLDEN_GIT.node,
         args: [GOLDEN_GIT.script, GOLDEN_VIEW], env: {} }, name);
     }
-    // Allowed: the Tangence tools, and cleanup's git tool. Nothing else.
+    // Allowed: the Tangence tools, and cleanup's git and CI tools. Nothing else.
     const prefix = plugin ? "mcp__plugin_tangence_tangence" : "mcp__tangence";
-    assert.deepEqual(after(argv, "--allowedTools").split(","), cleanup ? [prefix, GIT_TOOL_NAME] : [prefix], name);
+    assert.deepEqual(after(argv, "--allowedTools").split(","), cleanup ? [prefix, GIT_TOOL_NAME, GH_TOOL_NAME] : [prefix],
+      name);
     assert.equal(GIT_TOOL_NAME, "mcp__tangence-git__git");
+    assert.equal(GH_TOOL_NAME, "mcp__tangence-git__gh");
     // dontAsk: what isn't allowed is refused, never asked; and the deny list holds, subagents included.
     assert.equal(after(argv, "--permission-mode"), "dontAsk", name);
     assert.equal(argv.filter((a) => a === "--disallowedTools").length, 1, name);

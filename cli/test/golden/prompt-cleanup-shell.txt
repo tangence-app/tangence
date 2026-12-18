@@ -2,7 +2,7 @@ Clean up project `prj_golden_1` with the Tangence cleanup skill. Read code, neve
 
 Deep checks: at most 20 this run (a task checked against the code or the git history counts once). Past that, decide from the board alone, and leave a task you can't settle that way.
 
-For git, use the shell in your working folder, with read-only commands only: log, show, diff, grep, branch -r, cherry, patch-id, range-diff, merge-base, rev-parse, rev-list, ls-tree, cat-file. Never run one that writes: no commit, checkout, switch, reset, stash, merge, rebase, push or fetch, and no file edit.
+For git, use the shell in your working folder, with read-only commands only: log, show, diff, grep, branch -r, cherry, patch-id, range-diff, merge-base, rev-parse, rev-list, ls-tree, cat-file. Never run one that writes: no commit, checkout, switch, reset, stash, merge, rebase, push or fetch, and no file edit. For CI, `gh run list` and `gh run view` (with `--log-failed` or `--json`) only; no other gh command.
 
 Your working folder is a read-only copy of `origin/main`, the default branch, fetched for this run: read the code there, not on the branch the owner's checkout is on. The active feature branches are `get_project`'s `worktrees`; with a shell, `git branch -r` lists the remote ones and `git show origin/<branch>:<path>` reads a file on one.
 
