@@ -62,9 +62,8 @@ test("doctor: a healthy setup passes and lists every file with its mode; problem
   assert.ok(text.includes(`Add it: ${MCP_SETUP.claude_code}`));
   assert.match(text, /ok {4}codex 0\.0\.0-fake/);
   assert.match(text, /- {5}t3_code: not supported by this version yet\./);
-  // Cleanup runs: an agent that can't be held to read-only git is named, with why (the fakes can't).
-  assert.match(text, /- {5}Codex can't run cleanup: its shell can't be limited to read-only git/);
-  assert.match(text, /- {5}claude_code can't run cleanup: it has no read-only git\./);
+  // Cleanup runs on every agent: none is named as unable to run one.
+  assert.ok(!text.includes("can't run cleanup"), text);
   assert.match(text, /Service: not installed/);
   assert.match(text, /Files the CLI wrote \(\d+\)/);
   assert.ok(text.includes(`0600 file ${path.join(home, "credentials.json")}`));
@@ -167,7 +166,7 @@ test("doctor strips control characters from what adapters and servers report (se
   assert.match(text, /ok {4}codex/, "a version that is not a version number is dropped before (manifest), never printed raw");
 });
 
-test("doctor: with an agent that runs cleanup, the git here is named when it can't serve it fully", async (t) => {
+test("doctor: with any agent here, the git cleanup runs read is named when it can't serve them fully", async (t) => {
   const { home } = setup(t);
   saveCredentials(home, { machine_id: ids.machine(), token: CANARIES.token, relay_url: "https://relay.example.com",
     label: "Linux", account_email: "m•••@e•••.com" });
@@ -182,13 +181,20 @@ test("doctor: with an agent that runs cleanup, the git here is named when it can
   };
   const old = await run(async () => ({ git: "/usr/bin/git", version: [2, 39], attrTree: false }));
   assert.match(old, /- {5}git 2\.39: cleanup runs here can't use range-diff \(it needs git 2\.46 or later/);
-  assert.ok(!old.includes("claude_code can't run cleanup"));
+  assert.ok(!old.includes("can't run cleanup"));
   const none = await run(async () => ({ git: null, version: null, attrTree: false }));
   assert.match(none, /warn {2}git wasn't found on PATH: cleanup runs can't read the repo's history\./);
   const fine = await run(async () => ({ git: "/usr/bin/git", version: [2, 50], attrTree: true }));
   assert.ok(!/range-diff|git wasn't found/.test(fine), fine);
-  // No agent here runs cleanup: git isn't asked about.
+  // An agent without the `git` tool (Codex, T3 Code) reads git in its shell: git must be there, range-diff isn't
+  // the tool's to refuse.
+  const codex = createFakeAdapter({ kind: "codex", probe: { tangence_mcp: true } });
+  assert.match(await run(async () => ({ git: null }), [codex]), /warn {2}git wasn't found on PATH/);
+  assert.ok(!(await run(async () => ({ git: "/usr/bin/git", version: [2, 39], attrTree: false }), [codex]))
+    .includes("range-diff"));
+  // No agent available here: git isn't asked about.
   let asked = 0;
-  await run(async () => { asked += 1; return { git: null }; }, [createFakeAdapter({ kind: "claude_code" })]);
+  const off = createFakeAdapter({ kind: "claude_code", probe: { available: false } });
+  await run(async () => { asked += 1; return { git: null }; }, [off]);
   assert.equal(asked, 0);
 });

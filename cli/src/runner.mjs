@@ -22,15 +22,16 @@
 // A triage run reads the default branch as the remote has it now (triage-view.mjs): the checkout is fetched and the
 // agent works in a detached worktree at `origin/<default>`, removed when the run ends; the checkout's own branch is
 // never touched. It still takes the checkout like any headless run.
-// A cleanup run reads the same view, on an adapter that can hold it to read-only git (read-only-git.mjs; any other
-// fails `agent_error`/`bad_kind` before anything starts), at `ask` like triage. Its caps (`limits`, from the claim):
-// `max_deep_checks` goes into the prompt, `max_turns` to the adapter, and `wall_minutes` (60 when missing) is a hard
-// stop: the agent is cancelled that long after its start and the run ends failed `timed_out`/`wall_time` (also after
-// a restart). With no view of the default branch, a cleanup run fails `agent_error`/`no_view`: never the checkout.
+// A cleanup run reads the same view, on any adapter: git through Claude Code's read-only `git` tool
+// (`adapter.readOnlyGit`, read-only-git.mjs), else read-only git in the shell, as the prompt says. Its caps (`limits`,
+// from the claim): `max_deep_checks` goes into the prompt, `max_turns` to the adapter (Claude Code's `--max-turns`),
+// and `wall_minutes` (60 when missing) is a hard stop: the agent is cancelled that long after its start and the run
+// ends failed `timed_out`/`wall_time` (also after a restart). With no view of the default branch, a cleanup run
+// fails `agent_error`/`no_view`: never the checkout.
 import fs from "node:fs";
 import { loadConnector, capAutonomy } from "./config.mjs";
 import { buildPrompt, INTERACTIVE_PLAN_ADAPTERS, READ_ONLY_KINDS } from "./prompt.mjs";
-import { cleanupRefusal, runLimits } from "./read-only-git.mjs";
+import { runLimits } from "./read-only-git.mjs";
 import { FINAL_STATUSES, PLAN_MAX_CHARS, cleanEvent } from "./adapters/index.mjs";
 import { RUN_ID_RE, sameProcess as defaultSameProcess, pidStartTime as defaultPidStartTime } from "./runs-store.mjs";
 import { isAlive as defaultIsAlive, signalAgent as defaultSignalAgent } from "./spawn.mjs";
@@ -604,11 +605,6 @@ export function createRunner({
     if (!slot || !isDir(slot.path)) return fail("repo_missing");
     const adapter = typeof kind === "string" ? registry.get(kind) : null;
     if (!adapter || cfg.adapters?.[kind] === false) return fail("adapter_unavailable");
-    if (run.kind === "cleanup" && cleanupRefusal(adapter)) {
-      // An adapter that can't hold the session to read-only git never runs cleanup (read-only-git.mjs).
-      log.event("run_kind_unsupported", { run_id: runId, adapter: kind, kind: run.kind, code: "read_only_git" });
-      return fail("agent_error", "bad_kind");
-    }
     let probe = probes().get(kind);
     if (!probe) {
       try { probe = await withTimeout(Promise.resolve(adapter.probe({ cfg })), probeTimeoutMs, clock); } catch { probe = null; }
@@ -627,8 +623,9 @@ export function createRunner({
       log.event("run_autonomy_unknown", { run_id: runId, code: capped.level });
     }
     if (READ_ONLY_KINDS.includes(run.kind)) {
-      // Triage and cleanup only read and route: never above `ask` on any adapter (review 05 #9). Policy, not the
-      // owner's choice lowered, so the run doesn't say `autonomy_lowered`.
+      // Triage and cleanup only read and route: `ask` at most (review 05 #9). Policy, not the owner's choice lowered,
+      // so the run doesn't say `autonomy_lowered`. T3 Code has no mode below `full` for its agents any more: it
+      // launches a read-only run at the highest mode its provider offers (t3code.mjs `launchChoice`).
       const t = capAutonomy(run.target.autonomy, "ask");
       if (t.level !== run.target.autonomy) {
         run.target = { ...run.target, autonomy: t.level };
@@ -665,7 +662,10 @@ export function createRunner({
     try { session = typeof adapter.checkInId === "function" ? adapter.checkInId(run) : null; } catch { session = null; }
     let prompt;
     const readFrom = view ? { branch: view.branch, fetched: view.fetched } : null;
-    try { prompt = buildPrompt(run, { session, view: readFrom }); } catch { return fail("agent_error", "bad_run"); }
+    // `gitTool`: the adapter gives a cleanup run the read-only `git` tool (Claude Code), else git is the shell's.
+    try {
+      prompt = buildPrompt(run, { session, view: readFrom, gitTool: adapter.readOnlyGit === true });
+    } catch { return fail("agent_error", "bad_run"); }
     if (stopped) return; // the record stays "claimed": the next connector reports connector_restarted
     persist(entry, { status: "starting" });
     // A cleanup run's hard stop, fixed before the start (60 minutes when the claim gives none) and saved with the pid,

@@ -1,5 +1,6 @@
-// Read-only git for a cleanup run (forge-ai cleanup agent D15, brief 05 step 6). The session has no shell: it reads
-// history through one MCP tool, `git`, served by git-mcp.mjs, which the adapter starts for the run and allows alone.
+// Read-only git for a cleanup run on Claude Code (forge-ai cleanup agent D15, brief 05 step 6; `readOnlyGit` on the
+// adapter). That session has no shell: it reads history through one MCP tool, `git`, served by git-mcp.mjs, which the
+// adapter starts for the run and allows alone. Codex and T3 Code read git in their shell, held by the prompt.
 // Each call is an argument list (never a command line, so no shell metacharacter means anything), checked here
 // against an allowlist, then run as `git --no-pager -C <view> -c … <subcommand> <forced options> <args>` with an
 // environment built from nothing.
@@ -578,28 +579,6 @@ function result(r) {
   const text = parts.filter((p) => p !== "").join("\n");
   // grep and diff --exit-code end 1 on "nothing found / differences": an answer, not an error.
   return { refused: false, isError: failed && !(r.code === 1 && !err), text: text || "(no output)" };
-}
-
-// ---- which adapters can run cleanup -----------------------------------------------------------------------------------
-
-/**
- * Why an adapter can't run a cleanup run (it can't hold the session to this git and nothing else), by adapter kind.
- * Claude Code can: no Bash, Edit or Write, and the `git` tool allowed alone (adapters/claude.mjs).
- */
-export const CLEANUP_REFUSALS = Object.freeze({
-  codex: "Codex can't run cleanup: its shell can't be limited to read-only git (a read-only sandbox still runs any "
-    + "command).",
-  t3_code: "T3 Code can't run cleanup: its threads take tools by approval in the app, so the shell can't be limited "
-    + "to read-only git and no one answers the approvals.",
-});
-
-/** Null when `adapter` (an adapter object, or a kind) can run cleanup, else the reason in words. */
-export function cleanupRefusal(adapter) {
-  if (adapter && typeof adapter === "object" && adapter.readOnlyGit === true) return null;
-  const kind = typeof adapter === "string" ? adapter : adapter?.kind;
-  return Object.hasOwn(CLEANUP_REFUSALS, kind ?? "") ? CLEANUP_REFUSALS[kind]
-    : `${typeof kind === "string" && /^[a-z0-9_]{1,32}$/.test(kind) ? kind : "This adapter"} can't run cleanup: it `
-      + "has no read-only git.";
 }
 
 // ---- the caps a run carries ------------------------------------------------------------------------------------------

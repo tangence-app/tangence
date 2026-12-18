@@ -459,7 +459,7 @@ export function createClaudeAdapter({
 
   return {
     kind: KIND,
-    /** It can hold a session to read-only git and nothing else in a shell: it may run cleanup (read-only-git.mjs). */
+    /** A cleanup run gets the read-only `git` tool and no shell (read-only-git.mjs): its prompt says so (gitTool). */
     readOnlyGit: true,
 
     async probe() {

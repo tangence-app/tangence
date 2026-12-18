@@ -374,7 +374,7 @@ test("start: triage at the project root; an archived project is unarchived; erro
   r2.handle.abandoned = true;
   assert.equal(launch.projectId, "p1");
   assert.equal(launch.interactionMode, "default");
-  assert.equal(launch.runtimeMode, "approval-required", "triage: `ask` at most (05 #9)");
+  assert.equal(launch.runtimeMode, "full-access", "triage: the highest mode the provider offers, whatever the target");
   assert.equal(launch.title, `Tangence triage ${run.project_id}`);
   assert.equal(t3.state.projects[0].archivedAt, null);
 
@@ -636,6 +636,16 @@ test("launchPayload: never the checkout's HEAD; without a plain default branch a
     { type: "existing_worktree", worktreePath: "/srv/tangence/triage/run_1" });
   assert.deepEqual(launchPayload(makeRun({ kind: "triage" }), { projectId: "p", choice, prompt: "x", threadId: "t",
     workdir: "relative/path" }).workspaceStrategy, { type: "root" });
+  // A cleanup works like triage, in the runner's view, never the live checkout and never a branch of its own.
+  const cleanup = makeRun({ kind: "cleanup", batch_id: null, task_ids: [] });
+  const payload = launchPayload(cleanup, { projectId: "p", choice, prompt: "x", threadId: "t",
+    workdir: "/srv/tangence/triage/run_2" });
+  assert.deepEqual(payload.workspaceStrategy, { type: "existing_worktree", worktreePath: "/srv/tangence/triage/run_2" });
+  assert.equal(payload.title, `Tangence cleanup ${cleanup.project_id}`);
+  for (const workdir of [null, "relative/path"]) {
+    assert.throws(() => launchPayload(cleanup, { projectId: "p", choice, prompt: "x", threadId: "t", workdir,
+      defaultBranch: "main" }), { code: "agent_error", detail: "no_view" }, String(workdir));
+  }
   assert.deepEqual(launchPayload(run, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "release/2027" }).workspaceStrategy,
     { type: "worktree", baseRef: "origin/release/2027", startFromOrigin: true });
 });
@@ -862,13 +872,27 @@ test("start: the base is origin/<default branch>, from the slot or git; none kno
   r.handle.abandoned = true;
 });
 
-test("launch choice: triage at `ask` at most; a lowered mode is reported autonomy_lowered (05 #9, #13)", async (t) => {
+test("launch choice: triage and cleanup at the highest mode offered, up to full; a lowered batch says so (05 #13)",
+  async (t) => {
   const c = catalogFromConfig({ providers: [t3Provider(),
     t3Provider({ instanceId: "full-only", supportedRuntimeModes: ["full-access"] }),
-    t3Provider({ instanceId: "no-edits", supportedRuntimeModes: ["approval-required", "full-access"] })] });
-  const triage = (over) => makeRun({ kind: "triage", batch_id: null, target: { ...makeRun().target, autonomy: "full", ...over } });
-  assert.equal(launchChoice(c, triage()).runtimeMode, "approval-required");
-  assert.throws(() => launchChoice(c, triage({ provider_instance_id: "full-only" })), { code: "model_unavailable", detail: "autonomy" });
+    t3Provider({ instanceId: "no-edits", supportedRuntimeModes: ["approval-required", "full-access"] }),
+    t3Provider({ instanceId: "ask-only", supportedRuntimeModes: ["approval-required"] })] });
+  for (const kind of ["triage", "cleanup"]) {
+    // The runner caps a read-only run's target at `ask`; T3 Code launches it at full all the same.
+    const run = (over) => makeRun({ kind, batch_id: null, target: { ...makeRun().target, autonomy: "ask", ...over } });
+    for (const id of ["codex", "full-only", "no-edits"]) {
+      const choice = launchChoice(c, run({ provider_instance_id: id }));
+      assert.equal(choice.runtimeMode, "full-access", `${kind} on ${id}`);
+      assert.equal(choice.lowered, false, `${kind}: policy, never autonomy_lowered`);
+      assert.equal(choice.interactionMode, "default");
+    }
+    const ask = launchChoice(c, run({ provider_instance_id: "ask-only" }));
+    assert.equal(ask.runtimeMode, "approval-required", `${kind}: the highest the provider offers`);
+    assert.equal(ask.lowered, false);
+    assert.equal(launchChoice(c, run({ autonomy: undefined, plan_mode: true })).interactionMode, "default",
+      `${kind}: never plan mode`);
+  }
 
   const t3 = await fakeT3({ config: { providers: [t3Provider({ supportedRuntimeModes: ["approval-required", "full-access"] })] } });
   t.after(t3.close);
@@ -1294,18 +1318,30 @@ test("the runner: a plan answered in Tangence ends the old run without a stop; t
   await waitFor(() => t3.sockets() === 0);
 });
 
-test("T3 Code refuses a cleanup run before anything starts: a thread can't be held to read-only git (D15)", async (t) => {
-  const { cleanupRefusal, CLEANUP_REFUSALS } = await import("../src/read-only-git.mjs");
-  let fetched = 0;
-  const a = createT3Adapter({ home: "/nonexistent-home", env: {}, fetch: async () => { fetched += 1; throw new Error("no"); } });
-  assert.notEqual(a.readOnlyGit, true);
-  assert.equal(cleanupRefusal(a), CLEANUP_REFUSALS.t3_code);
-  const run = makeRun({ kind: "cleanup", batch_id: null, task_ids: [], limits: { max_deep_checks: 5, max_turns: null, wall_minutes: 30 } });
-  await assert.rejects(a.start(run, { checkout: "/nonexistent", prompt: "p" }), { code: "agent_error", detail_code: "bad_kind" });
-  assert.equal(fetched, 0, "T3 Code was never called");
-  // And were it launched: `ask` at most, as triage.
-  const c = catalogFromConfig({ providers: [t3Provider()] });
-  const choice = launchChoice(c, makeRun({ kind: "cleanup", target: { ...run.target, autonomy: "full", plan_mode: true } }));
-  assert.equal(choice.runtimeMode, "approval-required");
-  assert.equal(choice.interactionMode, "default", "never plan mode");
+test("start: a cleanup thread in the runner's view, at full-access, titled for the project; never without the view",
+  async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { home, env, dir } = setup(t, { fake: t3 });
+  const checkout = path.join(dir, "repo");
+  fs.mkdirSync(checkout);
+  const workdir = path.join(dir, "view");
+  fs.mkdirSync(workdir);
+  const a = createT3Adapter({ home, env, fetch: guardFetch });
+  assert.notEqual(a.readOnlyGit, true, "no git tool: the prompt sends git to the shell");
+  const run = makeRun({ kind: "cleanup", batch_id: null, task_ids: [],
+    limits: { max_deep_checks: 5, max_turns: null, wall_minutes: 30 },
+    target: { provider_instance_id: "codex", autonomy: "ask", plan_mode: true } });
+  const r = await a.start(run, { checkout, workdir, prompt: "cleanup" });
+  const launch = t3.threads.get(r.external.thread_id).launches[0];
+  assert.deepEqual(launch.workspaceStrategy, { type: "existing_worktree", worktreePath: workdir });
+  assert.equal(launch.runtimeMode, "full-access");
+  assert.equal(launch.interactionMode, "default", "never plan mode");
+  assert.equal(launch.title, `Tangence cleanup ${run.project_id}`);
+  assert.equal(r.detail_code, undefined, "not autonomy_lowered");
+  r.handle.abandoned = true;
+  // No view (the runner fails such a run before the start): never the live checkout.
+  await assert.rejects(a.start({ ...run, id: ids.run("e8") }, { checkout, workdir: checkout, prompt: "cleanup" }),
+    { code: "agent_error", detail_code: "no_view" });
+  await waitFor(() => t3.sockets() === 0);
 });

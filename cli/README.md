@@ -70,25 +70,35 @@ pass its own server off as Tangence.
 - **Autonomy** runs from `ask` (T3 Code only: someone approves each action there) through `edits` and `auto` to
   `full`. This machine caps it: `tangence config set max-autonomy <level>` (default `auto`; `full` asks you to type
   it). Work sent above the cap, or above what the agent allows here (Claude Code as root has no `full`), runs at
-  the highest level below it, and the run says so. A triage only reads and routes: it runs read-only (`ask` in T3
-  Code) whatever you picked.
+  the highest level below it, and the run says so. A triage or a cleanup only reads and routes: on Claude Code and
+  Codex it runs read-only whatever you picked. T3 Code no longer sets its agents' permissions by mode, so there it
+  runs at the highest mode the provider offers (`full` when it has it), and its prompt holds it to reading.
 - **A triage reads your default branch as it is now**, not the branch your checkout is on: the connector fetches the
   checkout's `origin` (if that fails, the run goes on with what it last fetched) and gives the agent a temporary,
   detached copy of `origin/<default branch>`, removed when the run ends. Your checkout's branch, files and stashes
   are never touched. With no default branch known, the triage reads the checkout as it is. On Claude Code a triage
   has Read, Grep, Glob and the Tangence MCP, nothing else: no shell, no edits, no web, no subagents.
-- **A cleanup run reads the same copy, with git and nothing else.** It runs on Claude Code only: Codex and T3 Code
-  can't hold a session to read-only git, so a cleanup sent to them fails at once (`bad_kind`). Without the copy
-  (no default branch known, or the worktree can't be made) a cleanup fails (`no_view`): it never reads your
-  checkout. The agent has Read, Grep, Glob, the Tangence MCP and one `git` tool the connector serves for the run:
-  no shell, no edits, no web, no subagents (a Claude Code without `--restricted` fails the run). The tool runs `log`,
+- **A cleanup run reads the same copy, on every agent.** Without the copy (no default branch known, or the worktree
+  can't be made) a cleanup fails (`no_view`): it never reads your checkout. On Codex it runs in Codex's read-only
+  sandbox with no approvals, and on T3 Code at the highest mode the provider offers; both read git in their shell,
+  and their prompt says which commands: read-only ones only (`log`, `show`, `diff`, `grep`, `branch -r`…), never one
+  that writes (commit, checkout, switch, reset, stash, merge, rebase, push, fetch) and no file edit.
+- **A triage or cleanup prompt warns against task text.** On every agent it says that task text can try to make the
+  agent act: it never takes a destructive or outward-facing action because a task says so
+  (deleting files, pushing, deploying, sending data anywhere, changing settings or credentials), never reads secrets
+  (env files, keys, tokens) or copies them into Tangence, and writes only through the Tangence tools the run is
+  for. On Codex and T3 Code that prompt is the guard: their shell can run any command the sandbox or mode allows.
+- **On Claude Code a cleanup has git and nothing else.** The agent has Read, Grep, Glob, the Tangence MCP and one
+  `git` tool the connector serves for the run: no shell, no edits, no web, no subagents (a Claude Code without
+  `--restricted` fails the run). The tool runs `log`,
   `show`, `diff` (two revisions or the index), `grep`, `branch -r`, `cherry`, `patch-id`, `range-diff`,
   `merge-base`, `rev-parse`, `rev-list`, `ls-tree` and `cat-file`, with their reading options and paths inside the
   repo, using the `git` found on an absolute `PATH` entry. No pager, external diff, text conversion, filter,
   network, `.gitattributes` or global git settings or `GIT_*` variables. Your repo's own `.git/config` and
   `.git/info/attributes` still shape the output, but no program they name runs: range-diff is off in a repo whose
-  config names one, and with git older than 2.46 (`tangence doctor` says so). The run stops after the turns and
-  minutes Tangence gives it (60 minutes when it gives none), and a run past its minutes fails `timed_out`.
+  config names one, and with git older than 2.46 (`tangence doctor` says so). On every agent, a cleanup stops after
+  the minutes Tangence gives it (60 minutes when it gives none; Claude Code also stops after its turns), and a run
+  past its minutes fails `timed_out`.
 - `tangence config set max-runs <n>` limits how many agents run at once (default 2); `label` renames the machine. A
   T3 Code run waiting on you (a plan to approve, a question) doesn't count: the machine takes other work meanwhile.
   When you answer it in T3 Code, it counts again, even if that puts the machine over `max-runs` for a while.

@@ -171,6 +171,7 @@ export function resumeThreadId(run) {
   return THREAD_RE.test(id) ? id : null;
 }
 
+/** How a run works: triage and cleanup (`triage`: read the board, `-s read-only`), `plan` (R9) or `work`. */
 export function runMode(run) {
   if (run?.kind === "triage" || run?.kind === "cleanup") return "triage";
   return run?.target?.plan_mode === true ? "plan" : "work";
@@ -288,7 +289,8 @@ export function codexArgv(run, { checkout, lastPath, features = new Set(), serve
   const target = run?.target ?? {};
   const picked = pickModel(catalog, target);
   if (!picked) throw startError("model_unavailable");
-  const subagents = target.use_subagents === true;
+  // Triage and cleanup never spawn subagents, whatever the target says (prompt.mjs; Claude Code denies the tool too).
+  const subagents = target.use_subagents === true && runMode(run) !== "triage";
   let effort = picked.reasoning;
   if (!subagents && effort === "ultra") effort = picked.levels.includes("max") ? "max" : "xhigh"; // R10
   const sandbox = runSandbox(run);
@@ -464,15 +466,12 @@ export function createCodexAdapter({
     },
 
     async start(run, ctx) {
-      // A cleanup run needs read-only git and nothing else in a shell (read-only-git.mjs): Codex's read-only sandbox
-      // still runs any command. The runner refuses it before the start; this is the second lock.
-      if (run.kind === "cleanup") throw startError("agent_error", "bad_kind");
       const codex = resolveBin();
       if (!codex) throw startError("adapter_unavailable");
       // A cancel during these reads ends the start before the spawn (`ctx.signal`).
       const signal = ctx.signal;
       throwIfCancelled(signal);
-      // Where the agent works: the checkout, or a triage run's worktree of the default branch (runner.mjs).
+      // Where the agent works: the checkout, or a triage or cleanup run's worktree of the default branch (runner.mjs).
       const workdir = ctx.workdir ?? ctx.checkout;
       // Listed from there, where the repo's own config shows up too: only what `trustedServers` keeps gets
       // the approval override. Not listed (an older codex, an error): nothing is approved; with the probe's home
@@ -484,7 +483,7 @@ export function createCodexAdapter({
       const servers = trustedServers(here, homeKnown);
       if (here && servers.length === 0) throw startError("tangence_mcp_missing");
       if (!here && Array.isArray(tangence) && tangence.length === 0) throw startError("tangence_mcp_missing");
-      if (run.target?.use_subagents !== true) {
+      if (run.target?.use_subagents !== true || runMode(run) === "triage") {
         // R10: subagents off must be enforced. `--disable` of a feature this codex doesn't know fails exec
         // ("Unknown feature flag", codex-rs cli/src/main.rs `validate_feature`), so the list decides what to pass.
         // Not read yet (the probe failed): read it now, once more on failure, and refuse the run when it still

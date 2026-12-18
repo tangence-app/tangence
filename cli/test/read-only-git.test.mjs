@@ -8,8 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn as nodeSpawn } from "node:child_process";
 import {
-  checkGitArgs, checkRef, gitArgv, gitEnv, execGit, runReadOnlyGit, runLimits, cleanupRefusal, FIXED_CONFIG,
-  SUBCOMMANDS, ALLOWED_HINT, CLEANUP_REFUSALS, OUTPUT_MAX_BYTES, EMPTY_TREES, resolveGit, absolutePath, utf8Cut,
+  checkGitArgs, checkRef, gitArgv, gitEnv, execGit, runReadOnlyGit, runLimits, FIXED_CONFIG,
+  SUBCOMMANDS, ALLOWED_HINT, OUTPUT_MAX_BYTES, EMPTY_TREES, resolveGit, absolutePath, utf8Cut,
   parseGitVersion, supportsAttrTree, probeGit,
 } from "../src/read-only-git.mjs";
 import { isAlive } from "../src/spawn.mjs";
@@ -532,19 +532,7 @@ test("runReadOnlyGit reports a cut output and a timeout in words", async () => {
   assert.ok(calls.every((c) => c.argv.includes(`attr.tree=${EMPTY_TREES.sha256}`)), "the repo's object format");
 });
 
-// ---- adapters and caps ---------------------------------------------------------------------------------------------
-
-test("cleanupRefusal: only an adapter that says readOnlyGit may run cleanup; the others say why", () => {
-  assert.equal(cleanupRefusal({ kind: "claude_code", readOnlyGit: true }), null);
-  assert.equal(cleanupRefusal({ kind: "codex" }), CLEANUP_REFUSALS.codex);
-  assert.equal(cleanupRefusal("t3_code"), CLEANUP_REFUSALS.t3_code);
-  assert.match(cleanupRefusal({ kind: "fake" }), /^fake can't run cleanup: it has no read-only git\.$/);
-  assert.match(cleanupRefusal({ kind: "fake", readOnlyGit: "yes" }), /can't run cleanup/);
-  assert.match(cleanupRefusal(null), /^This adapter can't run cleanup/);
-  assert.match(cleanupRefusal({ kind: "<b>" }), /^This adapter can't run cleanup/);
-  assert.match(CLEANUP_REFUSALS.codex, /^Codex can't run cleanup: .*shell/);
-  assert.match(CLEANUP_REFUSALS.t3_code, /^T3 Code can't run cleanup: .*approval/);
-});
+// ---- caps ----------------------------------------------------------------------------------------------------------
 
 test("runLimits: the claim's caps, each a sane integer or null; other kinds and old backends have none", () => {
   assert.deepEqual(runLimits({ limits: { max_deep_checks: 20, max_turns: 200, wall_minutes: 45 } }),

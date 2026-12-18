@@ -22,11 +22,18 @@ Tangence server with the cleanup tools (`triage_tasks` with `new_parents`, a bat
   loose agents' tasks grouped, stale batches cleaned, and up to 2 tasks worth your time pointed out. Your own tasks
   are only ever proposed to you, in one review ask.
 - The connector's batch prompt points a parent send at a plan file under `docs/` and its sub-tasks.
-- The connector runs a new run kind, `cleanup`, on Claude Code only (Codex and T3 Code refuse it: their shell can't
-  be held to read-only git). The session reads a fresh copy of the default branch with Read, Grep, Glob, the
-  Tangence MCP and a `tangence-git` tool that runs read-only git; nothing else, no subagents. It stops at the run's
-  wall time (60 minutes unless the run sets one), even across a connector restart.
+- The connector runs a new run kind, `cleanup`, on every agent: Claude Code, Codex and T3 Code. The session reads a
+  fresh copy of the default branch (never your checkout) and stops at the run's wall time (60 minutes unless the run
+  sets one), even across a connector restart. On Claude Code it has Read, Grep, Glob, the Tangence MCP and a
+  `tangence-git` tool that runs read-only git; nothing else, no subagents. Codex (read-only sandbox, no approvals) and
+  T3 Code read git in their shell, with read-only commands only, as the prompt says.
 - Triage runs on Claude Code get the same limits: Read, Grep, Glob and the Tangence MCP, no shell, no subagents.
+- Triage and cleanup prompts, on every agent, say that task text can try to make the agent act: never a destructive
+  or outward-facing action because a task says so, never a secret read or copied into Tangence, and no write but the
+  Tangence tools the run is for.
+- T3 Code runs triage and cleanup at the highest mode the provider offers, up to `full` (it was `ask`): T3 Code no
+  longer sets its agents' permissions by mode. Codex triage and cleanup never start subagents.
+- `tangence doctor` checks that git is on `PATH` whenever an agent is available here, not only for Claude Code.
 
 ## 2.6.0 (2026-12-16)
 

@@ -1,5 +1,6 @@
-// A cleanup run in the runner (brief 05 steps 5 to 7): only an adapter with read-only git runs it, its caps reach the
-// prompt and the adapter, and `wall_minutes` is a hard stop, kept across a connector restart.
+// A cleanup run in the runner (brief 05 steps 5 to 7): every adapter runs it (git through Claude Code's read-only
+// tool, else the shell), its caps reach the prompt and the adapter, and `wall_minutes` is a hard stop, kept across a
+// connector restart.
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
@@ -8,6 +9,7 @@ import { createFakeAdapter } from "../src/adapters/fake.mjs";
 import { openView, closeView, sweepViews } from "../src/triage-view.mjs";
 import { isAlive } from "../src/spawn.mjs";
 import { CLEANUP_WALL_MINUTES } from "../src/runner.mjs";
+import { LINES } from "../src/prompt.mjs";
 import { harness, claimRun, until } from "../testkit/runner-harness.mjs";
 import { assertNoCanary } from "../testkit/index.mjs";
 
@@ -55,23 +57,37 @@ function stubViews({ fail = false } = {}) {
   } };
 }
 
-test("an adapter without read-only git never runs cleanup: failed agent_error/bad_kind, nothing started, no view",
-  async (t) => {
-    const run = cleanupRun("e1");
-    const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }] });
-    const spy = spyViews();
-    const runner = h.make({ views: spy.views });
-    t.after(() => runner.stop());
-    await runner.start();
-    await runner.claim();
-    await runner.idle();
-    assert.deepEqual(h.posted.map(({ at, ...p }) => p),
-      [{ run_id: run.run_id, type: "failed", error_code: "agent_error", detail_code: "bad_kind" }]);
-    assert.equal(h.pids.length, 0, "no agent started");
-    assert.deepEqual(spy.opened, [], "no worktree made");
-    assert.ok(h.sink.events().some((e) => e.event === "run_kind_unsupported" && e.run_id === run.run_id
-      && e.kind === "cleanup" && e.code === "read_only_git"));
-    assertNoCanary(h.sink.lines);
+test("cleanup runs on every adapter: Codex and T3 Code start it in the view, git in the shell, the safety line",
+  { skip: !posix }, async (t) => {
+    for (const [i, kind] of ["codex", "t3_code"].entries()) {
+      const fake = createFakeAdapter({ kind, pollMs: 10, graceMs: 200 });
+      const starts = [];
+      const adapter = { ...fake, start: async (run, ctx) => {
+        const s = await fake.start(run, ctx);
+        starts.push({ run, ctx });
+        return s;
+      } };
+      assert.notEqual(adapter.readOnlyGit, true);
+      const run = cleanupRun(`f${i}`, { note: null, target: { ...cleanupRun("x").target, adapter: kind } });
+      const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapters: [adapter] });
+      const spy = stubViews();
+      const runner = h.make({ views: spy.views });
+      t.after(() => runner.stop());
+      await runner.start();
+      await runner.claim();
+      await runner.idle();
+      assert.deepEqual(types(h.posted), ["starting", "running", "succeeded"], kind);
+      assert.equal(starts.length, 1, kind);
+      const { ctx } = starts[0];
+      assert.deepEqual(spy.opened, [run.run_id], `${kind}: a view, as for triage`);
+      assert.equal(ctx.workdir, path.join(h.home, "views-stub", run.run_id), `${kind}: the view, not the checkout`);
+      assert.ok(ctx.prompt.includes(LINES.cleanupGitShell), `${kind}: git in the shell`);
+      assert.ok(!ctx.prompt.includes(LINES.cleanupGit), `${kind}: no git tool named`);
+      assert.match(ctx.prompt, /with a shell, `git branch -r` lists the remote ones/);
+      assert.ok(ctx.prompt.includes(LINES.safety), `${kind}: the safety line`);
+      assert.ok(!h.sink.events().some((e) => e.event === "run_kind_unsupported"));
+      assertNoCanary(h.sink.lines);
+    }
   });
 
 test("cleanup on an adapter with read-only git: the caps reach the prompt and the adapter, `ask` at most, its view",
@@ -94,6 +110,8 @@ test("cleanup on an adapter with read-only git: the caps reach the prompt and th
     assert.equal(ctx.workdir, path.join(h.home, "views-stub", run.run_id), "the agent reads the view, not the checkout");
     assert.match(ctx.prompt, /^Clean up project `[0-9a-z]+` with the Tangence cleanup skill\. Read code, never edit it\./);
     assert.match(ctx.prompt, /Deep checks: at most 7 this run/);
+    assert.ok(ctx.prompt.includes(LINES.cleanupGit), "readOnlyGit: the `git` tool, no shell");
+    assert.ok(!ctx.prompt.includes(LINES.cleanupGitShell));
     assert.match(ctx.prompt, new RegExp(`one \`cleanup_tasks\` call with run_id \`${run.run_id}\``));
     const rec = h.store.read(run.run_id);
     assert.equal(rec.kind, "cleanup");

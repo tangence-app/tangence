@@ -31,6 +31,7 @@ export { gitDefaultBranch, plainBranch };
 import { isAlive } from "../spawn.mjs";
 import { terminalSafe } from "../pair.mjs";
 import { silentLogger } from "../log.mjs";
+import { READ_ONLY_KINDS } from "../prompt.mjs";
 
 export const KIND = "t3_code";
 export const PROTOCOL = 2;
@@ -378,13 +379,16 @@ export function launchChoice(catalog, run) {
       ? target.reasoning : m.defaultReasoning;
     if (value) options.push({ id: m.reasoningId, value });
   }
-  // The level asked (already capped to max_autonomy), else the highest one below it the provider supports. Triage
-  // only reads and routes: `ask` at most (review 05 #9), whatever the target says.
-  let want = LEVELS.includes(target.autonomy) ? target.autonomy : "auto";
-  if ((run?.kind === "triage" || run?.kind === "cleanup") && LEVELS.indexOf(want) > 0) want = "ask";
+  // The level asked (already capped to max_autonomy), else the highest one below it the provider supports. Triage and
+  // cleanup only read the board: the highest mode the provider offers, up to `full`, whatever the target says. T3
+  // Code no longer sets its agents' permissions by mode, so a lower cap may find no level at all; the prompt holds
+  // them to reading (prompt.mjs LINES.safety).
+  const readOnly = READ_ONLY_KINDS.includes(run?.kind);
+  let want = readOnly ? "full" : LEVELS.includes(target.autonomy) ? target.autonomy : "auto";
   const level = LEVELS.slice(0, LEVELS.indexOf(want) + 1).reverse().find((l) => p.autonomy.includes(l));
   if (!level) throw new T3Error("model_unavailable", "autonomy");
-  const plan = run.kind !== "triage" && run.kind !== "cleanup" && target.plan_mode === true;
+  if (readOnly) want = level; // policy, not the owner's level lowered: never `autonomy_lowered`
+  const plan = !readOnly && target.plan_mode === true;
   if (plan && !p.planMode) throw new T3Error("model_unavailable", "plan_mode");
   return {
     modelSelection: { instanceId, model, ...(options.length ? { options } : {}) },
@@ -451,18 +455,21 @@ export function threadLinks(origin, environmentId, threadId) {
 /**
  * The launch payload (R12 step 6). A batch's worktree starts from `origin/<default branch>`, never the checkout's
  * current HEAD (a feature branch the owner is on isn't the batch's base, review 05 #13): without a default branch
- * it throws `agent_error`/`default_branch_unknown`. A triage thread works in the worktree the runner made of the
- * default branch (`workdir`, triage-view.mjs), bound as an existing worktree; without one, at the project root.
+ * it throws `agent_error`/`default_branch_unknown`. A triage or cleanup thread works in the worktree the runner made
+ * of the default branch (`workdir`, triage-view.mjs), bound as an existing worktree; without one, a triage works at
+ * the project root and a cleanup throws `agent_error`/`no_view` (never the live checkout).
  */
 export function launchPayload(run, { projectId, choice, prompt, defaultBranch = null, threadId, workdir = null }) {
+  const readOnly = READ_ONLY_KINDS.includes(run.kind);
   const branch = plainBranch(defaultBranch);
-  if (run.kind !== "triage" && !branch) throw new T3Error("agent_error", "default_branch_unknown");
-  const workspaceStrategy = run.kind !== "triage"
+  if (!readOnly && !branch) throw new T3Error("agent_error", "default_branch_unknown");
+  const view = typeof workdir === "string" && path.isAbsolute(workdir) ? workdir : null;
+  if (run.kind === "cleanup" && !view) throw new T3Error("agent_error", "no_view");
+  const workspaceStrategy = !readOnly
     ? { type: "worktree", baseRef: `origin/${branch}`, startFromOrigin: true }
-    : typeof workdir === "string" && path.isAbsolute(workdir)
-      ? { type: "existing_worktree", worktreePath: workdir }
-      : { type: "root" };
-  const title = run.kind === "triage" ? `Tangence triage ${run.project_id}` : `Tangence batch ${run.batch_id}`;
+    : view ? { type: "existing_worktree", worktreePath: view } : { type: "root" };
+  const title = run.kind === "triage" ? `Tangence triage ${run.project_id}`
+    : run.kind === "cleanup" ? `Tangence cleanup ${run.project_id}` : `Tangence batch ${run.batch_id}`;
   return {
     commandId: uuidv5(run.id),
     threadId,
@@ -1019,9 +1026,6 @@ export function createT3Adapter({
     },
 
     async start(run, ctx) {
-      // A cleanup run needs read-only git and nothing else in a shell (read-only-git.mjs): T3 Code can't hold a
-      // thread to that. The runner refuses it before the start; this is the second lock.
-      if (run.kind === "cleanup") throw Object.assign(new Error("agent_error"), { code: "agent_error", detail_code: "bad_kind" });
       if (run.kind === "continue") return startContinue(run, ctx);
       const threadId = threadIdFor(run.id);
       // A cancel during these steps ends the start before the thread is launched (`ctx.signal`).
@@ -1040,10 +1044,11 @@ export function createT3Adapter({
           const projectId = await ensureProject(conn, projects.body.projects, run, ctx.checkout);
           throwIfCancelled(signal);
           const slot = cfg()?.slots?.[run.slot_id];
-          const defaultBranch = run.kind === "triage" ? null
+          const readOnly = READ_ONLY_KINDS.includes(run.kind);
+          const defaultBranch = readOnly ? null
             : plainBranch(slot?.default_branch) ?? await gitDefaultBranch(ctx.checkout, { git });
           throwIfCancelled(signal);
-          const workdir = run.kind === "triage" && ctx.workdir && ctx.workdir !== ctx.checkout ? ctx.workdir : null;
+          const workdir = readOnly && ctx.workdir && ctx.workdir !== ctx.checkout ? ctx.workdir : null;
           const payload = launchPayload(run, { projectId, choice, prompt: ctx.prompt, threadId, defaultBranch, workdir });
           ctx.onSpawn?.({ external: { thread_id: threadId } });
           let result;
