@@ -57,11 +57,11 @@ test("everything else is refused: other commands, writes, other repos, a browser
 });
 
 test("gh's environment: PATH's absolute folders, its sign-in and config, fixed values; nothing else", () => {
-  const env = ghEnv({ PATH: "/usr/bin:relative:/opt/bin", HOME: "/home/dev", GH_TOKEN: "t", GH_CONFIG_DIR: "/c",
+  const env = ghEnv({ PATH: "/usr/bin:relative:/opt/bin", HOME: "/srv/someone", GH_TOKEN: "t", GH_CONFIG_DIR: "/c",
     GIT_DIR: "/evil", GIT_CONFIG_GLOBAL: "/evil", GH_REPO: "other/repo", GH_BROWSER: "sh", LD_PRELOAD: "/x.so",
     AWS_SECRET_ACCESS_KEY: "s" });
   assert.equal(env.PATH, ["/usr/bin", "/opt/bin"].join(process.platform === "win32" ? ";" : ":"));
-  assert.equal(env.HOME, "/home/dev");
+  assert.equal(env.HOME, "/srv/someone");
   assert.equal(env.GH_TOKEN, "t");
   assert.equal(env.GH_CONFIG_DIR, "/c");
   for (const k of ["GIT_DIR", "GIT_CONFIG_GLOBAL", "GH_REPO", "GH_BROWSER", "LD_PRELOAD", "AWS_SECRET_ACCESS_KEY"]) {
