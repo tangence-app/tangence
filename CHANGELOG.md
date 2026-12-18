@@ -2,6 +2,21 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.8.0 (2026-12-18)
+
+Triage and cleanup read your checkout itself. Needs nothing new on the Tangence server.
+
+- A triage or a cleanup now runs in your checkout, on every agent: it sees your commits not pushed yet and your
+  other worktrees as work in progress, and what is on `origin/<default branch>` as shipped. Its prompt also lists
+  your other checkouts on this machine (repo and path), which it may read too.
+- It runs at the highest permission the agent offers here (`full`, or `auto` for Claude Code as root), whatever the
+  run asked for and whatever `max-autonomy` says, with git and gh in its shell. Its instructions hold it to reading:
+  no file edited and no git state changed, here or in any other folder; `git fetch` is fine. On Claude Code it keeps
+  your own settings, plugins and MCP servers, with Edit, Write, NotebookEdit and subagents off.
+- The read-only copy of the default branch is gone, with the `tangence-git` server and its `git` and `gh` tools,
+  Claude Code's `--restricted` mode for these runs, and the doctor's git version check. The connector removes the
+  copies a 2.7 connector left under `~/.tangence/triage/` when it starts.
+
 ## 2.7.1 (2026-12-18)
 
 Cleanup groups your loose tasks and reads CI. Needs the Tangence server from 2026-12-18 (`create_parent` over your
