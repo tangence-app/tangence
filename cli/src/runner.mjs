@@ -22,9 +22,16 @@
 // A triage run reads the default branch as the remote has it now (triage-view.mjs): the checkout is fetched and the
 // agent works in a detached worktree at `origin/<default>`, removed when the run ends; the checkout's own branch is
 // never touched. It still takes the checkout like any headless run.
+// A cleanup run reads the same view, on any adapter: git through Claude Code's read-only `git` tool
+// (`adapter.readOnlyGit`, read-only-git.mjs), else read-only git in the shell, as the prompt says. Its caps (`limits`,
+// from the claim): `max_deep_checks` goes into the prompt, `max_turns` to the adapter (Claude Code's `--max-turns`),
+// and `wall_minutes` (60 when missing) is a hard stop: the agent is cancelled that long after its start and the run
+// ends failed `timed_out`/`wall_time` (also after a restart). With no view of the default branch, a cleanup run
+// fails `agent_error`/`no_view`: never the checkout.
 import fs from "node:fs";
 import { loadConnector, capAutonomy } from "./config.mjs";
-import { buildPrompt, INTERACTIVE_PLAN_ADAPTERS } from "./prompt.mjs";
+import { buildPrompt, INTERACTIVE_PLAN_ADAPTERS, READ_ONLY_KINDS } from "./prompt.mjs";
+import { runLimits } from "./read-only-git.mjs";
 import { FINAL_STATUSES, PLAN_MAX_CHARS, cleanEvent } from "./adapters/index.mjs";
 import { RUN_ID_RE, sameProcess as defaultSameProcess, pidStartTime as defaultPidStartTime } from "./runs-store.mjs";
 import { isAlive as defaultIsAlive, signalAgent as defaultSignalAgent } from "./spawn.mjs";
@@ -36,6 +43,10 @@ export const CLAIM_INTERVAL_MS = 5 * 60_000;
 /** How long after a run frees its place the follow-up claim waits (the other ends of a burst join it). */
 export const FREED_CLAIM_MS = 1_000;
 export const PROBE_TIMEOUT_MS = 15_000;
+/** A minute of a run's `limits.wall_minutes` (tests shorten it). */
+export const WALL_MINUTE_MS = 60_000;
+/** A cleanup run's hard stop when the claim gives no `limits.wall_minutes` (an older backend). */
+export const CLEANUP_WALL_MINUTES = 60;
 /** Codes an adapter may throw from `start()` that the runner reports as they are (plan R20). */
 export const START_ERROR_CODES = Object.freeze([
   "repo_missing", "adapter_unavailable", "model_unavailable", "tangence_mcp_missing", "t3_not_running", "t3_auth",
@@ -191,6 +202,7 @@ export function createRunner({
   freedClaimMs = FREED_CLAIM_MS, probeTimeoutMs = PROBE_TIMEOUT_MS, sameProcess = defaultSameProcess,
   pidStartTime = defaultPidStartTime, isAlive = defaultIsAlive, signalAgent = defaultSignalAgent,
   exclusiveAdapters = CHECKOUT_EXCLUSIVE_ADAPTERS, views = { openView, closeView, sweepViews },
+  wallMinuteMs = WALL_MINUTE_MS,
 }) {
   /** run_id → {record, handle, adapter, live, waiting, cancelRequested, posting, task} */
   const tracked = new Map();
@@ -398,7 +410,38 @@ export function createRunner({
 
   // ---- one run -----------------------------------------------------------------------------------------------
 
+  /**
+   * A run's hard stop (`limits.wall_minutes`): at `deadline` (ms since the epoch) the agent is cancelled, and its end
+   * is reported failed `timed_out`/`wall_time` (`finishRun`). Kept in the run file, so a restarted connector that
+   * adopts the agent keeps the same deadline.
+   */
+  function armWallTime(entry, deadline) {
+    clearWallTime(entry);
+    if (!Number.isFinite(deadline)) return;
+    entry.wallTimer = clock.setTimeout(() => {
+      entry.wallTimer = null;
+      if (stopped || entry.record.final || !entry.live) return;
+      entry.wallTimedOut = true;
+      persist(entry, { wall_timed_out: true });
+      log.event("run_wall_time", { run_id: entry.record.run_id, adapter: entry.record.adapter });
+      cancelAgent(entry);
+    }, Math.max(0, deadline - clock.now()));
+    entry.wallTimer?.unref?.();
+  }
+
+  function clearWallTime(entry) {
+    if (entry.wallTimer == null) return;
+    clock.clearTimeout(entry.wallTimer);
+    entry.wallTimer = null;
+  }
+
   function finishRun(entry, ev) {
+    clearWallTime(entry);
+    if ((entry.wallTimedOut || entry.record.wall_timed_out) && ev.status !== "succeeded") {
+      // Stopped at its wall time: whatever the cancel made of the end, the run failed for that reason.
+      ev = { status: "failed", error_code: "timed_out", detail_code: "wall_time",
+        ...(Number.isInteger(ev.offset) ? { offset: ev.offset } : {}) };
+    }
     releaseCheckout(entry);
     if (entry.record.final) {
       setLive(entry, false);
@@ -579,9 +622,10 @@ export function createRunner({
       run.target = { ...run.target, autonomy: capped.level };
       log.event("run_autonomy_unknown", { run_id: runId, code: capped.level });
     }
-    if (run.kind === "triage") {
-      // Triage only reads and routes: never above `ask` on any adapter (review 05 #9). Policy, not the owner's
-      // choice lowered, so the run doesn't say `autonomy_lowered`.
+    if (READ_ONLY_KINDS.includes(run.kind)) {
+      // Triage and cleanup only read and route: `ask` at most (review 05 #9). Policy, not the owner's choice lowered,
+      // so the run doesn't say `autonomy_lowered`. T3 Code has no mode below `full` for its agents any more: it
+      // launches a read-only run at the highest mode its provider offers (t3code.mjs `launchChoice`).
       const t = capAutonomy(run.target.autonomy, "ask");
       if (t.level !== run.target.autonomy) {
         run.target = { ...run.target, autonomy: t.level };
@@ -597,13 +641,19 @@ export function createRunner({
       }
     }
     let view = null;
-    if (run.kind === "triage") {
+    if (READ_ONLY_KINDS.includes(run.kind)) {
       // The default branch as fetched now, in a worktree of its own; null: the checkout as it is (the old way).
       entry.view = { checkout: slot.path };
       view = await views.openView({ home, checkout: slot.path, runId, defaultBranch: slot.default_branch ?? null,
         log, env });
       if (!view) entry.view = null;
       if (cancelledBeforeSpawn("triage_view")) return;
+      // Triage falls back to the checkout as it is; cleanup never does: the live checkout holds what the copy
+      // doesn't (gitignored secrets, uncommitted work), and it reads with git as well as files.
+      if (!view && run.kind === "cleanup") {
+        log.event("run_start_failed", { run_id: runId, adapter: kind, code: "agent_error", detail_code: "no_view" });
+        return fail("agent_error", "no_view");
+      }
     }
     if (cancelledBeforeSpawn("launch")) return;
     // The session id the agent will have, when the adapter fixes it before the start: the prompt hands it over for
@@ -612,14 +662,21 @@ export function createRunner({
     try { session = typeof adapter.checkInId === "function" ? adapter.checkInId(run) : null; } catch { session = null; }
     let prompt;
     const readFrom = view ? { branch: view.branch, fetched: view.fetched } : null;
-    try { prompt = buildPrompt(run, { session, view: readFrom }); } catch { return fail("agent_error", "bad_run"); }
+    // `gitTool`: the adapter gives a cleanup run the read-only `git` tool (Claude Code), else git is the shell's.
+    try {
+      prompt = buildPrompt(run, { session, view: readFrom, gitTool: adapter.readOnlyGit === true });
+    } catch { return fail("agent_error", "bad_run"); }
     if (stopped) return; // the record stays "claimed": the next connector reports connector_restarted
     persist(entry, { status: "starting" });
+    // A cleanup run's hard stop, fixed before the start (60 minutes when the claim gives none) and saved with the pid,
+    // so a connector restarted before `start` returns adopts the agent with its deadline.
+    const wallMinutes = runLimits(run).wallMinutes ?? (run.kind === "cleanup" ? CLEANUP_WALL_MINUTES : null);
+    const wallDeadline = wallMinutes ? clock.now() + wallMinutes * wallMinuteMs : null;
     // The adapter calls this as soon as the agent exists, before `start` resolves: a connector that dies in between
     // still finds the pid (or the external ids) in the run file and can adopt or stop the agent.
     const onSpawn = (info = {}) => {
       try {
-        const patch = {};
+        const patch = wallDeadline ? { wall_deadline: wallDeadline } : {};
         if (Number.isInteger(info?.pid) && info.pid > 0) {
           patch.pid = info.pid;
           patch.pid_started = pidStartTime(info.pid);
@@ -657,6 +714,7 @@ export function createRunner({
     entry.adapter = adapter;
     const external = cleanExternal(started.external) ?? entry.record.external ?? null;
     const fields = {
+      ...(wallDeadline ? { wall_deadline: wallDeadline } : {}),
       pid,
       pid_started: !pid ? null : pid === entry.record.pid && entry.record.pid_started != null
         ? entry.record.pid_started : pidStartTime(pid),
@@ -675,6 +733,7 @@ export function createRunner({
     // Queued even when the connector is stopping: the next one posts it before anything else about this run.
     const detail = entry.record.detail_code;
     enqueue(entry, { type: "starting", external: external ?? {}, ...(detail ? { detail_code: detail } : {}) }, fields);
+    if (wallDeadline) armWallTime(entry, wallDeadline);
     if (entry.cancelRequested) cancelAgent(entry);
     if (stopped) return; // the agent runs: the next connector adopts it from the run file
     await follow(entry);
@@ -714,7 +773,8 @@ export function createRunner({
     entry.record = store.create({
       run_id: run.id, adapter, kind: typeof run.kind === "string" ? run.kind : null,
       slot_id: typeof run.slot_id === "string" ? run.slot_id : null,
-      plan_headless: run.kind !== "triage" && run.target.plan_mode === true && !INTERACTIVE_PLAN_ADAPTERS.includes(adapter),
+      plan_headless: !READ_ONLY_KINDS.includes(run.kind) && run.target.plan_mode === true
+        && !INTERACTIVE_PLAN_ADAPTERS.includes(adapter),
     });
     tracked.set(run.id, entry);
     try { onLoad(placesTaken()); } catch { /* ignore */ }
@@ -871,10 +931,12 @@ export function createRunner({
             entry.checkoutKey = checkoutKey(slot.path);
             checkoutOwners.set(entry.checkoutKey, rec.run_id);
           }
-          // A triage agent still reading its worktree keeps it until it ends.
-          if (rec.kind === "triage" && slotOf?.path && fs.existsSync(viewPath(home, rec.run_id))) {
+          // A triage or cleanup agent still reading its worktree keeps it until it ends.
+          if (READ_ONLY_KINDS.includes(rec.kind) && slotOf?.path && fs.existsSync(viewPath(home, rec.run_id))) {
             entry.view = { checkout: slotOf.path };
           }
+          // Its hard stop holds across the restart.
+          if (Number.isFinite(rec.wall_deadline)) armWallTime(entry, rec.wall_deadline);
           log.event("run_reattached", { run_id: rec.run_id, adapter: rec.adapter });
           kickPoster(entry);
           runTask(entry, () => follow(entry));
@@ -978,6 +1040,7 @@ export function createRunner({
       sleepers.clear();
       for (const e of tracked.values()) {
         if (e.handle) e.handle.abandoned = true;
+        clearWallTime(e);
         e.wake?.();
       }
       log.event("runner_stopped", { count: liveCount() });

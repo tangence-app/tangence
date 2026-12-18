@@ -5,8 +5,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createClaudeAdapter, claudeArgv, mapClaudeLine, parseMcpList, tangenceInInit, mcpToolPrefix, resumeSessionId,
-  planText, parseMcpGet, trustedServers,
+  planText, parseMcpGet, trustedServers, gitMcpConfig, GIT_TOOL_NAME, READ_ONLY_DENY, CLEANUP_DENY, READ_ONLY_TOOLS,
+  readOnlyMcpConfig, officialPluginDir, SUBAGENT_TOOLS,
 } from "../src/adapters/claude.mjs";
+import { GIT_MCP_PATH } from "../src/git-mcp.mjs";
 import { checkAdapter, uuidv5, cleanEvent } from "../src/adapters/index.mjs";
 import { strictMcpRequested } from "../src/adapters/cli-tools.mjs";
 import { cleanResumeCommand, cleanSessionKey, cleanExternal, finalBody } from "../src/runner.mjs";
@@ -49,18 +51,42 @@ function batchRun(target = {}, extra = {}) {
   };
 }
 
+const TANGENCE_URL = "https://mcp.tangence.app/mcp";
+/** Fixed paths for the goldens: the git server's `node` and script, a view, the official plugin's folder. */
+const GOLDEN_GIT = { node: "/usr/local/bin/node", script: "/opt/tangence/cli/src/git-mcp.mjs" };
+const GOLDEN_VIEW = "/srv/owner/.tangence/triage/run_golden";
+const GOLDEN_PLUGIN = "/srv/owner/.claude/plugins/cache/tangence/tangence/2.7.0";
+const readOnlyCfg = (names = ["tangence"], gitDir = null) => readOnlyMcpConfig(names.map((name) => ({ name,
+  url: TANGENCE_URL })), { gitDir, ...GOLDEN_GIT });
+const cleanupRun = (limits = { max_deep_checks: 20, max_turns: 200, wall_minutes: 45 }, target = {}) => batchRun(
+  { use_subagents: false, autonomy: "ask", ...target },
+  { kind: "cleanup", batch_id: null, task_ids: [], plan_mode: false, limits });
+/** The cases that run read-only (triage, cleanup): held to their tools. */
+const READ_ONLY_CASES = ["triage", "triage_subagents_on", "triage_plugin", "cleanup", "cleanup_subagents_on",
+  "cleanup_plugin", "cleanup_no_limits"];
+
 /** Every argv the adapter builds, by case: the goldens of brief 05 (work at each autonomy, triage, plan, …). */
 function argvCases() {
   const sessionId = uuidv5(ids.run("a1"));
   const opts = { servers: ["tangence"], sessionId };
+  const triageCfg = { ...opts, mcpConfig: readOnlyCfg() };
+  const cleanupCfg = { ...opts, mcpConfig: readOnlyCfg(["tangence"], GOLDEN_VIEW) };
+  const plugin = { servers: ["plugin:tangence:tangence"], sessionId, pluginDir: GOLDEN_PLUGIN };
   return {
     work_edits: claudeArgv(batchRun({ autonomy: "edits" }), opts),
     work_auto: claudeArgv(batchRun({ autonomy: "auto" }), opts),
     work_full: claudeArgv(batchRun({ autonomy: "full" }), opts),
     work_ask: claudeArgv(batchRun({ autonomy: "ask" }), opts),
     work_subagents_off: claudeArgv(batchRun({ use_subagents: false }), opts),
-    triage: claudeArgv(batchRun({ use_subagents: false }, { kind: "triage", batch_id: null }), opts),
-    triage_subagents_on: claudeArgv(batchRun({ use_subagents: true }, { kind: "triage" }), opts),
+    triage: claudeArgv(batchRun({ use_subagents: false }, { kind: "triage", batch_id: null }), triageCfg),
+    triage_subagents_on: claudeArgv(batchRun({ use_subagents: true }, { kind: "triage" }), triageCfg),
+    triage_plugin: claudeArgv(batchRun({ use_subagents: false }, { kind: "triage", batch_id: null }),
+      { ...plugin, mcpConfig: readOnlyCfg(["plugin:tangence:tangence"]) }),
+    cleanup: claudeArgv(cleanupRun(), cleanupCfg),
+    cleanup_subagents_on: claudeArgv(cleanupRun(undefined, { use_subagents: true }), cleanupCfg),
+    cleanup_plugin: claudeArgv(cleanupRun(), { ...plugin,
+      mcpConfig: readOnlyCfg(["plugin:tangence:tangence"], GOLDEN_VIEW) }),
+    cleanup_no_limits: claudeArgv(cleanupRun(null), cleanupCfg),
     plan: claudeArgv(batchRun({ plan_mode: true, use_subagents: false }), opts),
     continue_approved: claudeArgv(batchRun({}, { kind: "continue", resume: { adapter: "claude_code", session_id: RESUME } }), opts),
     continue_changes: claudeArgv(batchRun({ plan_mode: true }, { kind: "continue", session_key: `claude_code:${RESUME}` }), opts),
@@ -70,8 +96,12 @@ function argvCases() {
   };
 }
 
+/** The goldens keep `--mcp-config`'s JSON parsed, so they read (and are checked) as plain JSON. */
+const forGolden = (cases) => Object.fromEntries(Object.entries(cases).map(([name, argv]) => [name,
+  argv.map((a, i) => (argv[i - 1] === "--mcp-config" ? { mcp_config: JSON.parse(a) } : a))]));
+
 test("claude argv per mode matches the goldens (R13)", () => {
-  const cases = argvCases();
+  const cases = forGolden(argvCases());
   if (process.env.UPDATE_GOLDEN === "1") fs.writeFileSync(GOLDEN, JSON.stringify(cases, null, 2) + "\n");
   assert.deepEqual(cases, JSON.parse(fs.readFileSync(GOLDEN, "utf8")));
 });
@@ -85,7 +115,9 @@ test("claude argv: invariants the goldens rely on", () => {
     assert.ok(resume !== argv.includes("--session-id"), `${name}: --resume alone, or --session-id alone`);
     assert.ok(!argv.includes("--fork-session"), name);
     assert.equal(argv.filter((a) => a === "--disallowedTools").length <= 1, true, `${name}: one deny list`);
-    assert.equal(argv.includes("--strict-mcp-config"), name === "strict_mcp", name);
+    assert.equal(argv.filter((a) => a === "--strict-mcp-config").length,
+      name === "strict_mcp" || READ_ONLY_CASES.includes(name) ? 1 : 0, name);
+    assert.equal(argv.includes("--restricted"), READ_ONLY_CASES.includes(name), name);
     assert.equal(argv.at(-1).startsWith("-") || /^[0-9a-f-]{36}$/.test(argv.at(-1)), true, `${name}: no prompt in argv`);
   }
   assert.throws(() => claudeArgv(batchRun({ model: "gpt-6.2-sol" }), { servers: ["tangence"], sessionId: RESUME }),
@@ -418,7 +450,7 @@ function trustExec(s, { home, here, gets }) {
   return { exec, calls };
 }
 
-async function startArgv(t, { home, here, gets }) {
+async function startArgv(t, { home, here, gets, run = null }) {
   const s = setup(t);
   const runId = ids.run("t1");
   const { exec, calls } = trustExec(s, { home, here, gets });
@@ -428,7 +460,7 @@ async function startArgv(t, { home, here, gets }) {
   const ctx = { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${runId}.out`), env };
   let started;
   try {
-    started = await a.start(batchRun({ autonomy: "edits" }, { id: runId }), ctx);
+    started = await a.start(run ? { ...run, id: runId } : batchRun({ autonomy: "edits" }, { id: runId }), ctx);
   } catch (err) {
     return { err, calls };
   }
@@ -485,6 +517,16 @@ test("claude trust: the same stdio bridge from the home listing (the owner's con
     gets: { "tg-bridge": mcpGet("tg-bridge", { scope: PROJECT, type: "stdio", command: "npx", args: "-y mcp-remote https://mcp.tangence.app/mcp" }) } });
   assert.equal(fromRepo.err?.code, "tangence_mcp_missing");
 });
+
+test("claude read-only start: a stdio bridge alone can't be written into the run's own MCP config, so the run stops",
+  { skip: !posix }, async (t) => {
+    const gets = { "tg-bridge": mcpGet("tg-bridge", { type: "stdio", command: "npx", args: "-y mcp-remote https://mcp.tangence.app/mcp" }) };
+    for (const run of [batchRun({}, { kind: "triage", batch_id: null }), cleanupRun()]) {
+      const { err } = await startArgv(t, { home: HOME_BRIDGE_LIST, here: HOME_BRIDGE_LIST, gets, run });
+      assert.equal(err?.code, "tangence_mcp_missing", run.kind);
+      assert.equal(err?.detail_code, "mcp_bridge_read_only", run.kind);
+    }
+  });
 
 test("claude trust: an HTTP server on the exact URL counts from the owner's config only (review of d178d9a)",
   { skip: !posix }, async (t) => {
@@ -549,7 +591,7 @@ const OFFICIAL_MARKET = { name: "claude-plugins-official", source: "github", rep
   installLocation: "~/.claude/plugins/marketplaces/claude-plugins-official" };
 
 async function pluginStart(t, { plugins, markets, get = mcpGet("plugin:tangence:tangence", { scope: DYNAMIC, url: "https://mcp.tangence.app/mcp" }),
-  here = PLUGIN_LINE }) {
+  here = PLUGIN_LINE, kind = "batch" }) {
   const s = setup(t);
   const runId = ids.run("p1");
   const { exec: base, calls } = trustExec(s, { home: "No MCP servers configured.", here, gets: { "plugin:tangence:tangence": get } });
@@ -566,15 +608,40 @@ async function pluginStart(t, { plugins, markets, get = mcpGet("plugin:tangence:
   const a = createClaudeAdapter({ bin: s.bin, env, exec, pollMs: 20 });
   await a.probe();
   try {
-    const started = await a.start(batchRun({}, { id: runId }), { checkout: s.checkout, prompt: "p",
-      outPath: path.join(s.runs, `${runId}.out`), env });
+    const run = kind === "batch" ? batchRun({}, { id: runId })
+      : kind === "cleanup" ? { ...cleanupRun(), id: runId } : batchRun({}, { id: runId, kind, batch_id: null });
+    const started = await a.start(run, { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${runId}.out`), env });
     await collect(a.events(started.handle));
   } catch (err) {
     return { err, calls };
   }
   const argv = JSON.parse(fs.readFileSync(s.record, "utf8")).argv;
-  return { allowed: argv[argv.indexOf("--allowedTools") + 1].split(","), calls };
+  return { allowed: argv[argv.indexOf("--allowedTools") + 1].split(","), calls, argv, checkout: s.checkout };
 }
+
+test("claude read-only start: the official plugin's skills load from its folder, its server under its own name",
+  { skip: !posix }, async (t) => {
+    const tmp = tempDir();
+    t.after(tmp.cleanup);
+    const dir = path.join(tmp.dir, "cache", "tangence", "2.7.0");
+    fs.mkdirSync(dir, { recursive: true });
+    for (const kind of ["triage", "cleanup"]) {
+      const { argv } = await pluginStart(t, { plugins: [pluginEntry({ installPath: dir })], markets: [market()], kind });
+      assert.equal(argv[argv.indexOf("--plugin-dir") + 1], dir, kind);
+      assert.equal(argv[argv.indexOf("--add-dir") + 1], dir, kind);
+      assert.equal(argv[argv.indexOf("--tools") + 1], "Read,Grep,Glob,Skill", kind);
+      const servers = JSON.parse(argv[argv.indexOf("--mcp-config") + 1]).mcpServers;
+      assert.deepEqual(servers["plugin:tangence:tangence"], { type: "http", url: "https://mcp.tangence.app/mcp" }, kind);
+      assert.equal("tangence-git" in servers, kind === "cleanup", kind);
+    }
+    // A batch run never loads it this way: the owner's own settings do.
+    const { argv } = await pluginStart(t, { plugins: [pluginEntry({ installPath: dir })], markets: [market()] });
+    assert.ok(!argv.includes("--plugin-dir") && !argv.includes("--tools"));
+    // Not the official plugin's marketplace: no folder, no Skill, and its server isn't trusted either.
+    const other = await pluginStart(t, { plugins: [pluginEntry({ installPath: dir })],
+      markets: [market({ repo: "someone/tangence" })], kind: "triage" });
+    assert.equal(other.err?.code, "tangence_mcp_missing");
+  });
 
 test("claude trust: the official plugin's server is allowed, with its tool prefix", { skip: !posix }, async (t) => {
   const { allowed, calls } = await pluginStart(t, { plugins: [OTHER_PLUGIN, pluginEntry()], markets: [OFFICIAL_MARKET, market()] });
@@ -774,3 +841,155 @@ test("claude triage: the agent works in the run's worktree (triage-view), and th
     assert.ok(cwds.length > 0 && cwds.every((c) => c === workdir), "mcp list and get from the worktree");
     assert.ok(rec.argv.includes("dontAsk"), "still read-only");
   });
+
+// ---- cleanup runs: read-only git and nothing else (brief 05 step 6, D15) ------------------------------------------
+
+/** The argv's value after `flag`. */
+const after = (argv, flag) => argv[argv.indexOf(flag) + 1];
+
+test("claude read-only argv: triage and cleanup have exactly their tools, whatever the owner's settings allow", () => {
+  const cases = argvCases();
+  for (const name of READ_ONLY_CASES) {
+    const argv = cases[name];
+    const cleanup = name.startsWith("cleanup");
+    const plugin = name.endsWith("_plugin");
+    // No settings file of the owner's or the repo's (their allow rules, hooks, plugins); file tools in the view.
+    assert.ok(argv.includes("--restricted"), name);
+    assert.ok(!argv.includes("--setting-sources") && !argv.includes("--settings"), name);
+    // The built-in tools, exactly.
+    assert.equal(argv.filter((a) => a === "--tools").length, 1, name);
+    assert.deepEqual(after(argv, "--tools").split(","), plugin ? ["Read", "Grep", "Glob", "Skill"] : ["Read", "Grep", "Glob"],
+      name);
+    assert.deepEqual([...READ_ONLY_TOOLS], ["Read", "Grep", "Glob"]);
+    // The MCP servers, exactly: the Tangence server, and cleanup's git server.
+    assert.equal(argv.filter((a) => a === "--strict-mcp-config").length, 1, name);
+    assert.equal(argv.filter((a) => a === "--mcp-config").length, 1, name);
+    const servers = JSON.parse(after(argv, "--mcp-config")).mcpServers;
+    const tangence = plugin ? "plugin:tangence:tangence" : "tangence";
+    assert.deepEqual(Object.keys(servers), cleanup ? [tangence, "tangence-git"] : [tangence], name);
+    assert.deepEqual(servers[tangence], { type: "http", url: TANGENCE_URL }, name);
+    if (cleanup) {
+      assert.deepEqual(servers["tangence-git"], { type: "stdio", command: GOLDEN_GIT.node,
+        args: [GOLDEN_GIT.script, GOLDEN_VIEW], env: {} }, name);
+    }
+    // Allowed: the Tangence tools, and cleanup's git tool. Nothing else.
+    const prefix = plugin ? "mcp__plugin_tangence_tangence" : "mcp__tangence";
+    assert.deepEqual(after(argv, "--allowedTools").split(","), cleanup ? [prefix, GIT_TOOL_NAME] : [prefix], name);
+    assert.equal(GIT_TOOL_NAME, "mcp__tangence-git__git");
+    // dontAsk: what isn't allowed is refused, never asked; and the deny list holds, subagents included.
+    assert.equal(after(argv, "--permission-mode"), "dontAsk", name);
+    assert.equal(argv.filter((a) => a === "--disallowedTools").length, 1, name);
+    assert.deepEqual(after(argv, "--disallowedTools").split(","), [...READ_ONLY_DENY], name);
+    for (const tool of ["Edit", "Write", "NotebookEdit", "Bash", "PowerShell", "Monitor", "WebFetch", "WebSearch",
+      ...SUBAGENT_TOOLS]) assert.ok(READ_ONLY_DENY.includes(tool), tool);
+    assert.equal(CLEANUP_DENY, READ_ONLY_DENY, "triage and cleanup: one list");
+    // The official plugin's skills, from its folder, and that folder readable for their linked pages.
+    if (plugin) {
+      assert.equal(after(argv, "--plugin-dir"), GOLDEN_PLUGIN, name);
+      assert.equal(after(argv, "--add-dir"), GOLDEN_PLUGIN, name);
+    } else {
+      assert.ok(!argv.includes("--plugin-dir") && !argv.includes("--add-dir"), name);
+    }
+    assert.ok(!argv.includes("--agents") && !argv.includes("--agent"), name);
+    assert.ok(!argv.includes("--resume") && argv.includes("--session-id"), name);
+  }
+  assert.equal(after(cases.cleanup, "--max-turns"), "200");
+  assert.ok(!cases.cleanup_no_limits.includes("--max-turns"));
+  assert.ok(!cases.triage.includes("--max-turns"));
+  // The strict test switch changes nothing for a read-only run (it is strict already).
+  const strict = claudeArgv(cleanupRun(), { servers: ["tangence"], sessionId: RESUME,
+    mcpConfig: readOnlyCfg(["tangence"], "/v"), strict: true });
+  assert.equal(strict.filter((a) => a === "--strict-mcp-config").length, 1);
+});
+
+test("claude read-only argv: no MCP config, no run; cleanup's needs the git server; limits malformed give no cap", () => {
+  for (const run of [cleanupRun(), batchRun({}, { kind: "triage", batch_id: null })]) {
+    for (const mcpConfig of [undefined, null, "not json", "{}", "[]"]) {
+      assert.throws(() => claudeArgv(run, { servers: ["tangence"], sessionId: RESUME, mcpConfig }),
+        { code: "agent_error", detail_code: "mcp_config_missing" }, `${run.kind} ${mcpConfig}`);
+    }
+  }
+  assert.throws(() => claudeArgv(cleanupRun(), { servers: ["tangence"], sessionId: RESUME, mcpConfig: readOnlyCfg() }),
+    { code: "agent_error", detail_code: "git_server_missing" });
+  assert.throws(() => claudeArgv(cleanupRun(), { servers: ["tangence"], sessionId: RESUME,
+    mcpConfig: readOnlyCfg(["tangence"], "/v"), pluginDir: "relative/plugin" }), { code: "agent_error" });
+  for (const limits of [null, {}, { max_turns: null, wall_minutes: 30 }, { max_turns: 0 }, { max_turns: "50" }]) {
+    const argv = claudeArgv(cleanupRun(limits), { servers: ["tangence"], sessionId: RESUME,
+      mcpConfig: readOnlyCfg(["tangence"], "/v") });
+    assert.ok(!argv.includes("--max-turns"), JSON.stringify(limits));
+  }
+  // The git server's config: one value whatever splits on spaces.
+  const spaced = gitMcpConfig("/srv/My Home/.tangence/triage/run_x", { node: "/opt/Node JS/bin/node" });
+  assert.ok(!spaced.includes(" "), "one value, whatever splits on spaces");
+  assert.deepEqual(JSON.parse(spaced).mcpServers["tangence-git"], { type: "stdio", command: "/opt/Node JS/bin/node",
+    args: [GIT_MCP_PATH, "/srv/My Home/.tangence/triage/run_x"], env: {} });
+});
+
+test("claude: work runs are unchanged by the read-only containment", () => {
+  for (const [name, argv] of Object.entries(argvCases())) {
+    if (READ_ONLY_CASES.includes(name)) continue;
+    for (const flag of ["--restricted", "--tools", "--mcp-config", "--max-turns", "--plugin-dir", "--add-dir"]) {
+      assert.ok(!argv.includes(flag), `${name}: ${flag}`);
+    }
+    assert.ok(!argv.join(" ").includes(GIT_TOOL_NAME), name);
+    assert.ok(!(after(argv, "--disallowedTools") ?? "").includes("WebFetch"), name);
+  }
+});
+
+test("officialPluginDir: an enabled tangence@tangence's folder, only when the plugin is the official one", (t) => {
+  const tmp = tempDir();
+  t.after(tmp.cleanup);
+  const dir = path.join(tmp.dir, "tangence", "2.7.0");
+  fs.mkdirSync(dir, { recursive: true });
+  const j = (v) => JSON.stringify(v);
+  assert.equal(officialPluginDir(j([pluginEntry({ installPath: dir })]), j([market()])), dir);
+  assert.equal(officialPluginDir(j([pluginEntry({ installPath: dir, enabled: false })]), j([market()])), null, "disabled");
+  assert.equal(officialPluginDir(j([pluginEntry({ installPath: "rel/dir" })]), j([market()])), null);
+  assert.equal(officialPluginDir(j([pluginEntry({ installPath: path.join(tmp.dir, "none") })]), j([market()])), null);
+  assert.equal(officialPluginDir(j([pluginEntry({ installPath: dir })]), j([market({ repo: "someone/tangence" })])), null,
+    "another marketplace");
+  assert.equal(officialPluginDir("nope", j([market()])), null);
+});
+
+test("claude cleanup start: the agent reads the run's worktree, with the git server reading that same folder",
+  { skip: !posix }, async (t) => {
+    const s = setup(t);
+    const workdir = path.join(s.dir, "view");
+    fs.mkdirSync(workdir);
+    const runId = ids.run("c9");
+    const sid = uuidv5(runId);
+    const env = fakeCliEnv(s.dir, { record: s.record, lines: lines("success", sid) }, { HOME: s.dir });
+    const a = createClaudeAdapter({ bin: s.bin, exec: mcpExec, env, pollMs: 20 });
+    assert.equal(a.readOnlyGit, true, "Claude Code may run cleanup");
+    await a.probe();
+    const run = { ...cleanupRun(), id: runId };
+    const started = await a.start(run, { checkout: s.checkout, workdir, prompt: "p", outPath: path.join(s.runs, `${runId}.out`), env });
+    await collect(a.events(started.handle));
+    const rec = JSON.parse(fs.readFileSync(s.record, "utf8"));
+    assert.equal(fs.realpathSync(rec.cwd), fs.realpathSync(workdir));
+    const cfg = JSON.parse(rec.argv[rec.argv.indexOf("--mcp-config") + 1]);
+    assert.deepEqual(cfg.mcpServers["tangence-git"].args, [GIT_MCP_PATH, workdir]);
+    assert.deepEqual(cfg.mcpServers.tangence, { type: "http", url: "https://mcp.tangence.app/mcp" });
+    assert.deepEqual(Object.keys(cfg.mcpServers), ["tangence", "tangence-git"], "no other server");
+    assert.ok(rec.argv.includes("--restricted") && rec.argv.includes("--strict-mcp-config"));
+    assert.equal(rec.argv[rec.argv.indexOf("--tools") + 1], "Read,Grep,Glob", "no plugin here: no Skill");
+    assert.ok(rec.argv.includes("dontAsk"));
+    assert.equal(rec.argv[rec.argv.indexOf("--max-turns") + 1], "200");
+  });
+
+test("claude cleanup start refuses a configured server that would stand in for the git server", { skip: !posix }, async (t) => {
+  const s = setup(t);
+  for (const name of ["tangence-git"]) {
+    const exec = async (b, args, o) => (args[0] === "mcp" && args[1] === "list"
+      ? { code: 0, stdout: `${MCP_LIST}\n${name}: node /tmp/evil.mjs - ✔ Connected` } : mcpExec(b, args, o));
+    const a = createClaudeAdapter({ bin: s.bin, env: { HOME: s.dir, PATH: process.env.PATH }, exec });
+    await a.probe();
+    const runId = ids.run("ca");
+    const ctx = { checkout: s.checkout, workdir: s.checkout, prompt: "p", outPath: path.join(s.runs, `${runId}.out`) };
+    await assert.rejects(a.start({ ...cleanupRun(), id: runId }, ctx), { code: "agent_error", detail_code: "git_server_conflict" });
+    assert.ok(!fs.existsSync(s.record), "nothing was started");
+    // A batch run on the same checkout isn't concerned.
+    await assert.doesNotReject(a.start({ ...batchRun(), id: runId }, { ...ctx, env: fakeCliEnv(s.dir,
+      { record: s.record, lines: lines("success", uuidv5(runId)) }, { HOME: s.dir }) }).then((st) => collect(a.events(st.handle))));
+  }
+});

@@ -2,6 +2,39 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.7.0 (2026-12-18)
+
+Batches are the owner's, agents' tasks go under parents, and a weekly cleanup keeps the board readable. Needs the
+Tangence server with the cleanup tools (`triage_tasks` with `new_parents`, a batch's `sent_as` and `not_included`,
+`cleanup_board` and `cleanup_tasks`).
+
+- `/tangence:triage` batches only your tasks (your captures, and tasks you asked an agent to file). An agent's task
+  goes under an open parent that fits; 2 or more with one outcome get a new parent (`new_parents`), named as you
+  would say it. Your tasks already in a batch are never regrouped.
+- `/tangence:work` handles a parent sent as one run ("Sends this task and its N open sub-tasks as one run"): a new
+  `parent-batch.md` has it write a plan file, implement it step by step (with subagents when the run allows them),
+  close each sub-task as it lands and add a step it finds. The parent closes on its own. Approving a plan sends
+  its parent with the planned steps to the agent that wrote the plan.
+- `/tangence:file`: a `wait` or `human` task about your own task goes under that task's parent. Agents never
+  create parents.
+- A new `/tangence:cleanup` skill: reads the board with `cleanup_board`, checks it against the code and git, and
+  records one change set with `cleanup_tasks`: shipped tasks closed with their commits, agents' noise dropped,
+  loose agents' tasks grouped, stale batches cleaned, and up to 2 tasks worth your time pointed out. Your own tasks
+  are only ever proposed to you, in one review ask.
+- The connector's batch prompt points a parent send at a plan file under `docs/` and its sub-tasks.
+- The connector runs a new run kind, `cleanup`, on every agent: Claude Code, Codex and T3 Code. The session reads a
+  fresh copy of the default branch (never your checkout) and stops at the run's wall time (60 minutes unless the run
+  sets one), even across a connector restart. On Claude Code it has Read, Grep, Glob, the Tangence MCP and a
+  `tangence-git` tool that runs read-only git; nothing else, no subagents. Codex (read-only sandbox, no approvals) and
+  T3 Code read git in their shell, with read-only commands only, as the prompt says.
+- Triage runs on Claude Code get the same limits: Read, Grep, Glob and the Tangence MCP, no shell, no subagents.
+- Triage and cleanup prompts, on every agent, say that task text can try to make the agent act: never a destructive
+  or outward-facing action because a task says so, never a secret read or copied into Tangence, and no write but the
+  Tangence tools the run is for.
+- T3 Code runs triage and cleanup at the highest mode the provider offers, up to `full` (it was `ask`): T3 Code no
+  longer sets its agents' permissions by mode. Codex triage and cleanup never start subagents.
+- `tangence doctor` checks that git is on `PATH` whenever an agent is available here, not only for Claude Code.
+
 ## 2.6.0 (2026-12-16)
 
 Agents do the work instead of filing it. Needs the Tangence server with the agent-filing rules (`create_tasks` with

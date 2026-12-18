@@ -4,6 +4,7 @@
 // Never `--bare` (it would drop the owner's Pro/Max login); never a shell; the prompt on stdin, then stdin closed.
 // The Tangence MCP must be live in the session: a `system/init` line without it cancels the run and fails it with
 // `tangence_mcp_missing`.
+import fs from "node:fs";
 import path from "node:path";
 import { createProcessRuns, defaultFinal } from "./process.mjs";
 import { throwIfCancelled, unavailableProbe, uuidv5 } from "./index.mjs";
@@ -12,19 +13,50 @@ import {
   capture, distinctNames, findBin, isTangenceMcpUrl, parseVersion, asCode, strictMcpRequested, TRUSTED_NAME_RE,
 } from "./cli-tools.mjs";
 import { silentLogger } from "../log.mjs";
+import { GIT_SERVER, GIT_TOOL, runLimits } from "../read-only-git.mjs";
+import { GIT_MCP_PATH } from "../git-mcp.mjs";
 
 export const KIND = "claude_code";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** R10: the autonomy scale as Claude Code permission modes. `ask` has no one to approve: nothing beyond the allowlist. */
 export const PERMISSION_MODES = Object.freeze({ ask: "dontAsk", edits: "acceptEdits", auto: "auto", full: "bypassPermissions" });
-/**
- * Triage's deny list: no file tool and no shell. Under `dontAsk` the owner's own `allow` rules still apply (say
- * `Bash(git:*)`), so Bash is denied outright; deny rules win over allow rules. Read, Grep, Glob and the Tangence tools
- * stay usable.
- */
-export const READ_ONLY_DENY = Object.freeze(["Edit", "Write", "NotebookEdit", "Bash"]);
-const DEFAULT_NAMES = Object.freeze(["tangence"]);
 export const SUBAGENT_TOOLS = Object.freeze(["Agent", "Task", "Workflow"]);
+/**
+ * A read-only run (triage, cleanup: brief 05 step 6, D15) has these built-in tools and no other (`--tools`), plus
+ * `Skill` when the official plugin's skills are loaded for it (`--plugin-dir`).
+ */
+export const READ_ONLY_TOOLS = Object.freeze(["Read", "Grep", "Glob"]);
+/**
+ * A read-only run's deny list, should `--tools` ever let more through: no file write, no shell (Bash, Windows'
+ * PowerShell, the background command monitor), no web, no subagent (whatever `use_subagents` says). Deny rules win
+ * over allow rules.
+ */
+export const READ_ONLY_DENY = Object.freeze(["Edit", "Write", "NotebookEdit", "Bash", "PowerShell", "Monitor",
+  "WebFetch", "WebSearch", ...SUBAGENT_TOOLS]);
+/** Triage and cleanup share it; cleanup adds only the git tool to the allow list. */
+export const CLEANUP_DENY = READ_ONLY_DENY;
+/** The git tool of a cleanup run: the connector's read-only git MCP server (git-mcp.mjs) for the run's folder. */
+export const GIT_TOOL_NAME = `${mcpToolPrefix(GIT_SERVER)}__${GIT_TOOL}`;
+
+/**
+ * `--mcp-config`'s JSON for a read-only run, the only MCP servers it has (`--strict-mcp-config`): each trusted Tangence
+ * server as the owner configured it (`{name, url}`: an HTTP server on the Tangence URL, under its own name, so Claude
+ * Code finds the owner's sign-in for it), and for cleanup (`gitDir`) the read-only git server reading that folder,
+ * started with `node` (the connector's). Spaces (only ever inside a path) are written `\u0020`, in case Claude Code
+ * splits that option's value on spaces.
+ */
+export function readOnlyMcpConfig(servers, { gitDir = null, node = process.execPath, script = GIT_MCP_PATH } = {}) {
+  const mcpServers = {};
+  for (const s of servers) mcpServers[s.name] = { type: "http", url: s.url };
+  if (gitDir) mcpServers[GIT_SERVER] = { type: "stdio", command: node, args: [script, gitDir], env: {} };
+  return JSON.stringify({ mcpServers }).replaceAll(" ", "\\u0020");
+}
+
+/** The git server alone (tests, doctor). */
+export function gitMcpConfig(dir, opts = {}) {
+  return readOnlyMcpConfig([], { ...opts, gitDir: dir });
+}
+const DEFAULT_NAMES = Object.freeze(["tangence"]);
 /** `result.subtype` values Claude Code documents for a failed run; anything else is `result_error`. */
 export const RESULT_ERRORS = Object.freeze([
   "error_max_turns", "error_during_execution", "error_max_budget_usd", "error_max_structured_output_retries",
@@ -139,6 +171,22 @@ export function officialPlugin(pluginsText, marketplacesText) {
     && market[0].repo.toLowerCase() === OFFICIAL_PLUGIN.repo;
 }
 
+const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
+
+/**
+ * The official plugin's folder, from which a read-only run loads the Tangence skills (`--plugin-dir`; the run
+ * ignores the owner's settings, where the plugin is enabled): the `installPath` of an enabled `tangence@tangence`
+ * entry, when `officialPlugin` holds and that path is an absolute folder. Else null (the prompt's own steps apply).
+ */
+export function officialPluginDir(pluginsText, marketplacesText, { exists = isDir } = {}) {
+  if (!officialPlugin(pluginsText, marketplacesText)) return null;
+  for (const p of parseJsonArray(pluginsText).filter((e) => e.id === OFFICIAL_PLUGIN.id && e.enabled === true)) {
+    const dir = p.installPath;
+    if (typeof dir === "string" && path.isAbsolute(dir) && !/[\u0000-\u001f\u007f]/.test(dir) && exists(dir)) return dir;
+  }
+  return null;
+}
+
 /** An HTTP server on exactly the Tangence URL, by the listing. */
 const isHttpTangence = (e) => e.transport === "http" && isTangenceMcpUrl(e.url);
 
@@ -221,30 +269,53 @@ export function sessionIdFor(run) {
   return run?.kind === "continue" ? resumeSessionId(run) : uuidv5(run.id);
 }
 
-/** How a run works: `triage` (read-only), `plan` (headless plan mode, R9) or `work`. */
+/** How a run works: `triage` (read-only), `cleanup` (read-only, git through its tool), `plan` (R9) or `work`. */
 export function runMode(run) {
   if (run?.kind === "triage") return "triage";
+  if (run?.kind === "cleanup") return "cleanup";
   return run?.target?.plan_mode === true ? "plan" : "work";
 }
 
 /**
  * The argv for a run (R13), pure. `servers`: the Tangence server names from `claude mcp list`; `sessionId`: the new
  * session's id (a first run) — a `continue` run resumes `resumeSessionId(run)` instead (`--resume` alone: Claude Code
- * refuses `--session-id` with `--resume` unless forking). Throws `model_unavailable` / `agent_error` (start codes).
+ * refuses `--session-id` with `--resume` unless forking). `run.limits.max_turns`, when set, is `--max-turns`.
+ * Throws `model_unavailable` / `agent_error` (start codes).
+ *
+ * A read-only run (triage, cleanup) is held to its tools whatever the owner's settings allow (brief 05 step 6, D15):
+ * `--restricted` (no user, project or local settings file: none of their allow rules, hooks or plugins; file tools
+ * confined to the working folder; no command-running tool or WebFetch), `--tools` Read, Grep, Glob (and Skill with
+ * `pluginDir`), `--strict-mcp-config` with `mcpConfig` (`readOnlyMcpConfig`: the Tangence servers, and cleanup's git
+ * server) as its only MCP servers, `dontAsk`, and `READ_ONLY_DENY`. `pluginDir`: the official plugin's folder
+ * (`officialPluginDir`), loaded for its skills and readable for their linked pages.
  */
-export function claudeArgv(run, { servers = [], sessionId = null, strict = false } = {}) {
+export function claudeArgv(run, { servers = [], sessionId = null, strict = false, mcpConfig = null,
+  pluginDir = null } = {}) {
   const target = run?.target ?? {};
   const picked = pickModel(CLAUDE_CODE_CATALOG, target);
   if (!picked) throw startError("model_unavailable");
+  const mode = runMode(run);
+  const readOnly = mode === "triage" || mode === "cleanup";
+  if (readOnly) {
+    if (typeof mcpConfig !== "string") throw startError("agent_error", "mcp_config_missing");
+    let cfg = null;
+    try { cfg = JSON.parse(mcpConfig)?.mcpServers; } catch { cfg = null; }
+    if (!cfg || typeof cfg !== "object") throw startError("agent_error", "mcp_config_missing");
+    if (mode === "cleanup" && !Object.hasOwn(cfg, GIT_SERVER)) throw startError("agent_error", "git_server_missing");
+    if (pluginDir !== null && (typeof pluginDir !== "string" || !path.isAbsolute(pluginDir))) {
+      throw startError("agent_error");
+    }
+  }
+  const allowed = servers.map(mcpToolPrefix);
+  if (mode === "cleanup") allowed.push(GIT_TOOL_NAME);
   const argv = [
     "-p", "--output-format", "stream-json", "--verbose",
     "--model", picked.model, "--effort", picked.reasoning,
     "--permission-prompts", "none",
-    "--allowedTools", servers.map(mcpToolPrefix).join(","),
+    "--allowedTools", allowed.join(","),
   ];
   const deny = [];
-  const mode = runMode(run);
-  if (mode === "triage") {
+  if (readOnly) {
     argv.push("--permission-mode", "dontAsk");
     deny.push(...READ_ONLY_DENY);
   } else if (mode === "plan") {
@@ -252,8 +323,15 @@ export function claudeArgv(run, { servers = [], sessionId = null, strict = false
   } else {
     argv.push("--permission-mode", PERMISSION_MODES[target.autonomy] ?? PERMISSION_MODES.ask);
   }
-  if (target.use_subagents !== true) deny.push(...SUBAGENT_TOOLS);
+  if (!readOnly && target.use_subagents !== true) deny.push(...SUBAGENT_TOOLS);
   if (deny.length) argv.push("--disallowedTools", deny.join(","));
+  if (readOnly) {
+    argv.push("--restricted", "--tools", [...READ_ONLY_TOOLS, ...(pluginDir ? ["Skill"] : [])].join(","),
+      "--strict-mcp-config", "--mcp-config", mcpConfig);
+    if (pluginDir) argv.push("--plugin-dir", pluginDir, "--add-dir", pluginDir);
+  }
+  const { maxTurns } = runLimits(run);
+  if (maxTurns) argv.push("--max-turns", String(maxTurns));
   if (run?.kind === "continue") {
     const resume = resumeSessionId(run);
     if (!resume) throw startError("agent_error");
@@ -262,7 +340,7 @@ export function claudeArgv(run, { servers = [], sessionId = null, strict = false
     if (typeof sessionId !== "string" || !UUID_RE.test(sessionId)) throw startError("agent_error");
     argv.push("--session-id", sessionId);
   }
-  if (strict) argv.push("--strict-mcp-config");
+  if (strict && !readOnly) argv.push("--strict-mcp-config");
   return argv;
 }
 
@@ -351,13 +429,18 @@ export function createClaudeAdapter({
     return res.code === 0 ? parseMcpList(res.stdout) : null;
   }
 
-  /** The read-only plugin and marketplace listings, from the checkout → `officialPlugin`. */
+  /**
+   * The read-only plugin and marketplace listings, from the checkout → `{official, dir}`: `officialPlugin`, and the
+   * plugin's folder a read-only run loads the skills from (`officialPluginDir`).
+   */
   async function readOfficialPlugin(claude, dir, signal) {
     const [plugins, markets] = await Promise.all([
       exec(claude, ["plugin", "list", "--json"], { env, cwd: dir, timeoutMs: 11_000, signal }),
       exec(claude, ["plugin", "marketplace", "list", "--json"], { env, cwd: dir, timeoutMs: 11_000, signal }),
     ]);
-    return plugins.code === 0 && markets.code === 0 && officialPlugin(plugins.stdout, markets.stdout);
+    if (plugins.code !== 0 || markets.code !== 0) return { official: false, dir: null };
+    return { official: officialPlugin(plugins.stdout, markets.stdout),
+      dir: officialPluginDir(plugins.stdout, markets.stdout) };
   }
 
   async function readGet(claude, name, dir, signal) {
@@ -376,6 +459,8 @@ export function createClaudeAdapter({
 
   return {
     kind: KIND,
+    /** A cleanup run gets the read-only `git` tool and no shell (read-only-git.mjs): its prompt says so (gitTool). */
+    readOnlyGit: true,
 
     async probe() {
       const claude = resolveBin();
@@ -416,18 +501,40 @@ export function createClaudeAdapter({
       const wanted = mcpCandidates(here, homeKnown);
       const details = new Map(await Promise.all(wanted.map(async (n) => [n, await readGet(claude, n, workdir, signal)])));
       throwIfCancelled(signal);
-      const plugin = wanted.includes(OFFICIAL_PLUGIN.server) && await readOfficialPlugin(claude, workdir, signal);
+      const mode = runMode(run);
+      const readOnly = mode === "triage" || mode === "cleanup";
+      // A read-only run reads the plugin listing anyway: it loads the official plugin's skills itself.
+      const plugins = wanted.includes(OFFICIAL_PLUGIN.server) || readOnly
+        ? await readOfficialPlugin(claude, workdir, signal) : { official: false, dir: null };
       throwIfCancelled(signal);
-      const names = trustedServers(here, homeKnown, details, { plugin });
+      let names = trustedServers(here, homeKnown, details, { plugin: plugins.official });
       if (names.length === 0) throw startError("tangence_mcp_missing");
+      let mcpConfig = null;
+      if (readOnly) {
+        // Its only MCP servers are the ones `--mcp-config` names (`--strict-mcp-config`), so each Tangence server is
+        // written there as the owner configured it. Only an HTTP server can be: a stdio bridge's command line isn't
+        // known exactly (`mcp list` joins its arguments with spaces), so it doesn't count for a read-only run.
+        const http = names.map((n) => here.find((e) => e.name === n)).filter((e) => e && isHttpTangence(e));
+        if (http.length === 0) throw startError("tangence_mcp_missing", "mcp_bridge_read_only");
+        names = http.map((e) => e.name);
+        mcpConfig = readOnlyMcpConfig(http.map((e) => ({ name: e.name, url: e.url })),
+          { gitDir: mode === "cleanup" ? workdir : null });
+      }
+      // A cleanup run's git server: a server of the same tool prefix in the checkout's config (a repo's `.mcp.json`)
+      // could stand in for it, so the run is refused rather than allow its tools (`--strict-mcp-config` already
+      // leaves it out; this stays as a second wall).
+      if (mode === "cleanup" && here.some((e) => mcpToolPrefix(e.name) === mcpToolPrefix(GIT_SERVER))) {
+        throw startError("agent_error", "git_server_conflict");
+      }
       const sessionId = sessionIdFor(run);
-      const argv = claudeArgv(run, { servers: names, sessionId, strict: strictMcpRequested(env) });
+      const argv = claudeArgv(run, { servers: names, sessionId, strict: strictMcpRequested(env), mcpConfig,
+        pluginDir: readOnly ? plugins.dir : null });
       throwIfCancelled(signal);
       const handle = await runs.launch({
         runId: run.id, bin: claude, argv, cwd: workdir, input: ctx.prompt, outPath: ctx.outPath,
         env: ctx.env ?? env, spawn,
       });
-      prepare(handle, { planMode: runMode(run) === "plan", sessionId, names });
+      prepare(handle, { planMode: mode === "plan", sessionId, names });
       ctx.onSpawn?.({ pid: handle.pid, external: { session_id: sessionId } });
       return {
         external: { session_id: sessionId },

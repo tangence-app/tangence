@@ -248,3 +248,36 @@ test("openView/closeView: a leftover of the same run is replaced; close is idemp
     assert.throws(() => viewPath(home, "../../etc"), TypeError);
     assert.equal(await sweepViews({ home: path.join(tmp.dir, "nowhere") }), 0);
   });
+
+// ---- a cleanup run reads the same view (brief 05 step 5) -----------------------------------------------------------
+
+test("a cleanup reads origin/<default> as of the run in its own worktree; git through its tool; the checkout untouched",
+  { skip: !posix }, async (t) => {
+    const { adapter, seen } = spyAdapter();
+    const run = claimRun("7c", { kind: "cleanup", batch_id: null, task_ids: [], plan_mode: false,
+      limits: { max_deep_checks: 5, max_turns: 100, wall_minutes: 30 } });
+    const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], adapters: [{ ...adapter, readOnlyGit: true }] });
+    const { main } = parkedCheckout(path.dirname(h.checkout), h.checkout);
+    const before = snapshot(h.checkout);
+
+    await h.runner.start();
+    await h.runner.claim();
+    await h.runner.idle();
+
+    assert.equal(seen.length, 1);
+    const s = seen[0];
+    assert.equal(s.kind, "cleanup");
+    assert.equal(s.workdir, viewPath(h.home, run.run_id), "the agent works in the run's worktree");
+    assert.equal(s.app, "new\n");
+    assert.equal(s.head, main);
+    assert.ok(s.detached);
+    assert.match(s.remotes, /origin\/feat\/live/);
+    assert.match(s.prompt, /read-only copy of `origin\/main`, the default branch, fetched for this run/);
+    assert.match(s.prompt, /with the `git` tool, `\["branch", "-r"\]` lists the remote ones/);
+    assert.ok(!s.prompt.includes("with a shell"));
+    assert.equal(h.posted.at(-1).type, "succeeded");
+    assert.deepEqual(snapshot(h.checkout), before, "branch, HEAD, files, index and stashes as they were");
+    assert.equal(fs.existsSync(s.workdir), false, "the worktree is removed after the run");
+    assert.equal(worktrees(h.checkout), 1);
+    assertNoCanary(h.sink.lines);
+  });

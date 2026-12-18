@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   createCodexAdapter, codexArgv, mapCodexLine, parseFeatures, parseMcpJson, resumeThreadId, readLastMessage,
   trustedServers, codexCatalog, codexHome, readModelsCache, probeSandbox, codexNativeBin, sandboxDoctorLines,
-  apparmorProfile, runSandbox,
+  apparmorProfile, runSandbox, runMode as codexRunMode,
 } from "../src/adapters/codex.mjs";
 import { capture } from "../src/adapters/cli-tools.mjs";
 import { createRegistry } from "../src/adapters/index.mjs";
@@ -64,6 +64,8 @@ function argvCases() {
     work_full: codexArgv(batchRun({ autonomy: "full" }), o),
     work_ask: codexArgv(batchRun({ autonomy: "ask" }), o),
     triage: codexArgv(batchRun({ autonomy: "full", use_subagents: false }, { kind: "triage" }), o),
+    cleanup: codexArgv(batchRun({ autonomy: "full", use_subagents: true, plan_mode: true },
+      { kind: "cleanup", batch_id: null, limits: { max_deep_checks: 5, max_turns: 50, wall_minutes: 30 } }), o),
     plan: codexArgv(batchRun({ plan_mode: true, autonomy: "full" }), o),
     subagents_off: codexArgv(batchRun({ use_subagents: false }), o),
     subagents_off_v2_only: codexArgv(batchRun({ use_subagents: false }), { ...o, features: new Set(["multi_agent_v2"]) }),
@@ -872,4 +874,30 @@ test("codex triage: -C and the agent's cwd are the run's worktree (triage-view);
     assert.equal(rec.argv[rec.argv.indexOf("-C") + 1], workdir);
     assert.equal(rec.argv[rec.argv.indexOf("-s") + 1], "read-only");
     assert.deepEqual(listed, [workdir]);
+  });
+
+test("codex cleanup: starts like triage, -s read-only and never asks, in the run's view; git in the shell (every adapter)",
+  { skip: !posix }, async (t) => {
+    const s = setup(t);
+    const workdir = path.join(s.dir, "view");
+    fs.mkdirSync(workdir);
+    const env = fakeCliEnv(s.dir, { record: s.record, lines: lines("success") }, { HOME: s.dir });
+    const a = createCodexAdapter({ bin: s.bin, exec: mcpExec, env, home: s.home, pollMs: 20 });
+    assert.notEqual(a.readOnlyGit, true, "no git tool: the prompt sends it to the shell");
+    await a.probe();
+    const run = batchRun({ autonomy: "full", use_subagents: true, plan_mode: true }, { id: ids.run("c1"),
+      kind: "cleanup", batch_id: null, task_ids: [], limits: { max_deep_checks: 5, max_turns: 50, wall_minutes: 30 } });
+    assert.equal(codexRunMode(run), "triage");
+    assert.equal(runSandbox(run), "read-only", "whatever the target's autonomy");
+    const started = await a.start(run, { checkout: s.checkout, workdir, prompt: "p",
+      outPath: path.join(s.runs, `${run.id}.out`), env });
+    await collect(a.events(started.handle));
+    const rec = JSON.parse(fs.readFileSync(s.record, "utf8"));
+    assert.equal(fs.realpathSync(rec.cwd), fs.realpathSync(workdir), "the view, never the checkout");
+    assert.equal(rec.argv[rec.argv.indexOf("-C") + 1], workdir);
+    assert.equal(rec.argv[rec.argv.indexOf("-s") + 1], "read-only");
+    assert.ok(rec.argv.includes('approval_policy="never"'));
+    assert.ok(!rec.argv.includes("resume"));
+    assert.ok(rec.argv.includes("agents.enabled=false"), "never subagents, whatever use_subagents says");
+    assert.equal(started.handle.planMode, false, "never plan mode");
   });

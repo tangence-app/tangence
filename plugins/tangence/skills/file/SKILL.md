@@ -83,6 +83,7 @@ asked.
   `files`: the repo-relative paths; a plan, PR or doc goes in `links`.
 - **File it under the work.** `discovered_from`: the task you were working on, when there is one. `parent_id`: when
   the new task is part of a bigger one. `related_to`: other tasks of the project it relates to.
+  A `wait` or `human` task about your own task goes under that task's parent. Agents never create parents.
 - **Group.** Several findings of one kind go in one task, a checklist line each: the budget is small.
 - **Don't search first: the create checks.** An item that looks like an open or recent task comes back `skipped`
   with `check_similar` and the closest matches. Read them (`get_tasks`), then add your finding to one of them

@@ -3,17 +3,17 @@
 Tangence is where a solo founder keeps every bug, tweak and idea for their product. This repo connects your coding
 agent to it. Your agent reads what you captured, checks each task against the code, and routes it: delegate to an
 agent, schedule (a plan first, or your decision), do it yourself, or keep as an idea. Tangence groups the delegated
-tasks into small batches. A session takes a batch, does the work, asks you when a decision comes up, and leaves each
+tasks into small batches, and keeps agents' tasks under parents. A session takes a batch, does the work, asks you when a decision comes up, and leaves each
 task In review until its PR is merged. You keep your attention on the decisions.
 
-It holds the Claude Code plugin (also readable by Codex), the four skills behind that loop, the `tangence` command
+It holds the Claude Code plugin (also readable by Codex), the five skills behind that loop, the `tangence` command
 line that lets you send work to your own computer, and the entry for the official MCP Registry. The server itself is remote: `https://mcp.tangence.app/mcp`. You log in through your
 browser; there's no API key to copy.
 
 ## Connect your agent
 
-**Claude Code, with the plugin** (the MCP server plus the `/tangence:triage`, `/tangence:work`, `/tangence:tick`
-and `/tangence:file` skills):
+**Claude Code, with the plugin** (the MCP server plus the `/tangence:triage`, `/tangence:work`, `/tangence:tick`,
+`/tangence:file` and `/tangence:cleanup` skills):
 
 ```
 /plugin marketplace add tangence-app/tangence
@@ -105,7 +105,7 @@ connection; on a read-only connection they return a message saying how to reconn
 | `list_asks` | read | Your answers to the agent's asks |
 | `create_tasks` | write | Add up to 20 tasks, each with a reason; one like an existing task comes back for a second look |
 | `update_tasks` | write | Change up to 50 tasks: text, route, state, checklist ticks, links, dates, parent; drop with a reason |
-| `triage_tasks` | write | Assess untriaged tasks with a note, route, priority, labels, blockers and branch; drop agent noise; batch tasks that go together |
+| `triage_tasks` | write | Assess untriaged tasks with a note, route, priority, labels, blockers and branch; drop agent noise; group agents' tasks under parents; batch your tasks that go together |
 | `start_batch` | write | Claim an approved batch so no other agent takes it |
 | `check_in` | write | Record where the session on a batch works (repo, branch, worktree, session ids), so other agents can reach it |
 | `complete_tasks` | write | Finish tasks with a summary and where the work went: In review until merged, or done |
@@ -113,6 +113,9 @@ connection; on a read-only connection they return a message saying how to reconn
 | `ask` | write | Ask you a question, a choice, a review or an approval |
 | `delete_tasks` | write | Delete up to 20 tasks filed by mistake; each needs its current title |
 | `undo_changes` | write | Undo a change set this connection made in the last 7 days |
+| `upload_images` | write | Get one upload link per image, to attach screenshots to a task, a completion or an ask |
+| `cleanup_board` | read | One project's board for a cleanup: open tasks (yours and agents'), recent closes, batches, asks, and what changed |
+| `cleanup_tasks` | write | Record a cleanup as one change set: close shipped tasks, drop or merge agents' noise, group, clean batches, ask you about yours |
 
 Tools that change or delete existing tasks are marked destructive, so clients that ask for approval ask before
 running them. Every write is recorded in Tangence with the agent that made it.
@@ -129,11 +132,14 @@ running them. Every write is recorded in Tangence with the agent that made it.
    filed a task with is a suggestion it confirms or changes; a route you set stays. It also sets a priority,
    labels, hard blockers, the parent task and, for work on an in-flight branch, that branch. Noise an agent filed
    is dropped; a task you wrote that looks done already gets a decision hold and a question to you;
-4. batches ready delegated tasks that go together (2 to 5: the same parent, branch or files, or a blocker chain);
-   a lone ready task needs no batch;
+4. puts agents' tasks under a parent that fits, or under a new one named as you'd say it when 2 or more share an
+   outcome, and batches your ready delegated tasks that go together (2 to 5: the same parent, branch or files, or a
+   blocker chain); a lone ready task needs no batch;
 5. reports back. It never edits code while routing.
 
-**Batches.** Triage batches the tasks that go together; Tangence queues each other ready task on its own. By
+**Batches.** Triage batches your tasks that go together; Tangence queues each other ready task on its own. Agents'
+tasks go one at a time or with their parent: Send on a parent sends it and its open sub-tasks as one run, and
+approving a plan sends its parent with the planned steps. By
 default, what triage made ready goes to agents without a tap. The project setting can keep agents' tasks, even ones
 you asked an agent to file, for your approval, or hold everything until you send it.
 
@@ -235,7 +241,7 @@ the CLI stores, and how to remove it: [`cli/README.md`](cli/README.md).
 | Tangence tools don't show up | Restart the agent or reload plugins. In Cursor, turn the server on in MCP settings |
 | Write tools say the connection is read-only | Revoke the agent in Settings → Account → Connected agents, connect again and pick Read and write |
 | Claude Code asks you to approve a project server | Expected for a committed `.mcp.json`. Approve it, or reset with `claude mcp reset-project-choices` |
-| The tick or `/tangence:work` finds no batch | A batch with tasks an agent filed waits for your approval in Tangence, and only a batch for a repo in this checkout is taken. `list_projects` shows what is pending |
+| The tick or `/tangence:work` finds no batch | A task an agent filed waits for your approval in Tangence when the project says so, and only a batch for a repo in this checkout is taken. `list_projects` shows what is pending |
 | A subagent's `create_tasks` is refused by a hook | Expected: subagents don't file tasks, plan steps aside. They list leftovers in their report, and the agent that started them decides |
 | Claude Code on Windows shows a hook error on `create_tasks` | The plugin's hook is a `sh` script and needs Git Bash ([Git for Windows](https://git-scm.com/downloads/win)). Without it the call goes on, and the server's rules still apply |
 | The agent works in the wrong project | Add `Tangence project: <id>` to the repo's `CLAUDE.md` or `AGENTS.md` (`list_projects` shows the ids) |
