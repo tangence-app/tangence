@@ -2,7 +2,7 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
-## 2.7.0 (unreleased)
+## 2.7.0 (2026-12-18)
 
 Batches are the owner's, agents' tasks go under parents, and a weekly cleanup keeps the board readable. Needs the
 Tangence server with the cleanup tools (`triage_tasks` with `new_parents`, a batch's `sent_as` and `not_included`,
