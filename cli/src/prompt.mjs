@@ -4,6 +4,7 @@
 // by where an answer to it reaches them in Tangence (no one reads a sent run's session, and Tangence never gets its
 // transcript). The sender is the signed-in user who sent the run to their own machine: the workspace's owner or a
 // member who may approve the batch.
+import path from "node:path";
 
 export class PromptError extends Error {
   constructor(code, message) {
@@ -14,7 +15,7 @@ export class PromptError extends Error {
 }
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
-/** The kinds that only read code: plan mode never applies, and the run reads a view of the default branch. */
+/** The kinds that only read code: plan mode never applies, and the prompt holds the run to reading (readLine). */
 export const READ_ONLY_KINDS = Object.freeze(["triage", "cleanup"]);
 export const NOTE_MAX_CHARS = 2000;
 /** Adapters whose plan waits in the session for the owner (T3 Code); the others plan headless (R9). */
@@ -53,18 +54,6 @@ export const LINES = Object.freeze({
     + "of the `triage_tasks` assessment it concerns (or of the first one).",
   replyCleanup: "Anything the note asks you to say or answer goes where the sender reads it in Tangence: the "
     + "`evidence` of the `cleanup_tasks` action it concerns (or of the first one).",
-  // A cleanup run on Claude Code has no shell: git only through the connector's read-only git tool (read-only-git.mjs).
-  cleanupGit: "You have no shell. For git, call the `git` tool of the `tangence-git` server with the arguments as a "
-    + "list, without `git`: `{\"args\": [\"log\", \"--oneline\", \"-20\", \"origin/main\"]}`. It runs in your "
-    + "working folder and only reads: log, show, diff, grep, branch -r, cherry, patch-id, range-diff, merge-base, "
-    + "rev-parse, rev-list, ls-tree, cat-file. A refused call says why. Its `gh` tool reads the repo's CI the same "
-    + "way: `{\"args\": [\"run\", \"list\", \"--branch=main\", \"--limit=5\"]}`, then `[\"run\", \"view\", "
-    + "\"<run id>\", \"--log-failed\"]`.",
-  // A cleanup run on an adapter without that tool (Codex, T3 Code): git in its shell, held to reading by this line.
-  cleanupGitShell: "For git, use the shell in your working folder, with read-only commands only: log, show, diff, "
-    + "grep, branch -r, cherry, patch-id, range-diff, merge-base, rev-parse, rev-list, ls-tree, cat-file. Never run "
-    + "one that writes: no commit, checkout, switch, reset, stash, merge, rebase, push or fetch, and no file edit. "
-    + "For CI, `gh run list` and `gh run view` (with `--log-failed` or `--json`) only; no other gh command.",
   // Claude Code and Codex start in the owner's own checkout (review 05 #2); T3 Code makes a worktree.
   ownCheckout: "You run in the owner's own checkout: before any change, run `git status --porcelain`. If it prints "
     + "anything, change nothing: `release_tasks` with route `delegate` and the reason, then stop. Switch branches "
@@ -96,23 +85,40 @@ export function sessionLine(session) {
 
 const BRANCH = /^[A-Za-z0-9._/-]{1,200}$/;
 
+const plainBranchName = (b) => typeof b === "string" && BRANCH.test(b) && !b.includes("..") && !b.startsWith("-");
+
 /**
- * The line that tells a triage or cleanup agent what it reads (runner.mjs, triage-view.mjs): its folder is a
- * detached worktree at `origin/<branch>`, fetched for this run (`fetched` false: the fetch failed, so as last
- * fetched). "" without a view (the agent reads the checkout as it is) or for a branch name that isn't plain.
- * `gitTool`: git is the read-only `git` tool (a cleanup run on Claude Code), else the shell.
+ * The line that holds a triage or cleanup agent to reading (runner.mjs), on every adapter: it runs in the owner's own
+ * checkout with a shell, so this line is what keeps it from touching their work. It tells shipped (`origin/<branch>`,
+ * the default branch) from work in progress (local commits, the other worktrees). `branch`: the slot's default branch;
+ * one that isn't a plain name (or none) is named by `origin/HEAD`.
  */
-export function viewLine(view, { gitTool = false } = {}) {
-  const branch = view?.branch;
-  if (typeof branch !== "string" || !BRANCH.test(branch) || branch.includes("..") || branch.startsWith("-")) return "";
-  const when = view.fetched === false ? "as last fetched (this run's fetch failed)" : "fetched for this run";
-  const how = gitTool
-    ? "with the `git` tool, `[\"branch\", \"-r\"]` lists the remote ones and `[\"show\", \"origin/<branch>:<path>\"]` "
-      + "reads a file on one."
-    : "with a shell, `git branch -r` lists the remote ones and `git show origin/<branch>:<path>` reads a file on one.";
-  return `Your working folder is a read-only copy of \`origin/${branch}\`, the default branch, ${when}: read the `
-    + "code there, not on the branch the owner's checkout is on. The active feature branches are `get_project`'s "
-    + `\`worktrees\`; ${how}`;
+export function readLine(branch = null) {
+  const plain = plainBranchName(branch);
+  const ref = plain ? `origin/${branch}` : "origin/HEAD";
+  const shipped = plain ? `\`${ref}\`` : `the default branch (\`${ref}\`)`;
+  return "You run in the owner's own checkout, where they and other agents may have work in progress. Only read: "
+    + "edit no file and change no git state, here or in any other folder (no commit, checkout, switch, stash, reset, "
+    + "merge, rebase, pull or push); `git fetch` is fine. Shipped means on " + shipped + ": `git fetch`, then read "
+    + `it with git (\`git log ${ref}\`, \`git show origin/<branch>:<path>\`, \`git branch -r --contains <sha>\`). `
+    + "Local commits not pushed yet and the other worktrees (`git worktree list`) show work in progress. For CI: "
+    + "`gh run list`, `gh run view <id> --log-failed`.";
+}
+
+const REPO = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/;
+
+/**
+ * The line that lists the owner's other checkouts on this machine (`{repo, path}`, runner.mjs: the connector's other
+ * slots), which a triage or cleanup agent may read too. Only an `owner/name` repo at an absolute path with no backtick
+ * or control character is listed; "" when none is left.
+ */
+export function checkoutsLine(checkouts) {
+  const ok = (Array.isArray(checkouts) ? checkouts : []).filter((c) => c && typeof c.repo === "string"
+    && REPO.test(c.repo) && typeof c.path === "string" && c.path.length <= 1000 && path.isAbsolute(c.path)
+    && !/[`\p{Cc}]/u.test(c.path));
+  if (!ok.length) return "";
+  return "The owner's other checkouts on this machine, which you may read too (reading only, as above): "
+    + ok.map((c) => `\`${c.repo}\` at \`${c.path}\``).join(", ") + ".";
 }
 
 /**
@@ -165,6 +171,24 @@ function readOrder(batchId, projectId) {
     + `\`${projectId}\`, where batch \`${batchId}\` is listed) and its tasks with \`get_tasks\`. ${LINES.data}`;
 }
 
+const capInt = (v, max) => (Number.isInteger(v) && v > 0 && v <= max ? v : null);
+
+/**
+ * A claimed run's hard caps (`run.limits`, cleanup runs; null or absent on other kinds and from an older backend):
+ * `{maxDeepChecks, maxTurns, wallMinutes}`, each a positive integer or null when missing or malformed (the runner's
+ * wall time, Claude Code's `--max-turns`).
+ */
+export function runLimits(run) {
+  const l = run?.limits;
+  if (!l || typeof l !== "object" || Array.isArray(l)) return { maxDeepChecks: null, maxTurns: null, wallMinutes: null };
+  return {
+    maxDeepChecks: Number.isInteger(l.max_deep_checks) && l.max_deep_checks >= 0 && l.max_deep_checks <= 10_000
+      ? l.max_deep_checks : null,
+    maxTurns: capInt(l.max_turns, 100_000),
+    wallMinutes: capInt(l.wall_minutes, 7 * 24 * 60),
+  };
+}
+
 /** A cleanup run's budget line: how many tasks it checks against code or history (`limits.max_deep_checks`). */
 export function deepCheckLine(limits) {
   const n = limits?.max_deep_checks;
@@ -180,12 +204,11 @@ export function deepCheckLine(limits) {
  *   (cleanup), target: {adapter, plan_mode, use_subagents}}
  * @param {object} [o]
  * @param {{client: string, id: string}|null} [o.session]  the session id the adapter fixed before the start
- * @param {{branch: string, fetched: boolean}|null} [o.view]  a triage or cleanup run's worktree at `origin/<branch>`
- * @param {boolean} [o.gitTool]  the adapter gives a cleanup run the read-only `git` tool and no shell (Claude Code,
- *   `adapter.readOnlyGit`); false: git is read in the shell
+ * @param {string|null} [o.defaultBranch]  a triage or cleanup run's default branch (the slot's), for `readLine`
+ * @param {{repo: string, path: string}[]} [o.checkouts]  the owner's other checkouts here, for `checkoutsLine`
  * @returns {string}
  */
-export function buildPrompt(run, { session = null, view = null, gitTool = false } = {}) {
+export function buildPrompt(run, { session = null, defaultBranch = null, checkouts = [] } = {}) {
   if (!run || typeof run !== "object") throw new PromptError("bad_run", "no run");
   const kind = run.kind;
   const projectId = id(run.project_id, "project_id");
@@ -271,8 +294,9 @@ export function buildPrompt(run, { session = null, view = null, gitTool = false 
       + "looks obsolete goes to schedule with hold \"decision\" and a `triage_drop` ask. "
       + LINES.data);
     parts.push(LINES.safety);
-    const reads = viewLine(view);
-    if (reads) parts.push(reads);
+    parts.push(readLine(defaultBranch));
+    const others = checkoutsLine(checkouts);
+    if (others) parts.push(others);
   } else if (kind === "cleanup") {
     reply = LINES.replyCleanup;
     const runId = typeof run.run_id === "string" && ID.test(run.run_id) ? run.run_id : null;
@@ -280,10 +304,9 @@ export function buildPrompt(run, { session = null, view = null, gitTool = false 
       + LINES.nobody);
     const budget = deepCheckLine(run.limits);
     if (budget) parts.push(budget);
-    const tool = gitTool === true;
-    parts.push(tool ? LINES.cleanupGit : LINES.cleanupGitShell);
-    const reads = viewLine(view, { gitTool: tool });
-    if (reads) parts.push(reads);
+    parts.push(readLine(defaultBranch));
+    const others = checkoutsLine(checkouts);
+    if (others) parts.push(others);
     parts.push("Without the Tangence cleanup skill, use the Tangence MCP tools: `cleanup_board` with project_id "
       + `\`${projectId}\` to read the board, then one \`cleanup_tasks\` call with ${runId ? `run_id \`${runId}\`, ` : ""}`
       + "the board's `as_of` and all your actions, each with its evidence. A refused action carries a hint: follow "

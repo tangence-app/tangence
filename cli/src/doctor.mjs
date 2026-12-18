@@ -9,7 +9,6 @@ import { probeAdapters } from "./manifest.mjs";
 import { describeState } from "./service.mjs";
 import { terminalSafe } from "./pair.mjs";
 import { lockHolder } from "./lock.mjs";
-import { probeGit } from "./read-only-git.mjs";
 
 export const MIN_NODE = [22, 4];
 /** How to add the Tangence MCP to each agent (05's adapters may return their own `setup_command` in the probe). */
@@ -63,7 +62,7 @@ const MARK = { ok: "ok  ", warn: "warn", fail: "FAIL", info: "-   " };
  */
 export async function runDoctor({
   home, api, registry, out, service, nodeVersion = process.versions.node, probe = upgradeProbe, git = runGit,
-  probeTimeoutMs = 15_000, gitProbe = probeGit,
+  probeTimeoutMs = 15_000,
   connectorLive = async () => lockHolder(home) !== null || (await service().catch(() => null))?.state === "running",
 }) {
   let failed = false;
@@ -204,19 +203,6 @@ export async function runDoctor({
   }
   for (const kind of ADAPTER_KINDS) {
     if (!byKind.has(kind)) line("info", `${kind}: not supported by this version yet.`);
-  }
-  // Cleanup runs on every available agent read the repo's history: git must be on PATH. Claude Code reads it through
-  // the read-only `git` tool, whose range-diff needs a git new enough to keep the repo's attributes out.
-  const here = probes.filter((p) => byKind.has(p.kind) && cfg.adapters?.[p.kind] !== false && p.available)
-    .map((p) => byKind.get(p.kind));
-  if (here.length) {
-    let g = null;
-    try { g = await gitProbe(process.env); } catch { g = null; }
-    if (!g?.git) line("warn", "git wasn't found on PATH: cleanup runs can't read the repo's history.");
-    else if (!g.attrTree && here.some((a) => a.readOnlyGit === true)) {
-      line("info", `git ${g.version ? g.version.join(".") : "(version unknown)"}: cleanup runs here can't use range-diff `
-        + "(it needs git 2.46 or later, to read attributes from an empty tree).");
-    }
   }
 
   // 6. Service

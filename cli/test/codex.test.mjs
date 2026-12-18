@@ -97,9 +97,13 @@ test("codex argv: invariants the goldens rely on", () => {
       assert.ok(argv.indexOf("-s") < r && argv.indexOf("-C") < r, `${name}: -s and -C before resume`);
       assert.equal(argv[r + 1], THREAD);
     }
-    if (!name.startsWith("work_") && !name.startsWith("continue") && !name.startsWith("ultra") && name !== "default_model"
-      && !name.startsWith("subagents")) {
+    if (name === "plan" || name === "continue_changes") {
       assert.equal(argv[argv.indexOf("-s") + 1], "read-only", `${name}: read-only`);
+    }
+    if (name === "triage" || name === "cleanup") {
+      // Their autonomy's sandbox (the runner gives them `full`): the network for `git fetch` and `gh`.
+      assert.equal(argv[argv.indexOf("-s") + 1], "danger-full-access", name);
+      assert.ok(argv.includes("agents.enabled=false"), `${name}: never subagents`);
     }
   }
   assert.throws(() => codexArgv(batchRun({ model: "claude-opus-5-5" }), { checkout: "c", lastPath: "l" }), { code: "model_unavailable" });
@@ -659,7 +663,11 @@ test("probeSandbox: a pass, bubblewrap refused a namespace, another failure, no 
   assert.deepEqual(await probeSandbox("codex", { exec: async () => { throw new Error("never run"); }, platform: "win32" }),
     { ok: null, reason: "unsupported" });
   assert.equal(runSandbox(batchRun({ autonomy: "full" })), "danger-full-access");
-  assert.equal(runSandbox(batchRun({ autonomy: "full" }, { kind: "triage" })), "read-only");
+  // Triage and cleanup: their autonomy's sandbox, plan mode or not; a batch in plan mode reads only.
+  assert.equal(runSandbox(batchRun({ autonomy: "full" }, { kind: "triage" })), "danger-full-access");
+  assert.equal(runSandbox(batchRun({ autonomy: "full", plan_mode: true }, { kind: "cleanup" })), "danger-full-access");
+  assert.equal(runSandbox(batchRun({ autonomy: "edits" }, { kind: "triage" })), "workspace-write");
+  assert.equal(runSandbox(batchRun({ autonomy: "full", plan_mode: true })), "read-only");
 });
 
 /**
@@ -851,11 +859,9 @@ test("codex checkInId: only a continue run's thread is known before the start (F
   assert.equal(a.checkInId(batchRun({}, { kind: "continue" })), null);
 });
 
-test("codex triage: -C and the agent's cwd are the run's worktree (triage-view); servers read from there",
-  { skip: !posix }, async (t) => {
+test("codex triage: -C and the agent's cwd are the owner's checkout; servers read from there", { skip: !posix },
+  async (t) => {
     const s = setup(t);
-    const workdir = path.join(s.dir, "view");
-    fs.mkdirSync(workdir);
     const env = fakeCliEnv(s.dir, { record: s.record, lines: lines("success") }, { HOME: s.dir });
     const listed = [];
     const exec = async (b, args, opts) => {
@@ -865,37 +871,34 @@ test("codex triage: -C and the agent's cwd are the run's worktree (triage-view);
     const a = createCodexAdapter({ bin: s.bin, exec, env, home: s.home, pollMs: 20 });
     await a.probe();
     listed.length = 0;
-    const run = batchRun({}, { id: ids.run("c9"), kind: "triage", batch_id: null });
-    const started = await a.start(run, { checkout: s.checkout, workdir, prompt: "p",
-      outPath: path.join(s.runs, `${run.id}.out`), env });
+    const run = batchRun({ autonomy: "full" }, { id: ids.run("c9"), kind: "triage", batch_id: null });
+    const started = await a.start(run, { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${run.id}.out`),
+      env });
     await collect(a.events(started.handle));
     const rec = JSON.parse(fs.readFileSync(s.record, "utf8"));
-    assert.equal(fs.realpathSync(rec.cwd), fs.realpathSync(workdir));
-    assert.equal(rec.argv[rec.argv.indexOf("-C") + 1], workdir);
-    assert.equal(rec.argv[rec.argv.indexOf("-s") + 1], "read-only");
-    assert.deepEqual(listed, [workdir]);
+    assert.equal(fs.realpathSync(rec.cwd), fs.realpathSync(s.checkout));
+    assert.equal(rec.argv[rec.argv.indexOf("-C") + 1], s.checkout);
+    assert.equal(rec.argv[rec.argv.indexOf("-s") + 1], "danger-full-access");
+    assert.deepEqual(listed, [s.checkout]);
   });
 
-test("codex cleanup: starts like triage, -s read-only and never asks, in the run's view; git in the shell (every adapter)",
+test("codex cleanup: starts like triage, in the owner's checkout, at its autonomy's sandbox, never asks or plans",
   { skip: !posix }, async (t) => {
     const s = setup(t);
-    const workdir = path.join(s.dir, "view");
-    fs.mkdirSync(workdir);
     const env = fakeCliEnv(s.dir, { record: s.record, lines: lines("success") }, { HOME: s.dir });
     const a = createCodexAdapter({ bin: s.bin, exec: mcpExec, env, home: s.home, pollMs: 20 });
-    assert.notEqual(a.readOnlyGit, true, "no git tool: the prompt sends it to the shell");
     await a.probe();
     const run = batchRun({ autonomy: "full", use_subagents: true, plan_mode: true }, { id: ids.run("c1"),
       kind: "cleanup", batch_id: null, task_ids: [], limits: { max_deep_checks: 5, max_turns: 50, wall_minutes: 30 } });
     assert.equal(codexRunMode(run), "triage");
-    assert.equal(runSandbox(run), "read-only", "whatever the target's autonomy");
-    const started = await a.start(run, { checkout: s.checkout, workdir, prompt: "p",
-      outPath: path.join(s.runs, `${run.id}.out`), env });
+    assert.equal(runSandbox(run), "danger-full-access", "full: the network for git fetch and gh");
+    const started = await a.start(run, { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, `${run.id}.out`),
+      env });
     await collect(a.events(started.handle));
     const rec = JSON.parse(fs.readFileSync(s.record, "utf8"));
-    assert.equal(fs.realpathSync(rec.cwd), fs.realpathSync(workdir), "the view, never the checkout");
-    assert.equal(rec.argv[rec.argv.indexOf("-C") + 1], workdir);
-    assert.equal(rec.argv[rec.argv.indexOf("-s") + 1], "read-only");
+    assert.equal(fs.realpathSync(rec.cwd), fs.realpathSync(s.checkout), "the owner's checkout");
+    assert.equal(rec.argv[rec.argv.indexOf("-C") + 1], s.checkout);
+    assert.equal(rec.argv[rec.argv.indexOf("-s") + 1], "danger-full-access");
     assert.ok(rec.argv.includes('approval_policy="never"'));
     assert.ok(!rec.argv.includes("resume"));
     assert.ok(rec.argv.includes("agents.enabled=false"), "never subagents, whatever use_subagents says");

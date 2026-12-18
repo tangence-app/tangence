@@ -26,7 +26,7 @@ import { capture, findBin, parseVersion } from "./cli-tools.mjs";
 import { loadConnector, paths, readJson, writeJsonAtomic, ensureDir } from "../config.mjs";
 import { gitDefaultBranch, plainBranch, runGit } from "../repos.mjs";
 
-// Shared with the runner's triage view (repos.mjs); exported here too, where they started.
+// They live in repos.mjs now; exported here too, where they started.
 export { gitDefaultBranch, plainBranch };
 import { isAlive } from "../spawn.mjs";
 import { terminalSafe } from "../pair.mjs";
@@ -382,7 +382,7 @@ export function launchChoice(catalog, run) {
   // The level asked (already capped to max_autonomy), else the highest one below it the provider supports. Triage and
   // cleanup only read the board: the highest mode the provider offers, up to `full`, whatever the target says. T3
   // Code no longer sets its agents' permissions by mode, so a lower cap may find no level at all; the prompt holds
-  // them to reading (prompt.mjs LINES.safety).
+  // them to reading (prompt.mjs `readLine`). The runner applies the same policy on every adapter.
   const readOnly = READ_ONLY_KINDS.includes(run?.kind);
   let want = readOnly ? "full" : LEVELS.includes(target.autonomy) ? target.autonomy : "auto";
   const level = LEVELS.slice(0, LEVELS.indexOf(want) + 1).reverse().find((l) => p.autonomy.includes(l));
@@ -455,19 +455,15 @@ export function threadLinks(origin, environmentId, threadId) {
 /**
  * The launch payload (R12 step 6). A batch's worktree starts from `origin/<default branch>`, never the checkout's
  * current HEAD (a feature branch the owner is on isn't the batch's base, review 05 #13): without a default branch
- * it throws `agent_error`/`default_branch_unknown`. A triage or cleanup thread works in the worktree the runner made
- * of the default branch (`workdir`, triage-view.mjs), bound as an existing worktree; without one, a triage works at
- * the project root and a cleanup throws `agent_error`/`no_view` (never the live checkout).
+ * it throws `agent_error`/`default_branch_unknown`. A triage or cleanup thread works at the project root, the owner's
+ * checkout itself; its prompt holds it to reading.
  */
-export function launchPayload(run, { projectId, choice, prompt, defaultBranch = null, threadId, workdir = null }) {
+export function launchPayload(run, { projectId, choice, prompt, defaultBranch = null, threadId }) {
   const readOnly = READ_ONLY_KINDS.includes(run.kind);
   const branch = plainBranch(defaultBranch);
   if (!readOnly && !branch) throw new T3Error("agent_error", "default_branch_unknown");
-  const view = typeof workdir === "string" && path.isAbsolute(workdir) ? workdir : null;
-  if (run.kind === "cleanup" && !view) throw new T3Error("agent_error", "no_view");
-  const workspaceStrategy = !readOnly
-    ? { type: "worktree", baseRef: `origin/${branch}`, startFromOrigin: true }
-    : view ? { type: "existing_worktree", worktreePath: view } : { type: "root" };
+  const workspaceStrategy = readOnly ? { type: "root" }
+    : { type: "worktree", baseRef: `origin/${branch}`, startFromOrigin: true };
   const title = run.kind === "triage" ? `Tangence triage ${run.project_id}`
     : run.kind === "cleanup" ? `Tangence cleanup ${run.project_id}` : `Tangence batch ${run.batch_id}`;
   return {
@@ -1048,8 +1044,7 @@ export function createT3Adapter({
           const defaultBranch = readOnly ? null
             : plainBranch(slot?.default_branch) ?? await gitDefaultBranch(ctx.checkout, { git });
           throwIfCancelled(signal);
-          const workdir = readOnly && ctx.workdir && ctx.workdir !== ctx.checkout ? ctx.workdir : null;
-          const payload = launchPayload(run, { projectId, choice, prompt: ctx.prompt, threadId, defaultBranch, workdir });
+          const payload = launchPayload(run, { projectId, choice, prompt: ctx.prompt, threadId, defaultBranch });
           ctx.onSpawn?.({ external: { thread_id: threadId } });
           let result;
           try {

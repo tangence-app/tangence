@@ -364,14 +364,7 @@ test("start: triage at the project root; an archived project is unarchived; erro
   const run = makeRun({ kind: "triage", batch_id: null, target: { provider_instance_id: "codex", autonomy: "full", plan_mode: true } });
   const r = await a.start(run, { checkout, prompt: "triage" });
   const launch = t3.threads.get(r.external.thread_id).launches[0];
-  assert.deepEqual(launch.workspaceStrategy, { type: "root" });
-  const workdir = path.join(dir, "view");
-  const r2 = await a.start({ ...run, id: ids.run("d9") }, { checkout, workdir, prompt: "triage" });
-  const launch2 = t3.threads.get(r2.external.thread_id).launches[0];
-  assert.deepEqual(launch2.workspaceStrategy, { type: "existing_worktree", worktreePath: workdir },
-    "the runner's worktree of the default branch");
-  assert.equal(launch2.projectId, "p1", "the project stays the checkout's");
-  r2.handle.abandoned = true;
+  assert.deepEqual(launch.workspaceStrategy, { type: "root" }, "the owner's checkout itself");
   assert.equal(launch.projectId, "p1");
   assert.equal(launch.interactionMode, "default");
   assert.equal(launch.runtimeMode, "full-access", "triage: the highest mode the provider offers, whatever the target");
@@ -628,24 +621,16 @@ test("launchPayload: never the checkout's HEAD; without a plain default branch a
     assert.throws(() => launchPayload(run, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: bad }),
       { code: "agent_error", detail: "default_branch_unknown" }, String(bad));
   }
-  assert.deepEqual(launchPayload(makeRun({ kind: "triage" }), { projectId: "p", choice, prompt: "x", threadId: "t" }).workspaceStrategy,
-    { type: "root" });
-  // A triage run's worktree of the default branch (triage-view.mjs): bound as is, never a new branch.
-  assert.deepEqual(launchPayload(makeRun({ kind: "triage" }), { projectId: "p", choice, prompt: "x", threadId: "t",
-    workdir: "/srv/tangence/triage/run_1" }).workspaceStrategy,
-    { type: "existing_worktree", worktreePath: "/srv/tangence/triage/run_1" });
-  assert.deepEqual(launchPayload(makeRun({ kind: "triage" }), { projectId: "p", choice, prompt: "x", threadId: "t",
-    workdir: "relative/path" }).workspaceStrategy, { type: "root" });
-  // A cleanup works like triage, in the runner's view, never the live checkout and never a branch of its own.
-  const cleanup = makeRun({ kind: "cleanup", batch_id: null, task_ids: [] });
-  const payload = launchPayload(cleanup, { projectId: "p", choice, prompt: "x", threadId: "t",
-    workdir: "/srv/tangence/triage/run_2" });
-  assert.deepEqual(payload.workspaceStrategy, { type: "existing_worktree", worktreePath: "/srv/tangence/triage/run_2" });
-  assert.equal(payload.title, `Tangence cleanup ${cleanup.project_id}`);
-  for (const workdir of [null, "relative/path"]) {
-    assert.throws(() => launchPayload(cleanup, { projectId: "p", choice, prompt: "x", threadId: "t", workdir,
-      defaultBranch: "main" }), { code: "agent_error", detail: "no_view" }, String(workdir));
+  // Triage and cleanup work at the project root, the owner's checkout itself, never a branch of their own; the
+  // default branch changes nothing for them.
+  for (const defaultBranch of [null, "main", "../x"]) {
+    assert.deepEqual(launchPayload(makeRun({ kind: "triage" }), { projectId: "p", choice, prompt: "x", threadId: "t",
+      defaultBranch }).workspaceStrategy, { type: "root" }, String(defaultBranch));
   }
+  const cleanup = makeRun({ kind: "cleanup", batch_id: null, task_ids: [] });
+  const payload = launchPayload(cleanup, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "main" });
+  assert.deepEqual(payload.workspaceStrategy, { type: "root" });
+  assert.equal(payload.title, `Tangence cleanup ${cleanup.project_id}`);
   assert.deepEqual(launchPayload(run, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "release/2027" }).workspaceStrategy,
     { type: "worktree", baseRef: "origin/release/2027", startFromOrigin: true });
 });
@@ -1318,30 +1303,28 @@ test("the runner: a plan answered in Tangence ends the old run without a stop; t
   await waitFor(() => t3.sockets() === 0);
 });
 
-test("start: a cleanup thread in the runner's view, at full-access, titled for the project; never without the view",
+test("start: triage and cleanup threads at the project root (the owner's checkout), at full-access, never planning",
   async (t) => {
   const t3 = await fakeT3();
   t.after(t3.close);
   const { home, env, dir } = setup(t, { fake: t3 });
   const checkout = path.join(dir, "repo");
   fs.mkdirSync(checkout);
-  const workdir = path.join(dir, "view");
-  fs.mkdirSync(workdir);
   const a = createT3Adapter({ home, env, fetch: guardFetch });
-  assert.notEqual(a.readOnlyGit, true, "no git tool: the prompt sends git to the shell");
-  const run = makeRun({ kind: "cleanup", batch_id: null, task_ids: [],
+  const cleanup = makeRun({ kind: "cleanup", batch_id: null, task_ids: [],
     limits: { max_deep_checks: 5, max_turns: null, wall_minutes: 30 },
     target: { provider_instance_id: "codex", autonomy: "ask", plan_mode: true } });
-  const r = await a.start(run, { checkout, workdir, prompt: "cleanup" });
-  const launch = t3.threads.get(r.external.thread_id).launches[0];
-  assert.deepEqual(launch.workspaceStrategy, { type: "existing_worktree", worktreePath: workdir });
-  assert.equal(launch.runtimeMode, "full-access");
-  assert.equal(launch.interactionMode, "default", "never plan mode");
-  assert.equal(launch.title, `Tangence cleanup ${run.project_id}`);
-  assert.equal(r.detail_code, undefined, "not autonomy_lowered");
-  r.handle.abandoned = true;
-  // No view (the runner fails such a run before the start): never the live checkout.
-  await assert.rejects(a.start({ ...run, id: ids.run("e8") }, { checkout, workdir: checkout, prompt: "cleanup" }),
-    { code: "agent_error", detail_code: "no_view" });
+  const triage = makeRun({ id: ids.run("e8"), kind: "triage", batch_id: null,
+    target: { provider_instance_id: "codex", autonomy: "edits", plan_mode: true } });
+  for (const run of [cleanup, triage]) {
+    const r = await a.start(run, { checkout, prompt: run.kind });
+    const launch = t3.threads.get(r.external.thread_id).launches[0];
+    assert.deepEqual(launch.workspaceStrategy, { type: "root" }, run.kind);
+    assert.equal(launch.runtimeMode, "full-access", `${run.kind}: whatever the target says`);
+    assert.equal(launch.interactionMode, "default", `${run.kind}: never plan mode`);
+    assert.equal(launch.title, `Tangence ${run.kind} ${run.project_id}`);
+    assert.equal(r.detail_code, undefined, `${run.kind}: not autonomy_lowered`);
+    r.handle.abandoned = true;
+  }
   await waitFor(() => t3.sockets() === 0);
 });

@@ -493,19 +493,21 @@ test("running carries the external ids, so a thread id that came after `starting
   assert.equal(running.session_key, `fake:${THREAD}`);
 });
 
-test("triage runs at `ask` at most, on every adapter, without autonomy_lowered (05 #9)", async (t) => {
-  const run = claimRun("6b", { kind: "triage", batch_id: null, target: { ...claimRun("6b").target, autonomy: "full" } });
-  const seen = [];
-  const fake = createFakeAdapter({ pollMs: 10 });
-  const spy = { ...fake, start: (r, ctx) => { seen.push(r.target.autonomy); return fake.start(r, ctx); } };
-  const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], maxAutonomy: "full", adapters: [spy] });
-  await h.runner.start();
-  await h.runner.claim();
-  await h.runner.idle();
-  assert.deepEqual(seen, ["ask"]);
-  assert.equal(h.posted[0].detail_code, undefined);
-  assert.ok(h.sink.events().some((e) => e.event === "run_autonomy_triage" && e.code === "ask"));
-});
+test("triage runs at the highest level the provider offers, past the target and max_autonomy, without autonomy_lowered",
+  async (t) => {
+    // Policy, not a cap: the prompt holds a read-only run to reading (prompt.mjs readLine).
+    const run = claimRun("6b", { kind: "triage", batch_id: null, target: { ...claimRun("6b").target, autonomy: "ask" } });
+    const seen = [];
+    const fake = createFakeAdapter({ pollMs: 10 });
+    const spy = { ...fake, start: (r, ctx) => { seen.push(r.target.autonomy); return fake.start(r, ctx); } };
+    const h = harness(t, { claims: [{ runs: [run] }, { runs: [] }], maxAutonomy: "edits", adapters: [spy] });
+    await h.runner.start();
+    await h.runner.claim();
+    await h.runner.idle();
+    assert.deepEqual(seen, ["full"]);
+    assert.equal(h.posted[0].detail_code, undefined);
+    assert.ok(h.sink.events().some((e) => e.event === "run_autonomy_triage" && e.code === "full"));
+  });
 
 test("autonomy is capped by what the provider offers too (Claude Code as root: no `full`), reported (05 #11)", async (t) => {
   assert.deepEqual(capToProvider("full", { autonomy: ["edits", "auto"] }), { level: "auto", lowered: true });

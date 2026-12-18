@@ -171,15 +171,19 @@ export function resumeThreadId(run) {
   return THREAD_RE.test(id) ? id : null;
 }
 
-/** How a run works: triage and cleanup (`triage`: read the board, `-s read-only`), `plan` (R9) or `work`. */
+/** How a run works: triage and cleanup (`triage`: read the board and the code), `plan` (R9) or `work`. */
 export function runMode(run) {
   if (run?.kind === "triage" || run?.kind === "cleanup") return "triage";
   return run?.target?.plan_mode === true ? "plan" : "work";
 }
 
-/** The `-s` a run gets: work mode by its autonomy (SANDBOXES), triage and plan `read-only`. */
+/**
+ * The `-s` a run gets: plan mode `read-only`; work, triage and cleanup by their autonomy (SANDBOXES). The runner gives
+ * triage and cleanup the highest one offered (`full`: `danger-full-access`, with the network for `git fetch` and
+ * `gh`); their prompt holds them to reading.
+ */
 export function runSandbox(run) {
-  return runMode(run) === "work" ? SANDBOXES[run?.target?.autonomy] ?? SANDBOXES.ask : "read-only";
+  return runMode(run) === "plan" ? "read-only" : SANDBOXES[run?.target?.autonomy] ?? SANDBOXES.ask;
 }
 
 /**
@@ -471,8 +475,8 @@ export function createCodexAdapter({
       // A cancel during these reads ends the start before the spawn (`ctx.signal`).
       const signal = ctx.signal;
       throwIfCancelled(signal);
-      // Where the agent works: the checkout, or a triage or cleanup run's worktree of the default branch (runner.mjs).
-      const workdir = ctx.workdir ?? ctx.checkout;
+      // Where the agent works: the owner's checkout.
+      const workdir = ctx.checkout;
       // Listed from there, where the repo's own config shows up too: only what `trustedServers` keeps gets
       // the approval override. Not listed (an older codex, an error): nothing is approved; with the probe's home
       // listing showing no Tangence server at all, the run is refused as before.

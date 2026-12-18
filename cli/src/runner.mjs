@@ -19,25 +19,24 @@
 // A `run.cancel` before the agent exists never starts it: every await on the way (the checkout, the probe, the
 // adapter's own reads, which watch `ctx.signal`) is followed by a check, and the run ends `cancelled` with nothing
 // else posted. Once the agent exists, `starting` is queued before the cancel's `cancelled`.
-// A triage run reads the default branch as the remote has it now (triage-view.mjs): the checkout is fetched and the
-// agent works in a detached worktree at `origin/<default>`, removed when the run ends; the checkout's own branch is
-// never touched. It still takes the checkout like any headless run.
-// A cleanup run reads the same view, on any adapter: git through Claude Code's read-only `git` tool
-// (`adapter.readOnlyGit`, read-only-git.mjs), else read-only git in the shell, as the prompt says. Its caps (`limits`,
-// from the claim): `max_deep_checks` goes into the prompt, `max_turns` to the adapter (Claude Code's `--max-turns`),
-// and `wall_minutes` (60 when missing) is a hard stop: the agent is cancelled that long after its start and the run
-// ends failed `timed_out`/`wall_time` (also after a restart). With no view of the default branch, a cleanup run
-// fails `agent_error`/`no_view`: never the checkout.
+// A triage or cleanup run (READ_ONLY_KINDS) works in the owner's own checkout, on any adapter, with the harness's
+// usual tools, a shell included: it sees local commits not pushed yet and every worktree, and tells them from what
+// shipped (`origin/<default>`) itself. Its prompt holds it to reading (prompt.mjs `readLine`) and lists the owner's
+// other checkouts here, which it may read too. It runs at the highest autonomy this machine's provider offers, up to
+// `full`, whatever the target or `max_autonomy` says: policy, so never `autonomy_lowered`. It still takes the
+// checkout like any headless run. A cleanup run's caps (`limits`, from the claim): `max_deep_checks` goes into the
+// prompt, `max_turns` to the adapter (Claude Code's `--max-turns`), and `wall_minutes` (60 when missing) is a hard
+// stop: the agent is cancelled that long after its start and the run ends failed `timed_out`/`wall_time` (also after
+// a restart). On start, the worktrees a 2.7 connector made for these runs are swept (triage-view.mjs).
 import fs from "node:fs";
 import { loadConnector, capAutonomy } from "./config.mjs";
-import { buildPrompt, INTERACTIVE_PLAN_ADAPTERS, READ_ONLY_KINDS } from "./prompt.mjs";
-import { runLimits } from "./read-only-git.mjs";
+import { buildPrompt, runLimits, INTERACTIVE_PLAN_ADAPTERS, READ_ONLY_KINDS } from "./prompt.mjs";
 import { FINAL_STATUSES, PLAN_MAX_CHARS, cleanEvent } from "./adapters/index.mjs";
 import { RUN_ID_RE, sameProcess as defaultSameProcess, pidStartTime as defaultPidStartTime } from "./runs-store.mjs";
 import { isAlive as defaultIsAlive, signalAgent as defaultSignalAgent } from "./spawn.mjs";
 import { backoffDelay } from "./relay.mjs";
 import { silentLogger } from "./log.mjs";
-import { openView, closeView, sweepViews, viewPath } from "./triage-view.mjs";
+import { sweepViews } from "./triage-view.mjs";
 
 export const CLAIM_INTERVAL_MS = 5 * 60_000;
 /** How long after a run frees its place the follow-up claim waits (the other ends of a burst join it). */
@@ -201,7 +200,7 @@ export function createRunner({
   random = Math.random, onLoad = () => {}, onRevoked = () => {}, claimIntervalMs = CLAIM_INTERVAL_MS,
   freedClaimMs = FREED_CLAIM_MS, probeTimeoutMs = PROBE_TIMEOUT_MS, sameProcess = defaultSameProcess,
   pidStartTime = defaultPidStartTime, isAlive = defaultIsAlive, signalAgent = defaultSignalAgent,
-  exclusiveAdapters = CHECKOUT_EXCLUSIVE_ADAPTERS, views = { openView, closeView, sweepViews },
+  exclusiveAdapters = CHECKOUT_EXCLUSIVE_ADAPTERS, views = { sweepViews },
   wallMinuteMs = WALL_MINUTE_MS,
 }) {
   /** run_id → {record, handle, adapter, live, waiting, cancelRequested, posting, task} */
@@ -612,26 +611,26 @@ export function createRunner({
     }
     if (!probe?.available) return fail("adapter_unavailable");
     if (!modelAvailable(probe, run.target)) return fail("model_unavailable");
-    const capped = capAutonomy(run.target.autonomy, cfg.max_autonomy);
-    if (capped.lowered) {
-      run.target = { ...run.target, autonomy: capped.level };
-      persist(entry, { detail_code: "autonomy_lowered" });
-      log.event("run_autonomy_lowered", { run_id: runId, code: capped.level });
-    } else if (capped.unknown) {
-      // A level this CLI doesn't know (or none): run at min(auto, cap), not at the cap, and say so only in the log.
-      run.target = { ...run.target, autonomy: capped.level };
-      log.event("run_autonomy_unknown", { run_id: runId, code: capped.level });
-    }
     if (READ_ONLY_KINDS.includes(run.kind)) {
-      // Triage and cleanup only read and route: `ask` at most (review 05 #9). Policy, not the owner's choice lowered,
-      // so the run doesn't say `autonomy_lowered`. T3 Code has no mode below `full` for its agents any more: it
-      // launches a read-only run at the highest mode its provider offers (t3code.mjs `launchChoice`).
-      const t = capAutonomy(run.target.autonomy, "ask");
-      if (t.level !== run.target.autonomy) {
-        run.target = { ...run.target, autonomy: t.level };
-        log.event("run_autonomy_triage", { run_id: runId, code: t.level });
+      // Triage and cleanup: the highest level the provider offers, up to `full` (Claude Code as root: `auto`),
+      // whatever the target or `max_autonomy` says; the prompt holds them to reading. Policy, not the owner's choice
+      // lowered, so the run never says `autonomy_lowered` (T3 Code does the same in t3code.mjs `launchChoice`).
+      const level = capToProvider("full", targetProvider(probe, run.target)).level;
+      if (level !== run.target.autonomy) {
+        run.target = { ...run.target, autonomy: level };
+        log.event("run_autonomy_triage", { run_id: runId, code: level });
       }
     } else {
+      const capped = capAutonomy(run.target.autonomy, cfg.max_autonomy);
+      if (capped.lowered) {
+        run.target = { ...run.target, autonomy: capped.level };
+        persist(entry, { detail_code: "autonomy_lowered" });
+        log.event("run_autonomy_lowered", { run_id: runId, code: capped.level });
+      } else if (capped.unknown) {
+        // A level this CLI doesn't know (or none): run at min(auto, cap), not at the cap, and say so only in the log.
+        run.target = { ...run.target, autonomy: capped.level };
+        log.event("run_autonomy_unknown", { run_id: runId, code: capped.level });
+      }
       // What this machine's provider offers (Claude Code as root: no `full`): lowered and said, like the cap.
       const offered = capToProvider(run.target.autonomy, targetProvider(probe, run.target));
       if (offered.lowered) {
@@ -640,31 +639,19 @@ export function createRunner({
         log.event("run_autonomy_lowered", { run_id: runId, code: offered.level });
       }
     }
-    let view = null;
-    if (READ_ONLY_KINDS.includes(run.kind)) {
-      // The default branch as fetched now, in a worktree of its own; null: the checkout as it is (the old way).
-      entry.view = { checkout: slot.path };
-      view = await views.openView({ home, checkout: slot.path, runId, defaultBranch: slot.default_branch ?? null,
-        log, env });
-      if (!view) entry.view = null;
-      if (cancelledBeforeSpawn("triage_view")) return;
-      // Triage falls back to the checkout as it is; cleanup never does: the live checkout holds what the copy
-      // doesn't (gitignored secrets, uncommitted work), and it reads with git as well as files.
-      if (!view && run.kind === "cleanup") {
-        log.event("run_start_failed", { run_id: runId, adapter: kind, code: "agent_error", detail_code: "no_view" });
-        return fail("agent_error", "no_view");
-      }
-    }
     if (cancelledBeforeSpawn("launch")) return;
     // The session id the agent will have, when the adapter fixes it before the start: the prompt hands it over for
     // `check_in` (a run at `ask` or `edits` has no shell to look it up).
     let session = null;
     try { session = typeof adapter.checkInId === "function" ? adapter.checkInId(run) : null; } catch { session = null; }
     let prompt;
-    const readFrom = view ? { branch: view.branch, fetched: view.fetched } : null;
-    // `gitTool`: the adapter gives a cleanup run the read-only `git` tool (Claude Code), else git is the shell's.
+    // A triage or cleanup prompt names the default branch and the owner's other checkouts here (the other slots).
+    const readOnly = READ_ONLY_KINDS.includes(run.kind);
+    const checkouts = readOnly ? Object.entries(cfg.slots ?? {})
+      .filter(([id, s]) => id !== run.slot_id && s && s.path !== slot.path)
+      .map(([, s]) => ({ repo: s.repo, path: s.path })) : [];
     try {
-      prompt = buildPrompt(run, { session, view: readFrom, gitTool: adapter.readOnlyGit === true });
+      prompt = buildPrompt(run, { session, defaultBranch: readOnly ? slot.default_branch ?? null : null, checkouts });
     } catch { return fail("agent_error", "bad_run"); }
     if (stopped) return; // the record stays "claimed": the next connector reports connector_restarted
     persist(entry, { status: "starting" });
@@ -688,8 +675,8 @@ export function createRunner({
     };
     let started;
     try {
-      // `checkout`: the owner's checkout (the T3 project, the MCP config); `workdir`: where the agent works.
-      started = await adapter.start(run, { checkout: slot.path, workdir: view?.path ?? slot.path, prompt,
+      // `checkout`: the owner's checkout, where the agent works (for T3 Code, the project its thread belongs to).
+      started = await adapter.start(run, { checkout: slot.path, prompt,
         outPath: store.outPath(runId), env, log, runsDir: store.dir, onSpawn, signal: entry.abort.signal });
     } catch (err) {
       // Cancelled while the adapter was starting: whatever it threw (its `cancelled`, or a read the cancel cut short),
@@ -739,17 +726,6 @@ export function createRunner({
     await follow(entry);
   }
 
-  /**
-   * Removes a triage run's worktree once no agent works in it: the run ended, or never started one. An agent a
-   * stopping connector leaves running keeps it (the next connector adopts the run, or sweeps the worktree).
-   */
-  async function closeViewIfDone(entry) {
-    if (!entry.view || (entry.live && entry.handle && !entry.record.final)) return;
-    const { checkout } = entry.view;
-    entry.view = null;
-    try { await views.closeView({ home, checkout, runId: entry.record.run_id, env, log }); } catch { /* swept later */ }
-  }
-
   function runTask(entry, fn) {
     entry.task = (async () => {
       try {
@@ -758,7 +734,6 @@ export function createRunner({
         log.event("run_internal_error", { run_id: entry.record.run_id, code: typeof err?.code === "string" ? err.code : "error" });
         if (!stopped) finishRun(entry, { status: "failed", error_code: "agent_error" });
       }
-      await closeViewIfDone(entry);
     })().finally(() => {
       entry.task = null;
       forgetIfDone(entry);
@@ -924,16 +899,12 @@ export function createRunner({
           entry.handle = await adapter.reattach(rec, { outPath, log, env });
           entry.adapter = adapter;
           entry.live = true;
-          const slotOf = rec.slot_id ? loadConnector(home).slots?.[rec.slot_id] : null;
           // A headless agent still working in its checkout keeps it: runs claimed later for it wait.
-          const slot = exclusiveAdapters.includes(rec.adapter) ? slotOf : null;
+          const slot = exclusiveAdapters.includes(rec.adapter) && rec.slot_id
+            ? loadConnector(home).slots?.[rec.slot_id] : null;
           if (slot?.path) {
             entry.checkoutKey = checkoutKey(slot.path);
             checkoutOwners.set(entry.checkoutKey, rec.run_id);
-          }
-          // A triage or cleanup agent still reading its worktree keeps it until it ends.
-          if (READ_ONLY_KINDS.includes(rec.kind) && slotOf?.path && fs.existsSync(viewPath(home, rec.run_id))) {
-            entry.view = { checkout: slotOf.path };
           }
           // Its hard stop holds across the restart.
           if (Number.isFinite(rec.wall_deadline)) armWallTime(entry, rec.wall_deadline);
@@ -988,9 +959,11 @@ export function createRunner({
     /** Recovers the run files, then claims every 5 minutes (the relay's `onConnected` claims on connect). */
     async start() {
       await recover();
-      // Worktrees of triage runs no agent reads any more (a connector that died mid-run).
+      // The worktrees a 2.7 connector made for triage and cleanup runs, but those of its agents still live (adopted
+      // above: they read there until they end, and the next start sweeps them).
       try {
-        const keep = new Set([...tracked.entries()].filter(([, e]) => e.view).map(([id]) => id));
+        const keep = new Set([...tracked.entries()]
+          .filter(([, e]) => e.live && READ_ONLY_KINDS.includes(e.record.kind)).map(([id]) => id));
         const checkouts = Object.values(loadConnector(home).slots ?? {}).map((s) => s?.path).filter(Boolean);
         await views.sweepViews({ home, checkouts, keep, env, log });
       } catch { /* a sweep never blocks a start */ }

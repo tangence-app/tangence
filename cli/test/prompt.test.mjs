@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildPrompt, fenceNote, sessionLine, viewLine, parentLine, deepCheckLine, PromptError, LINES, READ_ONLY_KINDS }
-  from "../src/prompt.mjs";
+import { buildPrompt, fenceNote, sessionLine, readLine, checkoutsLine, parentLine, deepCheckLine, runLimits, PromptError,
+  LINES, READ_ONLY_KINDS } from "../src/prompt.mjs";
 
 const GOLDEN = path.join(path.dirname(fileURLToPath(import.meta.url)), "golden");
 // Fixture ids that aren't 24-hex (check-forbidden.sh rejects those in tracked files).
@@ -58,9 +58,11 @@ const SESSION_CASES = {
     target: { adapter: "t3_code", plan_mode: true, use_subagents: false } }, { client: "t3", id: SID }],
 };
 
-/** A cleanup on Claude Code: its adapter gives it the read-only `git` tool (`readOnlyGit`). */
-const GIT_TOOL = { gitTool: true };
-const OPTIONS = { "cleanup": GIT_TOOL, "cleanup-no-limits": GIT_TOOL };
+/** The run's default branch (the slot's); without one, the read line names `origin/HEAD`. */
+const MAIN = { defaultBranch: "main" };
+const OPTIONS = { "cleanup": MAIN };
+/** The owner's other checkouts on the machine (the connector's other slots). */
+const OTHERS = [{ repo: "someone/api", path: "/srv/someone/api" }, { repo: "someone/site", path: "/srv/someone/site" }];
 
 for (const [name, run] of Object.entries(CASES)) {
   test(`golden: ${name}`, () => golden(name, buildPrompt(run, OPTIONS[name])));
@@ -226,19 +228,55 @@ test("triage every task: untriaged scope, any route, a person's route stays, no 
   assert.ok(!scoped.includes("untriaged: true"), "given ids: get_tasks, not the untriaged list");
 });
 
-// A triage run's worktree of the default branch (runner.mjs, triage-view.mjs).
-test("golden: triage-view", () => golden("triage-view", buildPrompt(CASES.triage, { view: { branch: "main", fetched: true } })));
+// A triage run reads the owner's checkout and may read their other checkouts (runner.mjs).
+test("golden: triage-checkouts", () => golden("triage-checkouts",
+  buildPrompt(CASES.triage, { defaultBranch: "main", checkouts: OTHERS })));
 
-test("triage view line: the branch it reads, fresh or as last fetched; nothing without a plain branch or on a batch", () => {
-  assert.match(viewLine({ branch: "release/2027", fetched: true }), /^Your working folder is a read-only copy of `origin\/release\/2027`, the default branch, fetched for this run/);
-  assert.match(viewLine({ branch: "main", fetched: false }), /as last fetched \(this run's fetch failed\)/);
-  assert.match(viewLine({ branch: "main" }), /`git branch -r`/);
-  for (const bad of [null, {}, { branch: "" }, { branch: "a b" }, { branch: "-x" }, { branch: "a..b" }, { branch: "`x`" }]) {
-    assert.equal(viewLine(bad), "", JSON.stringify(bad));
+test("the read line: the owner's checkout, read only, shipped is origin/<default>, work in progress, CI", () => {
+  const line = readLine("main");
+  assert.ok(line.startsWith("You run in the owner's own checkout, where they and other agents may have work in "
+    + "progress."), line);
+  for (const word of ["edit no file and change no git state, here or in any other folder", "commit", "checkout",
+    "switch", "stash", "reset", "merge", "rebase", "pull", "push", "`git fetch` is fine",
+    "Shipped means on `origin/main`: `git fetch`", "`git log origin/main`", "`git show origin/<branch>:<path>`",
+    "`git branch -r --contains <sha>`", "Local commits not pushed yet", "`git worktree list`", "`gh run list`",
+    "`gh run view <id> --log-failed`"]) {
+    assert.ok(line.includes(word), word);
   }
-  assert.equal(buildPrompt(CASES.triage, { view: null }), buildPrompt(CASES.triage), "no view: the prompt as before");
-  assert.ok(!buildPrompt(CASES.batch, { view: { branch: "main", fetched: true } }).includes("read-only copy"),
-    "only a triage reads a worktree");
+  assert.match(readLine("release/2027"), /Shipped means on `origin\/release\/2027`: [^]*`git log origin\/release\/2027`/);
+  // A branch that isn't a plain name (or none) is never written into the prompt: origin/HEAD instead.
+  for (const bad of [null, undefined, "", "a b", "-x", "a..b", "`x`", "x\ny", 7, "x".repeat(201)]) {
+    const l = readLine(bad);
+    assert.match(l, /Shipped means on the default branch \(`origin\/HEAD`\): [^]*`git log origin\/HEAD`/, String(bad));
+    if (typeof bad === "string" && bad) assert.ok(!l.includes(bad), JSON.stringify(bad));
+  }
+  for (const word of ["please", "Please", "MUST"]) assert.ok(!line.includes(word), word);
+});
+
+test("the other checkouts: owner/name at an absolute path, nothing unsafe; no line without one", () => {
+  assert.equal(checkoutsLine(OTHERS), "The owner's other checkouts on this machine, which you may read too (reading "
+    + "only, as above): `someone/api` at `/srv/someone/api`, `someone/site` at `/srv/someone/site`.");
+  const bad = [null, 7, {}, { repo: "someone/api" }, { path: "/srv/x" },
+    { repo: "api", path: "/srv/someone/api" }, // not owner/name
+    { repo: "a/b/c", path: "/srv/x" }, { repo: "some one/api", path: "/srv/x" }, { repo: "a`b/c", path: "/srv/x" },
+    { repo: "someone/api", path: "srv/someone/api" }, // relative
+    { repo: "someone/api", path: "/srv/some`one" }, { repo: "someone/api", path: "/srv/a\nb" },
+    { repo: "someone/api", path: "/srv/a\rb" }, { repo: "someone/api", path: 7 }];
+  assert.equal(checkoutsLine(bad), "");
+  assert.equal(checkoutsLine([...bad, OTHERS[0]]), "The owner's other checkouts on this machine, which you may read "
+    + "too (reading only, as above): `someone/api` at `/srv/someone/api`.");
+  for (const none of [undefined, null, [], "x", {}]) assert.equal(checkoutsLine(none), "", JSON.stringify(none));
+  // In the prompt: right after the read line, for triage and cleanup only.
+  for (const run of [CASES.triage, CASES.cleanup]) {
+    const p = buildPrompt(run, { defaultBranch: "main", checkouts: OTHERS });
+    assert.ok(p.includes(`${readLine("main")}\n\n${checkoutsLine(OTHERS)}`), run.kind);
+    assert.equal(buildPrompt(run, { defaultBranch: "main", checkouts: bad }), buildPrompt(run, MAIN), run.kind);
+  }
+  for (const name of ["batch", "batch-plan-headless", "continue-approved", "continue-changes"]) {
+    const p = buildPrompt(CASES[name], { defaultBranch: "main", checkouts: OTHERS });
+    assert.equal(p, buildPrompt(CASES[name]), name);
+    assert.ok(!p.includes("other checkouts") && !p.includes("Shipped means"), name);
+  }
 });
 
 test("a parent send (sent_as): a plan file where the repo's rules say, then the sub-tasks land one by one; nothing in headless plan mode", () => {
@@ -286,31 +324,30 @@ test("a malformed sent_as gives no parent line; the run goes on", () => {
 
 // ---- cleanup runs (brief 05 step 5) ---------------------------------------------------------------------------------
 
-test("golden: cleanup-view (the view, a note, the session)", () => golden("cleanup-view", buildPrompt(
+test("golden: cleanup-note (a note, the session, a release branch)", () => golden("cleanup-note", buildPrompt(
   { ...CASES.cleanup, note: "Go easy on the design tasks.", limits: { max_deep_checks: 0, max_turns: null, wall_minutes: 30 } },
-  { view: { branch: "main", fetched: false }, session: { client: "claude_code", id: SID }, gitTool: true })));
+  { defaultBranch: "release/2027", session: { client: "claude_code", id: SID } })));
 
-// Codex and T3 Code have no `git` tool: git in the shell, read-only by the prompt.
-test("golden: cleanup-shell (Codex: git in the shell, the view)", () => golden("cleanup-shell", buildPrompt(
+// Every adapter gets the same prompt: Codex here, with the owner's other checkouts.
+test("golden: cleanup-codex (the other checkouts)", () => golden("cleanup-codex", buildPrompt(
   { ...CASES.cleanup, target: { ...CASES.cleanup.target, adapter: "codex" } },
-  { view: { branch: "main", fetched: true } })));
+  { defaultBranch: "main", checkouts: OTHERS })));
 
-test("cleanup: the skill first, read-only, the budget, git through its tool, the view, the fallback", () => {
-  const p = buildPrompt(CASES.cleanup, GIT_TOOL);
+test("cleanup: the skill first, read-only, the budget, the read line, the fallback", () => {
+  const p = buildPrompt(CASES.cleanup, MAIN);
   assert.ok(p.startsWith("Clean up project `prj_golden_1` with the Tangence cleanup skill. Read code, never edit it. "));
   assert.ok(p.includes(LINES.nobody));
   assert.ok(p.includes(deepCheckLine(CASES.cleanup.limits)));
   assert.ok(p.includes("Deep checks: at most 20 this run"));
-  assert.ok(p.includes(LINES.cleanupGit));
-  assert.match(LINES.cleanupGit, /^You have no shell\. For git, call the `git` tool of the `tangence-git` server/);
+  assert.ok(p.includes(readLine("main")));
   assert.match(p, /Without the Tangence cleanup skill, use the Tangence MCP tools: `cleanup_board` with project_id `prj_golden_1` to read the board, then one `cleanup_tasks` call with run_id `run_golden_1`, the board's `as_of` and all your actions, each with its evidence\./);
   assert.match(p, /A refused action carries a hint: follow it; don't retry the same action\./);
   assert.ok(p.includes(LINES.data));
   assert.ok(p.includes(LINES.subagentsOff));
-  // The order: what to do, the budget, how to read git, then the fallback.
+  // The order: what to do, the budget, how to read, then the fallback.
   const at = (x) => p.indexOf(x);
-  assert.ok(at("Clean up project") < at("Deep checks") && at("Deep checks") < at(LINES.cleanupGit)
-    && at(LINES.cleanupGit) < at("Without the Tangence cleanup skill"));
+  assert.ok(at("Clean up project") < at("Deep checks") && at("Deep checks") < at(readLine("main"))
+    && at(readLine("main")) < at("Without the Tangence cleanup skill"));
   // Never a work or triage instruction, never plan mode, never the owner's checkout.
   for (const word of ["start_batch", "complete_tasks", "triage_tasks", "Plan mode", LINES.ownCheckout, "git status"]) {
     assert.ok(!p.includes(word), word);
@@ -319,7 +356,7 @@ test("cleanup: the skill first, read-only, the budget, git through its tool, the
 });
 
 test("cleanup without limits or a run id: no budget line, the fallback without run_id; plan mode ignored", () => {
-  const p = buildPrompt(CASES["cleanup-no-limits"], GIT_TOOL);
+  const p = buildPrompt(CASES["cleanup-no-limits"]);
   assert.ok(!p.includes("Deep checks"));
   assert.match(p, /then one `cleanup_tasks` call with the board's `as_of`/);
   assert.ok(!p.includes("run_id"));
@@ -341,48 +378,36 @@ test("deepCheckLine: at most N, none at 0, nothing when malformed", () => {
   }
 });
 
-test("cleanup view line: the git tool, never a shell; triage's line unchanged", () => {
-  const view = { branch: "main", fetched: true };
-  const p = buildPrompt(CASES.cleanup, { view, gitTool: true });
-  const line = viewLine(view, { gitTool: true });
-  assert.ok(p.includes(line));
-  assert.match(line, /with the `git` tool, `\["branch", "-r"\]` lists the remote ones and `\["show", "origin\/<branch>:<path>"\]` reads a file on one\.$/);
-  assert.ok(!p.includes("with a shell"));
-  assert.ok(p.indexOf(LINES.cleanupGit) < p.indexOf(line) && p.indexOf(line) < p.indexOf("Without the Tangence cleanup skill"));
-  assert.match(viewLine(view), /with a shell, `git branch -r` lists/, "triage keeps its line");
-  assert.equal(buildPrompt(CASES.cleanup, { view: null, gitTool: true }).includes("read-only copy"), false);
+test("the read line: triage and cleanup on every adapter, one line, in place; never a batch", () => {
+  for (const kind of READ_ONLY_KINDS) {
+    const base = kind === "triage" ? CASES.triage : CASES.cleanup;
+    const prompts = ["claude_code", "codex", "t3_code"].map((adapter) =>
+      buildPrompt({ ...base, target: { ...base.target, adapter } }, MAIN));
+    for (const p of prompts) {
+      assert.equal(p.split(readLine("main")).length, 2, `${kind}: once`);
+      assert.ok(!/tangence-git|You have no shell|read-only copy|working folder/.test(p), kind);
+    }
+    assert.equal(new Set(prompts).size, 1, `${kind}: the same on every adapter`);
+    assert.ok(buildPrompt(base).includes(readLine(null)), `${kind}: no default branch, origin/HEAD`);
+  }
+  const triage = buildPrompt(CASES.triage, MAIN);
+  assert.ok(triage.indexOf(LINES.safety) < triage.indexOf(readLine("main")), "triage: after the safety line");
+  for (const name of ["batch", "batch-no-subagents", "batch-plan-headless", "batch-plan-t3", "batch-note",
+    "continue-approved", "continue-changes"]) {
+    assert.ok(!buildPrompt(CASES[name], MAIN).includes("Shipped means"), name);
+  }
 });
 
-test("cleanup without the git tool (Codex, T3 Code): read-only git in the shell, its view line, never the tool", () => {
-  const view = { branch: "main", fetched: true };
-  for (const adapter of ["codex", "t3_code"]) {
-    const run = { ...CASES.cleanup, target: { ...CASES.cleanup.target, adapter } };
-    const p = buildPrompt(run, { view });
-    assert.ok(p.includes(LINES.cleanupGitShell), adapter);
-    assert.ok(!p.includes(LINES.cleanupGit) && !p.includes("tangence-git") && !p.includes("You have no shell"), adapter);
-    assert.ok(p.includes(viewLine(view)), `${adapter}: the shell's view line`);
-    assert.ok(!p.includes(viewLine(view, { gitTool: true })), adapter);
-    const at = (x) => p.indexOf(x);
-    assert.ok(at("Deep checks") < at(LINES.cleanupGitShell) && at(LINES.cleanupGitShell) < at(viewLine(view))
-      && at(viewLine(view)) < at("Without the Tangence cleanup skill"), adapter);
-  }
-  // The flag decides, not the adapter's name: false or missing is the shell.
-  assert.equal(buildPrompt(CASES.cleanup), buildPrompt(CASES.cleanup, { gitTool: false }));
-  assert.ok(buildPrompt(CASES.cleanup).includes(LINES.cleanupGitShell));
-  assert.ok(buildPrompt(CASES.cleanup, { gitTool: "yes" }).includes(LINES.cleanupGitShell), "only true is the tool");
-  // Read-only commands named; every writing one forbidden.
-  for (const word of ["log", "show", "diff", "grep", "branch -r", "merge-base", "rev-list"]) {
-    assert.ok(LINES.cleanupGitShell.includes(word), word);
-  }
-  for (const word of ["commit", "checkout", "switch", "reset", "stash", "merge,", "push", "fetch", "file edit"]) {
-    assert.ok(LINES.cleanupGitShell.slice(LINES.cleanupGitShell.indexOf("Never")).includes(word), word);
-  }
-  // A triage or batch prompt never carries it, nor the tool.
-  for (const name of ["triage", "triage-scoped", "batch", "continue-approved"]) {
-    for (const gitTool of [true, false]) {
-      const p = buildPrompt(CASES[name], { gitTool });
-      assert.ok(!p.includes(LINES.cleanupGitShell) && !p.includes(LINES.cleanupGit), `${name} ${gitTool}`);
-    }
+test("runLimits: the claim's caps, each a sane integer or null; other kinds and old backends have none", () => {
+  assert.deepEqual(runLimits({ limits: { max_deep_checks: 20, max_turns: 200, wall_minutes: 45 } }),
+    { maxDeepChecks: 20, maxTurns: 200, wallMinutes: 45 });
+  assert.deepEqual(runLimits({ limits: { max_deep_checks: 0, max_turns: null, wall_minutes: 30 } }),
+    { maxDeepChecks: 0, maxTurns: null, wallMinutes: 30 });
+  const none = { maxDeepChecks: null, maxTurns: null, wallMinutes: null };
+  for (const run of [{}, { limits: null }, { limits: [] }, { limits: "x" }, null, undefined,
+    { limits: { max_deep_checks: -1, max_turns: 0, wall_minutes: 0 } },
+    { limits: { max_deep_checks: 1.5, max_turns: "200", wall_minutes: 7 * 24 * 60 + 1 } }]) {
+    assert.deepEqual(runLimits(run), none, JSON.stringify(run));
   }
 });
 
@@ -395,11 +420,9 @@ test("the safety line: every run that reads the board (triage, cleanup), on ever
   for (const kind of READ_ONLY_KINDS) {
     const base = kind === "triage" ? CASES.triage : CASES.cleanup;
     for (const adapter of ["claude_code", "codex", "t3_code"]) {
-      for (const gitTool of [true, false]) {
-        const p = buildPrompt({ ...base, target: { ...base.target, adapter } }, { gitTool });
-        assert.ok(p.includes(LINES.safety), `${kind} ${adapter} ${gitTool}`);
-        assert.ok(p.indexOf(LINES.data) < p.indexOf(LINES.safety), `${kind}: beside the data line, after it`);
-      }
+      const p = buildPrompt({ ...base, target: { ...base.target, adapter } });
+      assert.ok(p.includes(LINES.safety), `${kind} ${adapter}`);
+      assert.ok(p.indexOf(LINES.data) < p.indexOf(LINES.safety), `${kind}: beside the data line, after it`);
     }
   }
   assert.ok(buildPrompt(CASES["triage-scoped"]).includes(LINES.safety));
