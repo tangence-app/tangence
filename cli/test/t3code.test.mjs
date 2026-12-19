@@ -633,6 +633,20 @@ test("launchPayload: never the checkout's HEAD; without a plain default branch a
   assert.equal(payload.title, `Tangence cleanup ${cleanup.project_id}`);
   assert.deepEqual(launchPayload(run, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "release/2027" }).workspaceStrategy,
     { type: "worktree", baseRef: "origin/release/2027", startFromOrigin: true });
+
+  // Orchestrator batch: distinct thread title, same thread worktree from origin/<default>.
+  const orch = makeRun({ sent_as: { mode: "orchestrator" } });
+  const orchPayload = launchPayload(orch, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "main" });
+  assert.equal(orchPayload.title, `Tangence orchestrator ${orch.batch_id}`);
+  assert.deepEqual(orchPayload.workspaceStrategy, { type: "worktree", baseRef: "origin/main", startFromOrigin: true });
+  for (const sentAs of [null, {}, { mode: "other" }, { parent_id: "t_1" }]) {
+    const r = makeRun({ sent_as: sentAs });
+    assert.equal(launchPayload(r, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "main" }).title,
+      `Tangence batch ${r.batch_id}`, JSON.stringify(sentAs));
+  }
+  const triageOrch = makeRun({ kind: "triage", sent_as: { mode: "orchestrator" } });
+  assert.equal(launchPayload(triageOrch, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "main" }).title,
+    `Tangence triage ${triageOrch.project_id}`);
 });
 
 test("the runner with the T3 adapter: starting carries the thread, running its links, a plan waits in T3", async (t) => {

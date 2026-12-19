@@ -58,6 +58,10 @@ export const LINES = Object.freeze({
   ownCheckout: "You run in the owner's own checkout: before any change, run `git status --porcelain`. If it prints "
     + "anything, change nothing: `release_tasks` with route `delegate` and the reason, then stop. Switch branches "
     + "only from the default branch.",
+  ownCheckoutOrchestrator: "You run in the owner's own checkout: before spawning subagents or making any change, run "
+    + "`git status --porcelain`. If it prints anything, or you aren't on `<default>`, change nothing: release all "
+    + "tasks with `release_tasks` (route `delegate` and the reason), then stop. Stay on `<default>` (never edit files "
+    + "directly in the owner's checkout).",
 });
 
 function id(value, what) {
@@ -135,12 +139,13 @@ export function fenceNote(note, reply = "") {
   return `${LINES.note}\n\n${fence}\n${text}\n${fence}` + (reply ? `\n\n${reply}` : "");
 }
 
-function workOrder(batchId, projectId, headless) {
+function workOrder(batchId, projectId, headless, orchestrator = false) {
+  const checkout = headless ? ` ${orchestrator ? LINES.ownCheckoutOrchestrator : LINES.ownCheckout}` : "";
   return "Without the Tangence work skill, use the Tangence MCP tools in this order: `start_batch` with batch_id "
     + `\`${batchId}\`; \`check_in\` with project_id \`${projectId}\`, the batch_id and the batch's task ids; for each `
     + "task, do the work and commit, then report it right away with `complete_tasks` (or `release_tasks` with a "
     + "reason); `ask` with project_id, task_id and batch_id for a decision only the owner can make. "
-    + `${LINES.leftovers} ${LINES.data}` + (headless ? ` ${LINES.ownCheckout}` : "");
+    + `${LINES.leftovers} ${LINES.data}${checkout}`;
 }
 
 /**
@@ -164,6 +169,40 @@ export function parentLine(sentAs, { subagents, planned = false, planning = fals
       : `First write a plan file for the whole task ${where}, then `;
   return `This batch is the open sub-tasks of task \`${parentId}\`, sent as one run. ${plan}`
     + `${how}, closing each sub-task with \`complete_tasks\` as it lands.`;
+}
+
+const ORCHESTRATOR_TOOLS = Object.freeze({
+  claude_code: "`Agent` with `isolation: \"worktree\"`",
+  t3_code: "`delegate_task` with `isolation: \"worktree\"` (call `orchestrator_capabilities` once first if needed; "
+    + "never create shell worktrees inside the task prompt)",
+});
+
+/**
+ * An orchestrator send (`run.sent_as: {mode: "orchestrator"}`): the session coordinates a batch by spawning
+ * worktree-isolated subagents in dependency waves and owning every Tangence MCP write. The work skill's
+ * `orchestrator-batch.md` has the full playbook; this line holds the core rules without it. "" for any other batch,
+ * and for a malformed `sent_as` (the run goes on as a plain batch).
+ */
+export function orchestratorLine(sentAs, { adapter, planned = false, planning = false } = {}) {
+  if (!sentAs || typeof sentAs !== "object" || Array.isArray(sentAs) || sentAs.mode !== "orchestrator") return "";
+  const tool = Object.hasOwn(ORCHESTRATOR_TOOLS, adapter)
+    ? ORCHESTRATOR_TOOLS[adapter] : "subagents with isolated worktrees";
+  const base = "This batch is an orchestrator run. Follow the work skill's `orchestrator-batch.md` (this overrides "
+    + "`sent.md`'s \"Never add a worktree\" rule for subagent worktrees only). ";
+  if (planning) {
+    return base + "Read the batch and codebase without calling `start_batch` or editing files; end with the "
+      + "dependency graph, wave schedule, and branch/PR mapping (which tasks run in parallel vs sequentially on one "
+      + `branch/PR). Once approved, execution spawns subagents via ${tool}.`;
+  }
+  const start = planned
+    ? "Call `start_batch` and follow your approved wave plan. "
+    : "Claim via `start_batch`, inspect dependencies first (explicit `blocked_by`, shared `target_branch`, file "
+      + "overlap, and lightweight read-only implicit code dependencies), and partition into parallel waves "
+      + "(independent tasks in parallel isolated worktrees; dependent tasks sequentially in one shared "
+      + "worktree/branch/PR). ";
+  return base + start + `Spawn subagents via ${tool}. Own all Tangence MCP writes (\`complete_tasks\`, `
+    + "`release_tasks`, `ask`; subagents don't call Tangence MCP tools), and isolate per-task failures so one "
+    + "blocked or failed task never aborts the rest.";
 }
 
 function readOrder(batchId, projectId) {
@@ -200,7 +239,8 @@ export function deepCheckLine(limits) {
 
 /**
  * @param {object} run  the claimed run: {kind: "batch"|"triage"|"continue"|"cleanup", project_id, batch_id?,
- *   task_ids?, note?, sent_as?: {parent_id} (a parent send), limits?: {max_deep_checks, max_turns, wall_minutes}
+ *   task_ids?, note?, sent_as?: {parent_id}|{mode: "orchestrator"} (a parent or orchestrator send),
+ *   limits?: {max_deep_checks, max_turns, wall_minutes}
  *   (cleanup), target: {adapter, plan_mode, use_subagents}}
  * @param {object} [o]
  * @param {{client: string, id: string}|null} [o.session]  the session id the adapter fixed before the start
@@ -230,8 +270,10 @@ export function buildPrompt(run, { session = null, defaultBranch = null, checkou
         + "Tangence MCP and follow the Tangence work skill from its step 3 for this batch: call `start_batch` with "
         + `this batch id. ${LINES.noOther}`);
       const parent = parentLine(run.sent_as, { subagents: target.use_subagents === true });
+      const orchestrator = parent ? "" : orchestratorLine(run.sent_as, { adapter });
       if (parent) parts.push(parent);
-      parts.push(workOrder(batchId, projectId, !interactive));
+      else if (orchestrator) parts.push(orchestrator);
+      parts.push(workOrder(batchId, projectId, !interactive, Boolean(orchestrator)));
     } else if (interactive) {
       parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\`. ${LINES.nobody} The owner `
         + "will review your plan later, in Tangence or in this session.");
@@ -240,7 +282,9 @@ export function buildPrompt(run, { session = null, defaultBranch = null, checkou
         + "approved (in this session, or in Tangence, which then sends you a message here), call `start_batch` with "
         + `this batch id before any edit, then follow the Tangence work skill from its step 3. ${LINES.noOther}`);
       const parent = parentLine(run.sent_as, { subagents: target.use_subagents === true, planning: true });
+      const orchestrator = parent ? "" : orchestratorLine(run.sent_as, { adapter, planning: true });
       if (parent) parts.push(parent);
+      else if (orchestrator) parts.push(orchestrator);
       parts.push(readOrder(batchId, projectId));
     } else {
       parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\` to plan. ${LINES.nobody}`);
@@ -248,6 +292,8 @@ export function buildPrompt(run, { session = null, defaultBranch = null, checkou
       parts.push("Plan mode: use the Tangence MCP to read the batch; don't call `start_batch`, don't edit files, "
         + "and end with your plan as your final message. The owner reviews it in Tangence; this session then "
         + "resumes to work the batch or to revise the plan.");
+      const orchestrator = orchestratorLine(run.sent_as, { adapter, planning: true });
+      if (orchestrator) parts.push(orchestrator);
       parts.push(readOrder(batchId, projectId));
     }
   } else if (kind === "continue") {
@@ -258,8 +304,10 @@ export function buildPrompt(run, { session = null, defaultBranch = null, checkou
         + `\`${projectId}\` with the Tangence work skill from its step 3: call \`start_batch\` with this batch id`
         + `${interactive ? " before any edit" : ""}. ${LINES.noOther} ${LINES.nobody}`);
       const parent = parentLine(run.sent_as, { subagents: target.use_subagents === true, planned: true });
+      const orchestrator = parent ? "" : orchestratorLine(run.sent_as, { adapter, planned: true });
       if (parent) parts.push(parent);
-      parts.push(workOrder(batchId, projectId, !interactive));
+      else if (orchestrator) parts.push(orchestrator);
+      parts.push(workOrder(batchId, projectId, !interactive, Boolean(orchestrator)));
     } else {
       parts.push(`The person who sent this batch asked for changes to your plan for batch \`${batchId}\` in project `
         + `\`${projectId}\`; their note follows. ${LINES.nobody}`);

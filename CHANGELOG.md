@@ -2,6 +2,26 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.9.0 (2026-12-19)
+
+Orchestrator batches run tasks in dependency waves across isolated subagent worktrees. Needs a Tangence server that
+sends `sent_as: {mode: "orchestrator"}` (Claude Code and T3 Code with subagents enabled; plain batches and parent
+sends are unchanged).
+
+- `/tangence:work` splits `sent_as` routing: `sent_as.parent_id` stays on `parent-batch.md`, and
+  `sent_as.mode === "orchestrator"` routes to a new `orchestrator-batch.md` playbook. The orchestrator claims the
+  batch, checks explicit `blocked_by`, shared `target_branch`, file overlap and implicit code dependencies, runs
+  independent tasks in parallel isolated worktrees and dependent chains sequentially on one shared branch and PR,
+  isolates per-task failures, and keeps all Tangence MCP writes on itself. `sent.md` adds an explicit exception to
+  its "Never add a worktree" rule for orchestrator subagents.
+- The connector's prompt builder adds `orchestratorLine` for `batch` (normal, headless plan mode and interactive plan
+  mode) and `continue` (approved plan) runs, naming `Agent` with `isolation: "worktree"` on Claude Code and
+  `delegate_task` with `isolation: "worktree"` on T3 Code. On Claude Code, orchestrator runs check
+  `git status --porcelain` first (releasing all tasks if dirty or off `<default>`) and stay on `<default>` without
+  editing files directly in the owner's checkout.
+- T3 Code titles orchestrator threads `Tangence orchestrator <batch_id>` and keeps their thread worktree starting
+  from `origin/<default branch>`.
+
 ## 2.8.0 (2026-12-18)
 
 Triage and cleanup read your checkout itself. Needs nothing new on the Tangence server.

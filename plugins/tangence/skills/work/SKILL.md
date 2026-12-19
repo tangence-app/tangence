@@ -70,7 +70,8 @@ the server has no `check_in` tool.
   Stop.
 - Show the batch: its `kind`, name, rationale, and each task's title, route note, checklist and files. A `plan`
   batch: claim it (step 3), then follow [`plan-batch.md`](plan-batch.md) instead of steps 4 to 6. A batch with
-  `sent_as` (a parent sent as one run): follow [`parent-batch.md`](parent-batch.md) alongside steps 3 to 7.
+  `sent_as.parent_id` (a parent sent as one run): follow [`parent-batch.md`](parent-batch.md) alongside steps 3 to 7.
+  A batch with `sent_as.mode === "orchestrator"`: follow [`orchestrator-batch.md`](orchestrator-batch.md) alongside steps 3 to 7.
 
 ## 3. Claim it
 

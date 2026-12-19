@@ -465,7 +465,9 @@ export function launchPayload(run, { projectId, choice, prompt, defaultBranch = 
   const workspaceStrategy = readOnly ? { type: "root" }
     : { type: "worktree", baseRef: `origin/${branch}`, startFromOrigin: true };
   const title = run.kind === "triage" ? `Tangence triage ${run.project_id}`
-    : run.kind === "cleanup" ? `Tangence cleanup ${run.project_id}` : `Tangence batch ${run.batch_id}`;
+    : run.kind === "cleanup" ? `Tangence cleanup ${run.project_id}`
+      : run.sent_as?.mode === "orchestrator" ? `Tangence orchestrator ${run.batch_id}`
+        : `Tangence batch ${run.batch_id}`;
   return {
     commandId: uuidv5(run.id),
     threadId,

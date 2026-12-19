@@ -9,7 +9,9 @@ from the Tangence app or their phone, and the session was started for it.
   `claimed_by_other`, stop and end with the error's `message`. Never call `get_next_batch` or take another batch,
   even once this one is done.
 - **Work where the session starts:** the worktree T3 Code made for it (`T3CODE_THREAD_ID` is set), or else the
-  user's own checkout. Never add a worktree, and skip telling anyone its path.
+  user's own checkout. Never add a worktree, and skip telling anyone its path, except in an orchestrator batch
+  (`sent_as.mode === "orchestrator"`), which spawns subagents with the adapter's native worktree isolation per
+  [`orchestrator-batch.md`](orchestrator-batch.md).
 - **In the user's own checkout, touch nothing of theirs.** Before any change, run `git status --porcelain`. If it
   prints anything, or `branch.md` needs a branch switch and you aren't on `<default>`, change nothing: release
   the tasks with route `delegate` and the reason, and stop. Otherwise switch in place (`branch.md` step 4).
