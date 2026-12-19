@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildPrompt, fenceNote, sessionLine, readLine, checkoutsLine, parentLine, deepCheckLine, runLimits, PromptError,
-  LINES, READ_ONLY_KINDS } from "../src/prompt.mjs";
+import { buildPrompt, fenceNote, sessionLine, readLine, checkoutsLine, parentLine, orchestratorLine, deepCheckLine,
+  runLimits, PromptError, LINES, READ_ONLY_KINDS } from "../src/prompt.mjs";
 
 const GOLDEN = path.join(path.dirname(fileURLToPath(import.meta.url)), "golden");
 // Fixture ids that aren't 24-hex (check-forbidden.sh rejects those in tracked files).
@@ -319,6 +319,85 @@ test("a malformed sent_as gives no parent line; the run goes on", () => {
     assert.equal(buildPrompt(batch({}, { sent_as: bad })), buildPrompt(CASES.batch), JSON.stringify(bad));
     assert.equal(buildPrompt(batch({ adapter: "t3_code", plan_mode: true }, { sent_as: bad })),
       buildPrompt(batch({ adapter: "t3_code", plan_mode: true })), JSON.stringify(bad));
+  }
+});
+
+// ---- orchestrator sends (sent_as: {mode: "orchestrator"}) -----------------------------------------------------------
+
+const ORCH = { sent_as: { mode: "orchestrator" } };
+const ORCH_CONTINUE_T3 = { kind: "continue", project_id: P, batch_id: B, ...ORCH,
+  target: { adapter: "t3_code", plan_mode: false, use_subagents: true } };
+
+test("golden: batch-orchestrator-claude", () => golden("batch-orchestrator-claude",
+  buildPrompt(batch({}, ORCH))));
+test("golden: batch-orchestrator-claude-plan", () => golden("batch-orchestrator-claude-plan",
+  buildPrompt(batch({ plan_mode: true }, ORCH))));
+test("golden: batch-orchestrator-t3", () => golden("batch-orchestrator-t3",
+  buildPrompt(batch({ adapter: "t3_code" }, ORCH))));
+test("golden: batch-orchestrator-t3-continue", () => golden("batch-orchestrator-t3-continue",
+  buildPrompt(ORCH_CONTINUE_T3)));
+
+test("orchestrator send: adapter tool, checkout rule, plan mode (interactive & headless), and continue", () => {
+  const claude = buildPrompt(batch({}, ORCH));
+  assert.ok(claude.includes(orchestratorLine(ORCH.sent_as, { adapter: "claude_code" })));
+  assert.match(claude, /`Agent` with `isolation: "worktree"`/);
+  assert.match(claude, /`orchestrator-batch\.md`.*Never add a worktree/);
+  assert.ok(claude.includes(LINES.ownCheckoutOrchestrator), "claude orchestrator gets its own checkout note");
+  assert.ok(!claude.includes(LINES.ownCheckout), "never the plain branch-switching checkout note");
+  assert.match(LINES.ownCheckoutOrchestrator, /git status --porcelain[^]*<default>[^]*release_tasks[^]*never edit files directly/);
+  assert.ok(claude.indexOf("This batch is an orchestrator run") < claude.indexOf("Without the Tangence work skill"));
+  assert.ok(claude.includes(LINES.subagentsOn));
+
+  const t3 = buildPrompt(batch({ adapter: "t3_code" }, ORCH));
+  assert.match(t3, /`delegate_task` with `isolation: "worktree"`/);
+  assert.ok(t3.includes("`orchestrator_capabilities`"));
+  assert.match(t3, /never create shell worktrees inside the task prompt/);
+  assert.ok(!t3.includes(LINES.ownCheckout) && !t3.includes(LINES.ownCheckoutOrchestrator));
+
+  // Interactive plan mode (T3 Code) and headless plan mode (Claude Code) both carry the planning line.
+  const t3Plan = buildPrompt(batch({ adapter: "t3_code", plan_mode: true }, ORCH));
+  assert.ok(t3Plan.includes(orchestratorLine(ORCH.sent_as, { adapter: "t3_code", planning: true })));
+  assert.ok(t3Plan.indexOf("This batch is an orchestrator run") < t3Plan.indexOf("Read the batch with"));
+  assert.match(t3Plan, /without calling `start_batch` or editing files/);
+  assert.match(t3Plan, /dependency graph, wave schedule, and branch\/PR mapping/);
+  const claudePlan = buildPrompt(batch({ plan_mode: true }, ORCH));
+  assert.ok(claudePlan.includes(orchestratorLine(ORCH.sent_as, { adapter: "claude_code", planning: true })));
+  assert.ok(!claudePlan.includes(LINES.ownCheckoutOrchestrator), "plan mode edits nothing");
+
+  // Continue (approved plan): follows approved wave plan; Claude Code keeps the orchestrator checkout note.
+  const claudeCont = buildPrompt({ ...CASES["continue-approved"], ...ORCH });
+  assert.ok(claudeCont.includes(orchestratorLine(ORCH.sent_as, { adapter: "claude_code", planned: true })));
+  assert.ok(claudeCont.includes(LINES.ownCheckoutOrchestrator));
+  assert.ok(!claudeCont.includes(LINES.ownCheckout));
+  const t3Cont = buildPrompt(ORCH_CONTINUE_T3);
+  assert.ok(t3Cont.includes(orchestratorLine(ORCH.sent_as, { adapter: "t3_code", planned: true })));
+  assert.match(t3Cont, /Call `start_batch` and follow your approved wave plan\./);
+  assert.ok(!t3Cont.includes(LINES.ownCheckoutOrchestrator));
+
+  // Plan revision stays in plan revision mode without adding the orchestrator line.
+  assert.ok(!buildPrompt({ ...CASES["continue-changes"], ...ORCH }).includes("orchestrator-batch.md"));
+
+  // Unknown adapter falls back without throwing, and tone stays direct.
+  assert.match(orchestratorLine(ORCH.sent_as, { adapter: "codex" }), /subagents with isolated worktrees/);
+  assert.match(orchestratorLine(ORCH.sent_as), /subagents with isolated worktrees/);
+  for (const text of [LINES.ownCheckoutOrchestrator, orchestratorLine(ORCH.sent_as, { adapter: "claude_code" }),
+    orchestratorLine(ORCH.sent_as, { adapter: "t3_code", planning: true }),
+    orchestratorLine(ORCH.sent_as, { adapter: "t3_code", planned: true })]) {
+    for (const word of ["please", "Please", "must always", "MUST"]) assert.ok(!text.includes(word), word);
+  }
+});
+
+test("malformed sent_as falls back cleanly to a normal batch prompt without throwing", () => {
+  for (const bad of [null, undefined, {}, { mode: "other" }, { mode: "Orchestrator" }, { mode: 1 }, { mode: null },
+    { mode: ["orchestrator"] }, "orchestrator", []]) {
+    assert.equal(orchestratorLine(bad, { adapter: "claude_code" }), "", JSON.stringify(bad));
+    assert.equal(buildPrompt(batch({}, { sent_as: bad })), buildPrompt(CASES.batch), JSON.stringify(bad));
+    assert.equal(buildPrompt(batch({ plan_mode: true }, { sent_as: bad })),
+      buildPrompt(CASES["batch-plan-headless"]), JSON.stringify(bad));
+    assert.equal(buildPrompt(batch({ adapter: "t3_code", plan_mode: true }, { sent_as: bad })),
+      buildPrompt(batch({ adapter: "t3_code", plan_mode: true })), JSON.stringify(bad));
+    assert.equal(buildPrompt({ ...CASES["continue-approved"], sent_as: bad }),
+      buildPrompt(CASES["continue-approved"]), JSON.stringify(bad));
   }
 });
 
