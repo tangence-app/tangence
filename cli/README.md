@@ -68,11 +68,12 @@ pass its own server off as Tangence.
   Code thread gets your answer as a new message (it stays in plan mode for changes). In T3 Code you can also
   approve the plan in the thread itself; Tangence then follows that turn.
 - **Autonomy** runs from `ask` (T3 Code only: someone approves each action there) through `edits` and `auto` to
-  `full`. This machine caps it: `tangence config set max-autonomy <level>` (default `auto`; `full` asks you to type
-  it). Work sent above the cap, or above what the agent allows here (Claude Code as root has no `full`), runs at
-  the highest level below it, and the run says so. A triage or a cleanup only reads and routes: it runs at the
-  highest level the agent offers here (`full` when it has it; `auto` for Claude Code as root), whatever you picked
-  and whatever the cap, and its prompt holds it to reading.
+  `full`. This machine caps it: `tangence config set max-autonomy <level>` (`full` on a new pairing; a
+  machine paired before 2.10 keeps its level, `auto` unless you changed it). The connector tells Tangence the cap
+  with its checkouts and agents. Work sent above the cap, or above what the agent allows here
+  (Claude Code as root has no `full`), runs at the highest level below it, and the run says so. A triage or a
+  cleanup only reads and routes: it runs at the highest level the agent offers here (`full` when it has it; `auto`
+  for Claude Code as root), whatever you picked and whatever the cap, and its prompt holds it to reading.
 - **A triage or a cleanup reads your checkout itself**, with your unpushed commits and your other worktrees, on
   every agent: no copy, no fetch by the connector. Its prompt says: edit no file and change no git state, here or in
   any other folder (no commit, checkout, switch, stash, reset, merge, rebase, pull or push); `git fetch` is fine.

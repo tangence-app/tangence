@@ -139,21 +139,34 @@ export function defaultConnector({ label = osLabel() } = {}) {
   return {
     label,
     max_runs: 2,
-    max_autonomy: "auto",
+    max_autonomy: "full",
     adapters: { t3_code: true, claude_code: true, codex: true },
     t3: { url: null },
     slots: {},
   };
 }
 
-/** Fills missing or malformed fields with the defaults; keeps unknown adapter kinds (a newer CLI's). */
+/**
+ * The cap a connector.json means. No file yet (`raw` null): the default, `full`. A stored level is kept as it is,
+ * `auto` included (the default before 2.10, written at pairing): an upgrade never raises a machine's cap. A file
+ * without the field, or with a level this CLI doesn't know: `auto`, failing closed.
+ */
+export function storedMaxAutonomy(raw) {
+  if (raw === null || raw === undefined) return defaultConnector().max_autonomy;
+  return AUTONOMY_LEVELS.includes(raw?.max_autonomy) ? raw.max_autonomy : "auto";
+}
+
+/**
+ * Fills missing or malformed fields with the defaults (but see storedMaxAutonomy); keeps unknown adapter kinds (a
+ * newer CLI's).
+ */
 export function normalizeConnector(raw) {
   const base = defaultConnector();
   const cfg = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   const out = { ...cfg, ...base };
   if (typeof cfg.label === "string" && cfg.label.trim()) out.label = cfg.label;
   if (Number.isInteger(cfg.max_runs) && cfg.max_runs >= 1 && cfg.max_runs <= MAX_RUNS_CAP) out.max_runs = cfg.max_runs;
-  if (AUTONOMY_LEVELS.includes(cfg.max_autonomy)) out.max_autonomy = cfg.max_autonomy;
+  out.max_autonomy = storedMaxAutonomy(raw);
   if (cfg.adapters && typeof cfg.adapters === "object") {
     for (const [kind, on] of Object.entries(cfg.adapters)) {
       if (typeof on === "boolean") out.adapters[kind] = on;
@@ -222,7 +235,7 @@ export function isSafeHttpUrl(value, { allowHttpLoopback = true } = {}) {
 
 /**
  * Returns a new config with `key` set to `raw` (a string as typed), or throws ConfigError `invalid_value` or
- * `unknown_key`. It doesn't ask for the confirmation `max-autonomy full` needs: the command does that first.
+ * `unknown_key`.
  */
 export function setConfigValue(cfg, key, raw) {
   const next = normalizeConnector(structuredClone(cfg));

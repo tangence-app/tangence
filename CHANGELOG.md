@@ -2,6 +2,23 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.10.0 (2026-12-21)
+
+New machines run at Full access by default, and every machine tells Tangence its cap. The cap in the manifest needs
+a Tangence server that reads `max_autonomy`; an older one ignores the field and keeps the rest of the manifest.
+
+- **New pairings default to `full`** (it was `auto`), so choosing Full access in the app runs at Full access on a
+  machine you paired with 2.10 or later.
+- **Existing installs keep their level.** The `max_autonomy` stored in `~/.tangence/connector.json` is kept as it
+  is: a machine paired before 2.10 stays at `auto` unless you changed it. To allow `full` on such a machine, run
+  `tangence config set max-autonomy full`. A `connector.json` without the field, or with a level this version
+  doesn't know, reads as `auto`.
+- `config set max-autonomy full` no longer asks you to type `full` in a terminal; it prints the warning instead
+  (agents may run any command and edit any file without asking). It works from a script too.
+- The capabilities manifest (`PUT /machine/capabilities`) carries `max_autonomy` (`ask`, `edits`, `auto` or `full`),
+  and the Tangence app's send dialog shows each machine's cap. A change reaches Tangence within 5 minutes, with the
+  next manifest.
+
 ## 2.9.0 (2026-12-19)
 
 Orchestrator batches run tasks in dependency waves across isolated subagent worktrees. Needs a Tangence server that

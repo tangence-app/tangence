@@ -95,14 +95,9 @@ function deps(given) {
   };
   // Touch process.stdin only when no test gave the answers (it opens a stream).
   if (!("isTTY" in given)) d.isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-  if (!d.stdin && !(given.confirm && given.ask)) d.stdin = process.stdin;
+  if (!d.stdin && !given.confirm) d.stdin = process.stdin;
   d.out = given.out ?? ((line) => d.stdout.write(`${line}\n`));
   d.confirm = given.confirm ?? ((q) => terminalConfirm(q, { input: d.stdin, output: d.stdout, signals: d.signals }));
-  d.ask = given.ask ?? (async (q) => {
-    const readline = await import("node:readline/promises");
-    const rl = readline.createInterface({ input: d.stdin, output: d.stdout });
-    try { return await rl.question(q); } finally { rl.close(); }
-  });
   return d;
 }
 
@@ -259,14 +254,15 @@ async function cmdConfig(d, args) {
     }
     if (sub === "set" && key && rest.length) {
       const value = rest.join(" ");
-      if (key === "max-autonomy" && value.trim() === "full") {
-        if (!d.isTTY) { d.out("max-autonomy full needs a typed confirmation: run it in a terminal."); return 1; }
-        d.out("With full, agents on this machine may run any command and edit any file without asking.");
-        const answer = await d.ask("Type full to confirm: ");
-        if (String(answer).trim() !== "full") { d.out("Not changed."); return 1; }
-      }
       const next = updateConnector(home, (cfg) => setConfigValue(cfg, key, value));
       d.out(`${key} = ${getConfigValue(next, key) ?? ""}`);
+      if (key === "max-autonomy") {
+        // `full` is a new pairing's default since 2.10, so it no longer takes a typed confirmation; the warning stays.
+        if (next.max_autonomy === "full") {
+          d.out("With full, agents on this machine may run any command and edit any file without asking.");
+        }
+        d.out("A running connector tells Tangence within 5 minutes.");
+      }
       return 0;
     }
   } catch (err) {

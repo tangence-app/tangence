@@ -32,7 +32,7 @@ function setup(t, { paired = false, routes = {}, isTTY = false, answers = {}, en
     env: { TANGENCE_HOME: home, TANGENCE_RELAY_URL: RELAY, PATH: "/usr/bin:/bin", ...extraEnv }, fetch, isTTY,
     out: (l) => lines.push(l), stderr: { write: () => true }, homedir: path.join(dir, "owner"), platform: "linux",
     run: async (cmd, args) => { calls.push([cmd, ...args].join(" ")); return { code: 3, stdout: "inactive\n", stderr: "" }; },
-    confirm: async () => answers.confirm ?? false, ask: async () => answers.ask ?? "", cwd: dir,
+    confirm: async () => answers.confirm ?? false, cwd: dir,
     WebSocket: fakeSocketClass(), signals: new EventEmitter(),
   };
   return { dir, home, lines, calls, fetch, d, text: () => lines.join("\n") };
@@ -63,7 +63,7 @@ test("--version, --help, no command, unknown command", async (t) => {
   assert.match(s.lines.at(-1), /Not signed in to T3 Code/);
 });
 
-test("config get/set; max-autonomy full needs a terminal and a typed confirmation", async (t) => {
+test("config get/set; max-autonomy is full by default and any level sets without a typed confirmation", async (t) => {
   const s = setup(t);
   assert.equal(await main(["config", "set", "max-runs", "3"], s.d), 0);
   assert.equal(loadConnector(s.home).max_runs, 3);
@@ -72,17 +72,21 @@ test("config get/set; max-autonomy full needs a terminal and a typed confirmatio
   assert.equal(await main(["config", "set", "nope", "1"], s.d), 2);
   assert.equal(await main(["config", "set", "label", "Studio", "Mac"], s.d), 0);
   assert.equal(loadConnector(s.home).label, "Studio Mac");
+  assert.equal(loadConnector(s.home).max_autonomy, "full", "the default");
 
-  assert.equal(await main(["config", "set", "max-autonomy", "full"], s.d), 1, "no terminal");
+  assert.equal(await main(["config", "set", "max-autonomy", "auto"], s.d), 0, "no terminal needed");
   assert.equal(loadConnector(s.home).max_autonomy, "auto");
-  s.d.isTTY = true;
-  s.d.ask = async () => "yes";
-  assert.equal(await main(["config", "set", "max-autonomy", "full"], s.d), 1, "wrong word");
-  assert.equal(loadConnector(s.home).max_autonomy, "auto");
-  s.d.ask = async () => "full\n";
-  assert.equal(await main(["config", "set", "max-autonomy", "full"], s.d), 0);
+  s.lines.length = 0;
+  assert.equal(await main(["config", "set", "max-autonomy", "full"], s.d), 0, "full: no terminal, no typed word");
   assert.equal(loadConnector(s.home).max_autonomy, "full");
-  assert.equal(await main(["config", "set", "max-autonomy", "edits"], s.d), 0, "lowering needs no confirmation");
+  assert.deepEqual(s.lines, ["max-autonomy = full",
+    "With full, agents on this machine may run any command and edit any file without asking.",
+    "A running connector tells Tangence within 5 minutes."]);
+  s.lines.length = 0;
+  assert.equal(await main(["config", "set", "max-autonomy", "edits"], s.d), 0);
+  assert.deepEqual(s.lines, ["max-autonomy = edits", "A running connector tells Tangence within 5 minutes."]);
+  assert.equal(await main(["config", "set", "max-autonomy", "root"], s.d), 2);
+  assert.equal(loadConnector(s.home).max_autonomy, "edits");
 
   s.lines.length = 0;
   assert.equal(await main(["config", "get"], s.d), 0);
@@ -123,7 +127,7 @@ test("status is local only; service subcommands go through the injected runner",
   assert.equal(await main(["status"], s.d), 0);
   assert.match(s.text(), /Paired as "CANARY Owner's MacBook" to m•••@e•••\.com/);
   assert.match(s.text(), /Checkouts: 0/);
-  assert.match(s.text(), /Max runs: 2 · Max autonomy: auto/);
+  assert.match(s.text(), /Max runs: 2 · Max autonomy: full/);
   assert.match(s.text(), /Service: not installed/);
   assert.match(s.text(), /Runs not reported to the end yet: 0/);
   assert.equal(s.fetch.calls.length, 0, "no network");
@@ -235,7 +239,9 @@ test("connect: manifest, socket, claim, a run to the end, then a 4003 close exit
   const text = s.text();
   assert.match(text, new RegExp(`^Tangence connector ${VERSION.replace(/\./g, "\\.")}$`, "m"));
   assert.match(text, /Machine "CANARY Owner's MacBook" on m•••@e•••\.com/);
-  assert.match(text, /Checkouts: 1 · Agents: fake · Max runs: 2 · Max autonomy: auto/);
+  assert.match(text, /Checkouts: 1 · Agents: fake · Max runs: 2 · Max autonomy: full/);
+  const put = s.fetch.calls.find((c) => c.url.pathname === "/machine/capabilities");
+  assert.equal(put.body.max_autonomy, "full", "the manifest carries the machine's cap");
   assert.equal(s.lines.filter((l) => l.includes("Connected. Waiting for work.")).length, 1);
   assert.match(s.lines.at(-1), /removed from Tangence/);
   assert.ok(!text.includes(CANARIES.token), "the token is never printed");
