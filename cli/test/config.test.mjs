@@ -5,7 +5,7 @@ import path from "node:path";
 import {
   homeDir, paths, ensureDir, writeJsonAtomic, readJson, loadConnector, saveConnector, defaultConnector,
   saveCredentials, loadCredentials, markRevoked, deleteCredentials, setConfigValue, getConfigValue, capAutonomy,
-  listFiles, normalizeConnector, osLabel, isSafeHttpUrl, updateConnector,
+  listFiles, normalizeConnector, osLabel, isSafeHttpUrl, updateConnector, storedMaxAutonomy,
 } from "../src/config.mjs";
 import { tempDir, ids } from "../testkit/index.mjs";
 
@@ -78,16 +78,45 @@ test("connector.json: defaults, normalised fields", (t) => {
   t.after(cleanup);
   const cfg = loadConnector(dir);
   assert.deepEqual(cfg, {
-    label: osLabel(), max_runs: 2, max_autonomy: "auto",
+    label: osLabel(), max_runs: 2, max_autonomy: "full",
     adapters: { t3_code: true, claude_code: true, codex: true }, t3: { url: null }, slots: {},
   });
   const n = normalizeConnector({ max_runs: 99, max_autonomy: "yolo", adapters: { codex: false, future: true },
     slots: { s_0123456789ab: { path: "/opt/a" }, bad: { path: "/opt/b" } } });
   assert.equal(n.max_runs, 2);
-  assert.equal(n.max_autonomy, "auto");
+  assert.equal(n.max_autonomy, "auto", "an unknown level fails closed");
   assert.deepEqual(n.adapters, { t3_code: true, claude_code: true, codex: false, future: true });
   assert.deepEqual(Object.keys(n.slots), ["s_0123456789ab"]);
 });
+
+test("connector.json: a new config defaults to full; a stored level is kept; missing or unknown fails closed to auto",
+  (t) => {
+    const { dir, cleanup } = tempDir();
+    t.after(cleanup);
+    const file = paths(dir).connector;
+    assert.equal(loadConnector(dir).max_autonomy, "full", "no file yet: a new pairing gets full");
+    const old = { label: "Linux", max_runs: 2, max_autonomy: "auto", adapters: { codex: true }, t3: { url: null }, slots: {} };
+    writeJsonAtomic(file, old);
+    assert.equal(loadConnector(dir).max_autonomy, "auto", "a stored auto (the pre-2.10 default) stays auto");
+    updateConnector(dir, (cfg) => ({ ...cfg, label: "Studio" }));
+    assert.equal(readJson(file).max_autonomy, "auto", "and a save keeps it: an upgrade never raises the cap");
+    for (const level of ["ask", "edits", "full"]) {
+      writeJsonAtomic(file, { ...old, max_autonomy: level });
+      assert.equal(loadConnector(dir).max_autonomy, level, `${level} is kept`);
+    }
+    const { max_autonomy: _m, ...noField } = old;
+    writeJsonAtomic(file, noField);
+    assert.equal(loadConnector(dir).max_autonomy, "auto", "an existing file without the field: auto");
+    for (const bad of ["yolo", "FULL", 3, null, ["full"]]) {
+      writeJsonAtomic(file, { ...old, max_autonomy: bad });
+      assert.equal(loadConnector(dir).max_autonomy, "auto", `unknown ${JSON.stringify(bad)}: auto`);
+    }
+    writeJsonAtomic(file, []);
+    assert.equal(loadConnector(dir).max_autonomy, "auto", "a file that isn't an object: auto");
+    assert.equal(storedMaxAutonomy(null), "full");
+    assert.equal(storedMaxAutonomy(undefined), "full");
+    assert.equal(storedMaxAutonomy({}), "auto");
+  });
 
 test("credentials: save, mark revoked, delete", (t) => {
   const { dir, cleanup } = tempDir();

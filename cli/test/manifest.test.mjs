@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { buildManifest, manifestHash, canonicalJson, probeAdapters, createManifestSync, cleanProviders } from "../src/manifest.mjs";
 import { createRegistry } from "../src/adapters/index.mjs";
 import { createFakeAdapter } from "../src/adapters/fake.mjs";
-import { defaultConnector, saveConnector, loadConnector, updateConnector } from "../src/config.mjs";
+import { defaultConnector, saveConnector, loadConnector, updateConnector, setConfigValue } from "../src/config.mjs";
 import { repoAdd, runGit } from "../src/repos.mjs";
 import { createLogger } from "../src/log.mjs";
 import { tempDir, ids, manualClock, flush, logSink, assertNoCanary } from "../testkit/index.mjs";
@@ -33,10 +33,38 @@ test("buildManifest: R5 shape, no path anywhere in the body", async (t) => {
   const m = buildManifest({ cfg, probes });
   assert.deepEqual(m.repos, [{ slot_id, repo: "acme/app", project_ids: [pid], default_branch: null }]);
   assert.equal(m.max_runs, 2);
+  assert.equal(m.max_autonomy, "full", "the default cap");
   assert.equal(m.adapters[0].kind, "fake");
   const body = JSON.stringify(m);
   assert.ok(!body.includes(dir) && !body.includes("secret-checkout-name") && !body.includes("tok@"), body);
   assert.ok(!body.includes(path.sep + "tmp") && !body.includes("/opt"), "no path at all");
+});
+
+test("buildManifest: max_autonomy is the cap the runner applies (one of ask|edits|auto|full)", () => {
+  const m = (cfg) => buildManifest({ cfg, probes: [] }).max_autonomy;
+  assert.equal(m(defaultConnector()), "full");
+  assert.equal(m({ ...defaultConnector(), max_autonomy: "edits" }), "edits");
+  assert.equal(m({ ...defaultConnector(), max_autonomy: "auto" }), "auto", "a stored auto is reported as is");
+  assert.equal(m({ ...defaultConnector(), max_autonomy: "yolo" }), "auto", "malformed: auto, failing closed");
+  assert.equal(m({ ...defaultConnector(), max_autonomy: undefined }), "auto");
+});
+
+test("sync: changing max-autonomy sends the manifest again at the next tick", async (t) => {
+  const { dir, cleanup } = tempDir();
+  t.after(cleanup);
+  saveConnector(dir, defaultConnector({ label: "Linux" }));
+  const puts = [];
+  const api = { putCapabilities: async (m) => { puts.push(m); return { accepted: true, changed: true }; } };
+  const clock = manualClock();
+  const sync = createManifestSync({ api, home: dir, registry: createRegistry([createFakeAdapter({ kind: "claude_code" })]), clock });
+  await sync.start();
+  assert.equal(puts.at(-1).max_autonomy, "full");
+  updateConnector(dir, (cfg) => setConfigValue(cfg, "max-autonomy", "edits"));
+  await clock.advance(5 * 60_000);
+  await flush(20);
+  assert.equal(puts.length, 2);
+  assert.equal(puts.at(-1).max_autonomy, "edits");
+  sync.stop();
 });
 
 test("probeAdapters: off in config or failing → available false", async () => {

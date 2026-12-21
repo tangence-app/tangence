@@ -1,6 +1,7 @@
 // What a machine tells Tangence (plan R5): its checkouts as `{slot_id, repo, project_ids, default_branch}` (never
-// a path), each adapter's probe, and `max_runs`. Sent with `PUT /machine/capabilities` on start, every 5 minutes
-// and when an adapter says its catalog changed, but only when its hash changed since the last accepted send.
+// a path), each adapter's probe, `max_runs`, and `max_autonomy` (the local cap, so the app can warn before a send).
+// Sent with `PUT /machine/capabilities` on start, every 5 minutes and when an adapter says its catalog changed, but
+// only when its hash changed since the last accepted send.
 import crypto from "node:crypto";
 import { loadConnector, updateConnector, AUTONOMY_LEVELS } from "./config.mjs";
 import { refreshCheckouts, runGit } from "./repos.mjs";
@@ -107,7 +108,10 @@ export async function probeAdapters({ registry, cfg, log = silentLogger, timeout
 
 /**
  * The capabilities body. `missing` lists slot ids whose folder is gone; they are left out until they come back.
- * Only the four public fields of a slot are copied, so a path can't slip in.
+ * Only the four public fields of a slot are copied, so a path can't slip in. `max_autonomy` is one of ask, edits,
+ * auto, full: the level the runner caps each run to (`auto` if malformed, failing closed). A backend that doesn't
+ * know it drops it (unknown fields are dropped, not refused); it is in the hash, so changing it sends the manifest
+ * again at the next tick.
  */
 export function buildManifest({ cfg, probes, missing = [] }) {
   const repos = Object.entries(cfg.slots ?? {})
@@ -119,7 +123,7 @@ export function buildManifest({ cfg, probes, missing = [] }) {
       project_ids: Array.isArray(s.project_ids) ? s.project_ids.filter((p) => typeof p === "string") : [],
       default_branch: typeof s.default_branch === "string" ? s.default_branch : null,
     }));
-  return { repos, adapters: probes, max_runs: cfg.max_runs };
+  return { repos, adapters: probes, max_runs: cfg.max_runs, max_autonomy: AUTONOMY_LEVELS.includes(cfg.max_autonomy) ? cfg.max_autonomy : "auto" };
 }
 
 /**

@@ -207,8 +207,9 @@ tangence service install  # keep it running (Linux systemd, macOS launchd); or `
 - **Pairing** shows a code in the terminal; you approve it signed in to Tangence. `tangence unpair`, or removing the
   machine in the app, ends it.
 - **Only the checkouts you add**, and only your own sends: a machine is personal, even in a shared workspace.
-- **A cap on autonomy:** `auto` by default; `full` (any command, any file, no prompt) only after
-  `tangence config set max-autonomy full`, typed in a terminal.
+- **A cap on autonomy:** `full` (any command, any file, no prompt) on a new pairing; a machine paired before 2.10
+  keeps its level. Change it with `tangence config set max-autonomy <ask|edits|auto|full>`. The connector tells
+  Tangence the cap.
 - **Each agent needs the Tangence MCP** set up and logged in to the same account (see "Connect your agent"). For
   T3 Code, also run `tangence t3 login` once.
 - **Plan mode:** the agent plans read-only and sends you the plan in Tangence; approving it starts the work in the
