@@ -211,14 +211,17 @@ test("triage v2: read-only, ids only, the full v2 workflow without files or rela
   assert.ok(!scoped.includes("Secret task title"));
 });
 
-test("triage every task: untriaged scope, any route, a person's route stays, no batch of one", () => {
+test("triage every task: untriaged scope, any route, a person's route stays, no batch of one, small fixes, area parents", () => {
   for (const name of ["triage", "triage-scoped"]) {
     const p = buildPrompt(CASES[name]);
     assert.match(p, /^Triage the untriaged tasks of project `prj_golden_1`/, name);
     assert.ok(!p.includes("inbox\"]") && !p.includes("left the inbox"), `${name}: no inbox-only scope`);
     assert.match(p, /none for a route a person set \(it stays\)/, name);
     assert.match(p, /of 2 to 5 of the owner's ready leaf delegate tasks \(reason owner or asked\)/, name);
-    assert.match(p, /agents' tasks under an open parent that fits \(`parent_id`\)/, name);
+    assert.match(p, /then one "Small fixes" batch per repo of 2 to 8 of the rest that are small, even unrelated \(not urgent/, name);
+    assert.match(p, /agents' tasks under an open parent of their area \(`parent_id`\)/, name);
+    assert.match(p, /loose agents' tasks triaged before included/, name);
+    assert.match(p, /never a catch-all parent/, name);
     assert.match(p, /under a `new_parents` entry titled in the owner's words/, name);
     assert.match(p, /never a batch of one/, name);
   }

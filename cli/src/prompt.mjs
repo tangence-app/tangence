@@ -336,9 +336,11 @@ export function buildPrompt(run, { session = null, defaultBranch = null, checkou
       + "agent set, none for a route a person set (it stays); priority, labels, hard `blocked_by`/`blocks`, "
       + "`parent_id`, `branch` for an active worktree, `drop_reason` only for a task an agent filed, "
       + "`new_batches`/`add_to_batches` of 2 to 5 of the owner's ready leaf delegate tasks (reason owner or asked) "
-      + "that go together (same parent, branch or files, or a blocker chain), never a batch of one, and agents' "
-      + "tasks under an open parent that fits (`parent_id`) or, 2 or more with one outcome, under a `new_parents` "
-      + "entry titled in the owner's words; no `files` or `related_to`. A task a person wrote that "
+      + "that go together (same parent, branch or files, or a blocker chain), then one \"Small fixes\" batch per repo "
+      + "of 2 to 8 of the rest that are small, even unrelated (not urgent, not on a feature branch, nothing needing "
+      + "its own review), never a batch of one; agents' tasks under an open parent of their area (`parent_id`) or, "
+      + "2 or more of one area (loose agents' tasks triaged before included), under a `new_parents` entry titled "
+      + "in the owner's words, never a catch-all parent; no `files` or `related_to`. A task a person wrote that "
       + "looks obsolete goes to schedule with hold \"decision\" and a `triage_drop` ask. "
       + LINES.data);
     parts.push(LINES.safety);
