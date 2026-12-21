@@ -95,13 +95,13 @@ landed without `complete_tasks`, a task whose subject you see in the git log.
 The owner reads the top level: parents and loose tasks. Each top-level row is an outcome they recognise; agents'
 sub-tasks keep their technical titles.
 
-- **Group what's loose.** Loose tasks, agents' or the owner's, that serve one outcome go under one parent: an open
-  parent that fits (`reparent`), else `create_parent` for 2+ of them. One that fits no outcome stays loose.
-  Failing-test tasks share one parent ("Failing tests"). The owner's task in a batch stays: the batch is its group
-  (`owners_task_in_batch`). A parent in a live batch takes no sub-tasks.
-- **Nest, merge, split.** Parents that serve one larger outcome go under it (`parent_id`). Two parents for one
-  outcome: `merge_parents` into the one with more history (its open sub-tasks move). A parent with 10+ open
-  sub-tasks covering several outcomes: `create_parent` and `reparent`.
+- **Group what's loose.** Loose tasks, agents' or the owner's, of one area the owner recognises (a screen, a feature,
+  a part of the system) go under one parent of that area (`reparent`), else `create_parent` for 2+. One that fits no
+  area stays loose; failing tests share "Failing tests". Never a catch-all ("Misc"): the owner sends a parent whole.
+  The owner's task in a batch stays: the batch is its group (`owners_task_in_batch`). A parent in a live batch takes
+  no sub-tasks.
+- **Nest, merge, split.** Parents of one larger outcome go under it (`parent_id`). Two for one area: `merge_parents`
+  into the one with more history. 10+ open sub-tasks over several areas: `create_parent` and `reparent`.
 - **Plain names on top.** A top-level parent an agent or triage made gets a name the owner reads without the code:
   6 words or fewer, the outcome for users or the business, no file or function names ("Vocab loads faster",
   "Failing tests"): `retitle`. An agent's task whose title no longer says what's left: `retitle`. Propose a new

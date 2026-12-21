@@ -2,6 +2,24 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.11.0 (2026-12-21)
+
+Fewer ways round the filing rules, parents by area, and one batch for small fixes. The `update_tasks` rules below
+need a Tangence server that refuses an agent's rewrite of your task (`owners_title`, `owners_text`) and takes
+`asked`; the skill text works with any server.
+
+- `/tangence:file`: turning an existing task into other work is filing under another name. On your task, an agent
+  adds lines and keeps your title and lines; `asked: true` on `update_tasks` only when you asked for that edit. An
+  agent's task it rewrites goes back to triage. Letting a leftover go in the report ends it; a tool the agent can
+  install, or a check, is never `out_of_reach`; a refused item is never re-sent with a reason or blocker that isn't
+  true.
+- `/tangence:triage`: agents' tasks go under a parent by area you recognise (a screen, a feature, a part of the
+  system), and a new parent may take loose agents' tasks triaged before; never a catch-all parent. Your small ready
+  tasks that would each go alone go together in one "Small fixes" batch per repo (2 to 8; never an urgent task, one
+  on a feature branch, or one that needs its own review or plan).
+- `/tangence:cleanup` groups loose tasks by area too, with no catch-all parent.
+- The connector's triage prompt (for an agent without the plugin's skills) says the same.
+
 ## 2.10.0 (2026-12-21)
 
 New machines run at Full access by default, and every machine tells Tangence its cap. The cap in the manifest needs

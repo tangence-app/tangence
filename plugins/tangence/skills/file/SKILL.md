@@ -1,6 +1,6 @@
 ---
 name: file
-description: Decide what happens to work left over at the end of a task: finish it now, put it in your report, ask the user, or file a Tangence task only when no agent in this session can do it; also close a task without doing it. Use before calling create_tasks, when work is left at the end of a task, when a decision is needed and no one reads the session, or when a task turns out to be a duplicate or obsolete.
+description: Decide what happens to work left over at the end of a task: finish it now, put it in your report, ask the user, or file a Tangence task only when no agent in this session can do it; also close a task without doing it. Use before calling create_tasks or giving an existing task a new title or text, when work is left at the end of a task, when a decision is needed and no one reads the session, or when a task turns out to be a duplicate or obsolete.
 ---
 
 # Leftovers: finish, report, ask, or file
@@ -15,12 +15,18 @@ now, and files only what no agent in the session can do.
    to your change, the stale files to regenerate. "Outside my scope", "not on this branch" and "cause unknown" aren't
    reasons to stop: they are work.
 2. **Put it in your final report,** or in the task's `complete_tasks` summary when you work a batch: what you didn't
-   do or check, and why (`Not checked: …`). The user, or the agent that started you, reads it and decides.
+   do or check, and why (`Not checked: …`). The user, or the agent that started you, reads it and decides. That
+   ends it: a leftover named in the report isn't lost, and one not worth doing can simply be let go.
 3. **Ask** when it needs a decision: in a live conversation, in the conversation; when no one reads the session,
    with Tangence's `ask` (below).
 4. **File a task** only when no agent in this session can do it: it waits on a date or another task; it needs the
    user's account, money, signature or physical device; it needs its own plan; or it lives in a repo or system
    this session can't change.
+
+The order holds however the work lands on the board. Turning an existing task into other work (a new title, its
+lines replaced) is filing under another name. On the user's task the server keeps their title and lines
+(`owners_title`, `owners_text`): add your line next to theirs. Send `asked: true` on `update_tasks` only when the user
+asked for that edit in this conversation. An agent's task you rewrite goes back to triage.
 
 ## Never filed
 
@@ -30,6 +36,7 @@ now, and files only what no agent in the session can do.
 - A nit: fix it or let it go.
 - A decision or a budget approval: that's an `ask`.
 - Anything whose only reason is scope, branch or an unknown cause.
+- A missing tool you can install, or a check you could make some other way: neither is out of reach.
 - A receipt (work already done), or a task that only tracks a merge: `complete_tasks` records unmerged work as In
   review, and Tangence follows the merge.
 
@@ -52,7 +59,7 @@ Call `check_in` as [`check-in.md`](../work/check-in.md) says, then pass its `age
 
 | `reason` | When | Required with it | Not this |
 |---|---|---|---|
-| `found` | Work you found that this session can't do. `blocker` says why: `needs_plan` (it needs its own plan; the route becomes `schedule` with hold `plan`) or `out_of_reach` (it lives in a repo or system this session can't change) | `blocker`, `why_not_now` (for `out_of_reach`, where it lives); with `out_of_reach`, `route` `delegate` or `schedule` | "Add tests for the new parser", "Fix the flaky login test", "Regenerate the stale pages": do them now |
+| `found` | Work you found that this session can't do. `blocker` says why: `needs_plan` (it needs its own plan; the route becomes `schedule` with hold `plan`) or `out_of_reach` (it lives in a repo or system this session can't change; not a tool you can install, not a check) | `blocker`, `why_not_now` (for `out_of_reach`, where it lives); with `out_of_reach`, `route` `delegate` or `schedule` | "Add tests for the new parser", "Fix the flaky login test", "Regenerate the stale pages": do them now |
 | `wait` | It can only happen after a date or after another task | `not_before` (`YYYY-MM-DD`) or `blocked_by`, and `why_not_now` | "Check the deploy tomorrow" when you can check it before you finish; a `due_date` used as "not before" |
 | `idea` | Worth weighing later (its route becomes `idea`) | | "Decide whether exports stay in the free plan": that's an ask |
 | `plan` | A step of a plan you are writing, under the planned task | `parent_id` | One task per phase of a plan you're about to carry out yourself |
@@ -66,8 +73,9 @@ Call `check_in` as [`check-in.md`](../work/check-in.md) says, then pass its `age
   `session_budget`. The connection also has an hourly cap (8 such tasks per project); past it, `limit_reached`.
   Either way, put the rest in your report.
 - **A refused item** comes back `skipped` with a `reason` and a `hint` saying what to do instead:
-  `blocker_required` (do it now), `step_required` (a visual check is yours to shoot and show),
-  `check_in_required`, `session_budget`, `limit_reached`.
+  `blocker_required` (do it now, or let it go in your report), `step_required` (a visual check is yours to shoot
+  and show), `check_in_required`, `session_budget`, `limit_reached`. Take the hint; don't re-send the item with a
+  reason or blocker that isn't true.
 
 Every task goes through triage, whoever files it; the route you give is a suggestion triage confirms or changes,
 and triage drops an agent's task that breaks these rules. By default, what triage makes ready goes to agents with
@@ -87,8 +95,8 @@ asked.
 - **Group.** Several findings of one kind go in one task, a checklist line each: the budget is small.
 - **Don't search first: the create checks.** An item that looks like an open or recent task comes back `skipped`
   with `check_similar` and the closest matches. Read them (`get_tasks`), then add your finding to one of them
-  (`update_tasks`: a checklist line, or a paragraph in its doc), send it again with `not_duplicate_of` naming every
-  match when it really is different, or drop it.
+  (`update_tasks`: a checklist line or a paragraph added to its doc, theirs kept), send it again with
+  `not_duplicate_of` naming every match when it really is different, or drop it.
 - One `create_tasks` call per project (up to 20 tasks) with a new `idempotency_key` and your `agent_id`. Then tell
   the user in one line what you filed (as `[title](<url>)`, the returned `url`), where, and why.
 
