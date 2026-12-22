@@ -13,6 +13,7 @@ import {
 } from "./cli-tools.mjs";
 import { silentLogger } from "../log.mjs";
 import { runLimits } from "../prompt.mjs";
+import { sessionName } from "../session-name.mjs";
 
 export const KIND = "claude_code";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -263,7 +264,8 @@ export function claudeArgv(run, { servers = [], sessionId = null, strict = false
     argv.push("--resume", resume);
   } else {
     if (typeof sessionId !== "string" || !UUID_RE.test(sessionId)) throw startError("agent_error");
-    argv.push("--session-id", sessionId);
+    // One argument, so a title starting with a dash is never read as a flag. A continue run keeps its session's name.
+    argv.push("--session-id", sessionId, `--name=${sessionName(run)}`);
   }
   if (strict) argv.push("--strict-mcp-config");
   return argv;

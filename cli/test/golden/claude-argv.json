@@ -15,7 +15,8 @@
     "--permission-mode",
     "acceptEdits",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
   ],
   "work_auto": [
     "-p",
@@ -33,7 +34,8 @@
     "--permission-mode",
     "auto",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
   ],
   "work_full": [
     "-p",
@@ -51,7 +53,8 @@
     "--permission-mode",
     "bypassPermissions",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
   ],
   "work_ask": [
     "-p",
@@ -69,7 +72,8 @@
     "--permission-mode",
     "dontAsk",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
   ],
   "work_subagents_off": [
     "-p",
@@ -89,7 +93,8 @@
     "--disallowedTools",
     "Agent,Task,Workflow",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
   ],
   "triage": [
     "-p",
@@ -109,7 +114,8 @@
     "--disallowedTools",
     "Edit,Write,NotebookEdit,Agent,Task,Workflow",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Triage (Tangence)"
   ],
   "triage_subagents_on": [
     "-p",
@@ -129,7 +135,8 @@
     "--disallowedTools",
     "Edit,Write,NotebookEdit,Agent,Task,Workflow",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Triage (Tangence)"
   ],
   "triage_root": [
     "-p",
@@ -149,7 +156,8 @@
     "--disallowedTools",
     "Edit,Write,NotebookEdit,Agent,Task,Workflow",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Triage (Tangence)"
   ],
   "triage_plugin": [
     "-p",
@@ -169,7 +177,8 @@
     "--disallowedTools",
     "Edit,Write,NotebookEdit,Agent,Task,Workflow",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Triage (Tangence)"
   ],
   "cleanup": [
     "-p",
@@ -191,7 +200,8 @@
     "--max-turns",
     "200",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Cleanup (Tangence)"
   ],
   "cleanup_subagents_on": [
     "-p",
@@ -213,7 +223,8 @@
     "--max-turns",
     "200",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Cleanup (Tangence)"
   ],
   "cleanup_root": [
     "-p",
@@ -235,7 +246,8 @@
     "--max-turns",
     "200",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Cleanup (Tangence)"
   ],
   "cleanup_plugin": [
     "-p",
@@ -257,7 +269,8 @@
     "--max-turns",
     "200",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Cleanup (Tangence)"
   ],
   "cleanup_no_limits": [
     "-p",
@@ -277,7 +290,8 @@
     "--disallowedTools",
     "Edit,Write,NotebookEdit,Agent,Task,Workflow",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Cleanup (Tangence)"
   ],
   "plan": [
     "-p",
@@ -297,7 +311,8 @@
     "--disallowedTools",
     "Agent,Task,Workflow",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
   ],
   "continue_approved": [
     "-p",
@@ -351,7 +366,8 @@
     "--permission-mode",
     "auto",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
   ],
   "plugin_server": [
     "-p",
@@ -369,7 +385,8 @@
     "--permission-mode",
     "auto",
     "--session-id",
-    "0e36d676-e0ec-56f5-9af0-0be1abc7d516"
+    "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
   ],
   "strict_mcp": [
     "-p",
@@ -388,6 +405,7 @@
     "auto",
     "--session-id",
     "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
+    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)",
     "--strict-mcp-config"
   ]
 }

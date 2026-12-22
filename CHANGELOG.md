@@ -4,9 +4,13 @@ All notable changes to this repository are listed here. Versions follow [Semanti
 
 ## 2.13.0 (2026-12-22)
 
-A batch Tangence sends no longer tells the agent that no one is reading. It says whether you can reply, and what to do
-with a decision that is yours. Works with any Tangence server.
+Sessions Tangence starts have readable names, and a sent batch no longer tells the agent that no one is reading: it
+says whether you can reply, and what to do with a decision that is yours. The names need a Tangence server that sends
+a run's `title`; with an older one they read "Batch (Tangence b_…)".
 
+- A T3 Code thread and a Claude Code session are named after the work, then the batch's id: "Fix the login crash
+  (Tangence b_…)", "12 tasks · Yomimaru (Tangence b_…)", "Triage 3 tasks · Yomimaru (Tangence)", "Cleanup · Yomimaru
+  (Tangence)". They read "Tangence batch b_…" before. `codex exec` takes no name.
 - The connector's prompt for a batch: in T3 Code, you can open the session and reply but may not be there; in Claude
   Code and Codex, you can't reply while it runs. On all three: don't guess your decisions, send them with `ask`,
   finish what doesn't depend on them, then stop and end with the question. In T3 Code, your reply in the session is
