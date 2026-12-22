@@ -215,8 +215,9 @@ tangence service install  # keep it running (Linux systemd, macOS launchd); or `
 - **Plan mode:** the agent plans read-only and sends you the plan in Tangence; approving it starts the work in the
   same session (a T3 Code thread gets your answer as a new message, and you can also approve it in the thread).
 
-A session Tangence starts follows the `work` skill's [`sent.md`](plugins/tangence/skills/work/sent.md): no one is
-reading it, so it asks you through Tangence, works only the batch it was sent and stops on a conflict. Everything
+A session Tangence starts follows the `work` skill's [`sent.md`](plugins/tangence/skills/work/sent.md): you may
+not be there, so it sends you its questions through Tangence, works only the batch it was sent and stops on a conflict.
+A T3 Code session is a thread you can open and reply in; Claude Code and Codex take no reply while they run. Everything
 the CLI stores, and how to remove it: [`cli/README.md`](cli/README.md).
 
 ## Privacy

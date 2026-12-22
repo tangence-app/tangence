@@ -21,7 +21,7 @@ task In review until its PR is merged. You keep your attention on the decisions.
 - **`/tangence:tick`** is one scheduled pass for this checkout: triage new tasks, resume or start at most one batch.
   When nothing waits it makes one call and stops. The repository README says how to schedule it.
 - **`/tangence:file`** holds the rules for leftovers: finish what an agent can finish now, put the rest in the
-  report, ask you through Tangence when no one is reading, file a task only when no agent in the session can do it,
+  report, ask you through Tangence when you may not be there, file a task only when no agent in the session can do it,
   and drop a duplicate rather than delete it.
 - **`/tangence:cleanup`** reads the board against the code and git and records one change set: shipped tasks
   closed with their commits, agents' noise dropped, loose agents' tasks grouped, stale batches cleaned, and up to 2

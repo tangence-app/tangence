@@ -1,4 +1,6 @@
-The person who sent this batch asked for changes to your plan for batch `b_golden_1` in project `prj_golden_1`; their note follows. No one is reading this session live.
+The person who sent this batch asked for changes to your plan for batch `b_golden_1` in project `prj_golden_1`; their note follows.
+
+The owner can't reply while this session runs. When a decision is the owner's to make, don't guess: put it in the plan as a question, with the option you recommend.
 
 Still plan mode: revise the plan. Don't call `start_batch`, don't edit files, and end with the revised plan as your final message.
 

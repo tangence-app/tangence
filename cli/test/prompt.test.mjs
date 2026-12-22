@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildPrompt, fenceNote, sessionLine, readLine, checkoutsLine, parentLine, orchestratorLine, deepCheckLine,
-  runLimits, PromptError, LINES, READ_ONLY_KINDS } from "../src/prompt.mjs";
+  ownerLine, runLimits, PromptError, LINES, READ_ONLY_KINDS } from "../src/prompt.mjs";
 
 const GOLDEN = path.join(path.dirname(fileURLToPath(import.meta.url)), "golden");
 // Fixture ids that aren't 24-hex (check-forbidden.sh rejects those in tracked files).
@@ -132,6 +132,33 @@ test("triage and cleanup never spawn subagents, whatever the target says (their 
   }
   assert.ok(buildPrompt({ ...CASES.batch, target: { ...CASES.batch.target, use_subagents: true } })
     .includes(LINES.subagentsOn), "a batch still may");
+});
+
+test("the owner line: a batch says whether they can reply and what to do with their decisions; triage and cleanup keep theirs", () => {
+  const BATCHES = { work: batch({}), planned: batch({ plan_mode: true }), approved: CASES["continue-approved"],
+    changes: CASES["continue-changes"] };
+  for (const adapter of ["claude_code", "codex", "t3_code"]) {
+    const interactive = adapter === "t3_code";
+    for (const [name, base] of Object.entries(BATCHES)) {
+      const p = buildPrompt({ ...base, target: { ...base.target, adapter } });
+      const planning = base.target.plan_mode;
+      const what = `${adapter} ${name}`;
+      assert.equal(p.split(ownerLine({ interactive, planning })).length, 2, `${what}: once`);
+      assert.ok(!p.includes(LINES.nobody), `${what}: never "no one is reading"`);
+      assert.equal(p.includes(LINES.reachThread), interactive, what);
+      assert.equal(p.includes(LINES.reachHeadless), !interactive, what);
+      assert.equal(p.includes(LINES.replyHere), interactive, what);
+      assert.equal(p.includes(LINES.decidePlan), planning, `${what}: a plan carries its own questions`);
+      assert.equal(p.includes(LINES.decide), !planning, `${what}: work sends them with ask`);
+    }
+    for (const kind of READ_ONLY_KINDS) {
+      const p = buildPrompt({ ...CASES[kind], target: { ...CASES[kind].target, adapter } });
+      assert.ok(p.includes(LINES.nobody), `${adapter} ${kind}`);
+      for (const line of ["reachThread", "reachHeadless", "decide", "decidePlan", "replyHere"]) {
+        assert.ok(!p.includes(LINES[line]), `${adapter} ${kind}: ${line}`);
+      }
+    }
+  }
 });
 
 test("plan mode: headless never calls start_batch; work mode does; triage ignores plan mode", () => {
