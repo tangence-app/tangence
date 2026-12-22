@@ -38,6 +38,21 @@ Agents only work in the checkouts you add:
 Tangence learns each checkout as its `owner/name` (from the `origin` remote), the `Tangence project: <id>` lines
 in its `CLAUDE.md` or `AGENTS.md`, and its default branch, under a random slot id. Never its path.
 
+It also learns each checkout's branches, so its Worktrees panel can show every branch under the one it was cut from,
+the ones you haven't pushed included. For each local branch (the 200 with the newest commits):
+
+- its name, and its parent's name;
+- the date of its last commit and the date it was created;
+- how many commits it has that its parent doesn't, whether it is checked out, whether it is on `origin`, and whether
+  it is merged into its parent.
+
+For 60 days it also gets the name of each branch you deleted once it was merged, with its parent's name and the date.
+Never a path, a commit id, a commit message or an author.
+
+The connector reads the parent from git's reflog on this machine, or works it out from the commits; when neither
+decides, it sends none. It looks for changes every minute, with git commands that only read, and sends a checkout's
+branches when they changed, or every 6 hours.
+
 ## Agents
 
 The connector finds the agents installed here and tells Tangence their models and settings, so the app offers only
@@ -151,6 +166,7 @@ Everything lives in `~/.tangence/` (folder mode 0700, files 0600; `TANGENCE_HOME
 |---|---|
 | `credentials.json` | the machine id, its token and the relay URL |
 | `connector.json` | the label, `max_runs`, `max_autonomy`, the adapters you turned on, and your checkouts (slot id to path) |
+| `branches.json` | per checkout, each branch's last commit id and parent, and the branches merged and deleted in the last 60 days |
 | `t3-session.json` | the T3 Code session token, when you use T3 Code |
 | `runs/<run_id>.json`, `.out`, `.last` | each run's record, the agent's output and Codex's last message, deleted after 7 days |
 | `logs/connector.log` | the service's log on macOS (on Linux it goes to the journal: `tangence service logs`) |

@@ -196,6 +196,7 @@ function connectSetup(t) {
     paired: true, env: { TANGENCE_FAKE_ADAPTER: "fake", TANGENCE_RELAY_URL: LANE_RELAY },
     routes: {
       "PUT /machine/capabilities": { body: { accepted: true, changed: true, manifest_hash: "h" } },
+      "PUT /machine/branches": { body: { accepted: true, changed: true } },
       "POST /machine/ticket": { body: { ticket: "tk", ws_url: "ws://127.0.0.1:8787/ws", expires_at: "2026-12-08T10:01:00Z" } },
       "POST /machine/runs/claim": { body: { runs: [] } },
       [`POST /machine/runs/${runId}/events`]: (req) => { posted.push(req.body); return { status: 200, body: { ok: true } }; },
@@ -232,6 +233,7 @@ test("connect: manifest, socket, claim, a run to the end, then a 4003 close exit
   assert.deepEqual(JSON.parse(sock.sent[0]), { type: "hello", v: 1, active_runs: 0, max_runs: 2 });
   await until(() => sock.sent.map((x) => JSON.parse(x)).some((f) => f.type === "load" && f.active_runs === 0)
     && sock.sent.map((x) => JSON.parse(x)).some((f) => f.type === "load" && f.active_runs === 1), { what: "load frames" });
+  await until(() => s.sink.events().some((e) => e.event === "branches_sent"), { what: "branches" });
   sock.serverClose(4003, "machine_revoked");
   assert.equal(await exit, 0);
   assert.equal(loadCredentials(s.home).revoked, true);
@@ -242,6 +244,9 @@ test("connect: manifest, socket, claim, a run to the end, then a 4003 close exit
   assert.match(text, /Checkouts: 1 · Agents: fake · Max runs: 2 · Max autonomy: full/);
   const put = s.fetch.calls.find((c) => c.url.pathname === "/machine/capabilities");
   assert.equal(put.body.max_autonomy, "full", "the manifest carries the machine's cap");
+  const paths = s.fetch.calls.map((c) => c.url.pathname);
+  assert.ok(paths.indexOf("/machine/branches") > paths.indexOf("/machine/capabilities"), "branches after the manifest");
+  assert.equal(s.fetch.calls.find((c) => c.url.pathname === "/machine/branches").body.slot_id, slot_id);
   assert.equal(s.lines.filter((l) => l.includes("Connected. Waiting for work.")).length, 1);
   assert.match(s.lines.at(-1), /removed from Tangence/);
   assert.ok(!text.includes(CANARIES.token), "the token is never printed");

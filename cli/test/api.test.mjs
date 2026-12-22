@@ -9,6 +9,7 @@ const token = ids.token();
 test("paths: 03's proxy allowlist", () => {
   assert.equal(PATHS.ticket, "/machine/ticket");
   assert.equal(PATHS.capabilities, "/machine/capabilities");
+  assert.equal(PATHS.branches, "/machine/branches");
   assert.equal(PATHS.me, "/machine/me");
   assert.equal(PATHS.claim, "/machine/runs/claim");
   assert.equal(PATHS.events(ids.run()), `/machine/runs/${ids.run()}/events`);

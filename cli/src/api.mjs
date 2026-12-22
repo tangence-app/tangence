@@ -12,6 +12,7 @@ export const PATHS = Object.freeze({
   poll: "/machine/pairings/poll",
   ticket: "/machine/ticket",
   capabilities: "/machine/capabilities",
+  branches: "/machine/branches",
   me: "/machine/me",
   claim: "/machine/runs/claim",
   events: (runId) => `/machine/runs/${runId}/events`,
@@ -132,6 +133,8 @@ export function createApi({
     ticket: () => request("POST", PATHS.ticket),
     /** The R5 manifest → `{accepted, changed, manifest_hash}`. */
     putCapabilities: (manifest) => request("PUT", PATHS.capabilities, { body: manifest }),
+    /** One checkout's branches (branches.mjs) → `{accepted, changed}`; 404 from a server without the route. */
+    putBranches: (report) => request("PUT", PATHS.branches, { body: report }),
     /** → `{machine_id, label, revoked, revoked_at, account_email, created_at}`. */
     me: () => request("GET", PATHS.me),
     /** Revokes this machine (`tangence unpair`): 204, empty. */

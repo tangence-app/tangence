@@ -130,7 +130,8 @@ export function buildManifest({ cfg, probes, missing = [] }) {
  * Keeps the backend's copy of the manifest current. `cliVersion` (this package's version) is sent with each manifest
  * but kept out of its hash.
  * @returns {{start(): Promise<void>, stop(): void, sync({force}?): Promise<{sent: boolean, hash: string}>,
- *   probes(): Map<string, object>, missing(): string[]}}
+ *   probes(): Map<string, object>, missing(): string[], acceptedSlots(): string[]}} `acceptedSlots`: the checkouts
+ *   Tangence knows, from the last manifest it took (none before the first).
  */
 export function createManifestSync({
   api, home, registry, log = silentLogger, git = runGit, intervalMs = MANIFEST_INTERVAL_MS,
@@ -139,6 +140,7 @@ export function createManifestSync({
   let lastSent = null;
   let latest = new Map();
   let missing = [];
+  let acceptedSlots = [];
   let interval = null;
   let inflight = null;
   let again = false;
@@ -170,6 +172,7 @@ export function createManifestSync({
       // forced send at start carries a fresh version after an upgrade.
       const res = await api.putCapabilities(cliVersion ? { ...manifest, cli_version: cliVersion } : manifest);
       lastSent = hash;
+      acceptedSlots = manifest.repos.map((r) => r.slot_id);
       log.event("manifest_sent", { changed: res?.changed === true, count: manifest.repos.length });
       return { sent: true, hash };
     } catch (err) {
@@ -219,5 +222,6 @@ export function createManifestSync({
     sync,
     probes: () => latest,
     missing: () => [...missing],
+    acceptedSlots: () => [...acceptedSlots],
   };
 }

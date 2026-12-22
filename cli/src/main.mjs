@@ -11,6 +11,7 @@ import { createApi, resolveRelayUrl, ApiError } from "./api.mjs";
 import { pair, PairError, terminalConfirm, terminalSafe } from "./pair.mjs";
 import { repoAdd, repoScan, repoRemove, listCheckouts, RepoError } from "./repos.mjs";
 import { createManifestSync } from "./manifest.mjs";
+import { createBranchSync } from "./branch-sync.mjs";
 import { createRelay, EXIT_MESSAGES } from "./relay.mjs";
 import { createRunner } from "./runner.mjs";
 import { createRunsStore } from "./runs-store.mjs";
@@ -345,6 +346,7 @@ async function runConnector(d, { asService, home, creds, relayUrl, log }) {
   ensureDir(paths(home).runs);
   const registry = d.registry ?? await defaultRegistry({ env: d.env, log, home, relayUrl });
   const sync = createManifestSync({ api, home, registry, log, cliVersion: VERSION, ...(d.git ? { git: d.git } : {}) });
+  const branchSync = createBranchSync({ api, home, slots: () => sync.acceptedSlots(), log, ...(d.git ? { git: d.git } : {}) });
   const runner = createRunner({
     api, home, registry, store: createRunsStore({ dir: paths(home).runs }), probes: () => sync.probes(), log,
     env: d.env, onLoad: (n) => relay?.sendLoad(n), onRevoked: revokedBy,
@@ -372,6 +374,7 @@ async function runConnector(d, { asService, home, creds, relayUrl, log }) {
     + ` · Max autonomy: ${cfg.max_autonomy}`);
   if (!slots) d.out("  No checkouts yet: run `tangence repo add` in each one agents may work in.");
   await runner.start();
+  branchSync.start(); // in the background: a big repository never delays the first claim
 
   let connected = false;
   relay = createRelay({
@@ -403,6 +406,7 @@ async function runConnector(d, { asService, home, creds, relayUrl, log }) {
     signals.off("SIGINT", onSignal);
     signals.off("SIGTERM", onSignal);
     runner.stop();
+    branchSync.stop();
     sync.stop();
   }
   if (reason === "revoked" || reason === "unauthorized") {

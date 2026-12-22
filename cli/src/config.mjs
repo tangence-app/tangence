@@ -33,6 +33,7 @@ export function paths(home) {
     home,
     credentials: path.join(home, "credentials.json"),
     connector: path.join(home, "connector.json"),
+    branches: path.join(home, "branches.json"),
     t3Session: path.join(home, "t3-session.json"),
     runs: path.join(home, "runs"),
     logs: path.join(home, "logs"),
