@@ -330,7 +330,7 @@ test("start: a batch in a new worktree from origin/<default branch>, a created p
   const launch = t3.threads.get(threadId).launches[0];
   assert.deepEqual(launch, {
     commandId: uuidv5(run.id), threadId, projectId: uuidv5(`${run.id}:t3-project-id`),
-    title: `Tangence batch ${run.batch_id}`,
+    title: `Batch (Tangence ${run.batch_id})`,
     modelSelection: { instanceId: "codex", model: "gpt-6.2-sol", options: [{ id: "reasoningEffort", value: "medium" }] },
     runtimeMode: "auto-accept-edits", interactionMode: "default",
     workspaceStrategy: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
@@ -368,7 +368,7 @@ test("start: triage at the project root; an archived project is unarchived; erro
   assert.equal(launch.projectId, "p1");
   assert.equal(launch.interactionMode, "default");
   assert.equal(launch.runtimeMode, "full-access", "triage: the highest mode the provider offers, whatever the target");
-  assert.equal(launch.title, `Tangence triage ${run.project_id}`);
+  assert.equal(launch.title, "Triage (Tangence)");
   assert.equal(t3.state.projects[0].archivedAt, null);
 
   await assert.rejects(a.start(makeRun({ id: ids.run("b7"), target: { provider_instance_id: "nope" } }), { checkout, prompt: "x" }),
@@ -630,23 +630,15 @@ test("launchPayload: never the checkout's HEAD; without a plain default branch a
   const cleanup = makeRun({ kind: "cleanup", batch_id: null, task_ids: [] });
   const payload = launchPayload(cleanup, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "main" });
   assert.deepEqual(payload.workspaceStrategy, { type: "root" });
-  assert.equal(payload.title, `Tangence cleanup ${cleanup.project_id}`);
+  assert.equal(payload.title, "Cleanup (Tangence)");
   assert.deepEqual(launchPayload(run, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "release/2027" }).workspaceStrategy,
     { type: "worktree", baseRef: "origin/release/2027", startFromOrigin: true });
 
-  // Orchestrator batch: distinct thread title, same thread worktree from origin/<default>.
-  const orch = makeRun({ sent_as: { mode: "orchestrator" } });
+  // Any batch is named by the claim's title, then its id; an orchestrator starts from origin/<default> too.
+  const orch = makeRun({ title: "12 tasks · Yomimaru", sent_as: { mode: "orchestrator" } });
   const orchPayload = launchPayload(orch, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "main" });
-  assert.equal(orchPayload.title, `Tangence orchestrator ${orch.batch_id}`);
+  assert.equal(orchPayload.title, `12 tasks · Yomimaru (Tangence ${orch.batch_id})`);
   assert.deepEqual(orchPayload.workspaceStrategy, { type: "worktree", baseRef: "origin/main", startFromOrigin: true });
-  for (const sentAs of [null, {}, { mode: "other" }, { parent_id: "t_1" }]) {
-    const r = makeRun({ sent_as: sentAs });
-    assert.equal(launchPayload(r, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "main" }).title,
-      `Tangence batch ${r.batch_id}`, JSON.stringify(sentAs));
-  }
-  const triageOrch = makeRun({ kind: "triage", sent_as: { mode: "orchestrator" } });
-  assert.equal(launchPayload(triageOrch, { projectId: "p", choice, prompt: "x", threadId: "t", defaultBranch: "main" }).title,
-    `Tangence triage ${triageOrch.project_id}`);
 });
 
 test("the runner with the T3 adapter: starting carries the thread, running its links, a plan waits in T3", async (t) => {
@@ -1336,7 +1328,7 @@ test("start: triage and cleanup threads at the project root (the owner's checkou
     assert.deepEqual(launch.workspaceStrategy, { type: "root" }, run.kind);
     assert.equal(launch.runtimeMode, "full-access", `${run.kind}: whatever the target says`);
     assert.equal(launch.interactionMode, "default", `${run.kind}: never plan mode`);
-    assert.equal(launch.title, `Tangence ${run.kind} ${run.project_id}`);
+    assert.equal(launch.title, run.kind === "triage" ? "Triage (Tangence)" : "Cleanup (Tangence)");
     assert.equal(r.detail_code, undefined, `${run.kind}: not autonomy_lowered`);
     r.handle.abandoned = true;
   }

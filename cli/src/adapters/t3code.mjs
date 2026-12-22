@@ -32,6 +32,7 @@ import { isAlive } from "../spawn.mjs";
 import { terminalSafe } from "../pair.mjs";
 import { silentLogger } from "../log.mjs";
 import { READ_ONLY_KINDS } from "../prompt.mjs";
+import { sessionName } from "../session-name.mjs";
 
 export const KIND = "t3_code";
 export const PROTOCOL = 2;
@@ -464,15 +465,11 @@ export function launchPayload(run, { projectId, choice, prompt, defaultBranch = 
   if (!readOnly && !branch) throw new T3Error("agent_error", "default_branch_unknown");
   const workspaceStrategy = readOnly ? { type: "root" }
     : { type: "worktree", baseRef: `origin/${branch}`, startFromOrigin: true };
-  const title = run.kind === "triage" ? `Tangence triage ${run.project_id}`
-    : run.kind === "cleanup" ? `Tangence cleanup ${run.project_id}`
-      : run.sent_as?.mode === "orchestrator" ? `Tangence orchestrator ${run.batch_id}`
-        : `Tangence batch ${run.batch_id}`;
   return {
     commandId: uuidv5(run.id),
     threadId,
     projectId,
-    title,
+    title: sessionName(run),
     modelSelection: choice.modelSelection,
     runtimeMode: choice.runtimeMode,
     interactionMode: choice.interactionMode,

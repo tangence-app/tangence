@@ -40,9 +40,10 @@ function mcpGet(name, { scope = "User config (available in all your projects)", 
   ].join("\n");
 }
 
+// The batch's id lands in the argv golden (`--name`): not 24-hex, which check-forbidden.sh rejects in tracked files.
 function batchRun(target = {}, extra = {}) {
   return {
-    id: ids.run("a1"), kind: "batch", project_id: ids.project(), batch_id: ids.batch(),
+    id: ids.run("a1"), kind: "batch", project_id: ids.project(), batch_id: "b_golden_1",
     target: { adapter: "claude_code", model: "claude-opus-5-5", reasoning: "high", plan_mode: false,
       use_subagents: true, autonomy: "auto", ...target },
     ...extra,

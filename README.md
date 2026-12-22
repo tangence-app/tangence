@@ -215,8 +215,9 @@ tangence service install  # keep it running (Linux systemd, macOS launchd); or `
 - **Plan mode:** the agent plans read-only and sends you the plan in Tangence; approving it starts the work in the
   same session (a T3 Code thread gets your answer as a new message, and you can also approve it in the thread).
 
-A session Tangence starts follows the `work` skill's [`sent.md`](plugins/tangence/skills/work/sent.md): no one is
-reading it, so it asks you through Tangence, works only the batch it was sent and stops on a conflict. Everything
+A session Tangence starts follows the `work` skill's [`sent.md`](plugins/tangence/skills/work/sent.md): you may
+not be there, so it sends you its questions through Tangence, works only the batch it was sent and stops on a conflict.
+A T3 Code session is a thread you can open and reply in; Claude Code and Codex take no reply while they run. Everything
 the CLI stores, and how to remove it: [`cli/README.md`](cli/README.md).
 
 ## Privacy
@@ -228,7 +229,8 @@ the CLI stores, and how to remove it: [`cli/README.md`](cli/README.md).
   other environment value is sent.
 - The `tangence` CLI sends Tangence each checkout's `owner/name`, its `Tangence project:` ids and its default
   branch, and each run's progress and links. Never a local path, your hostname, a prompt or a transcript; the
-  prompt it gives an agent holds ids, settings and your note, never task text.
+  prompt it gives an agent holds ids, settings and your note, never task text. A session is named after its batch (one
+  task's batch has the task's title) or project, in T3 Code and Claude Code on that computer.
 - From 2.12.0 it also sends the branches of each checkout you added: their names, the branch each was cut from, dates
   (created, last commit, merged), how many commits each is ahead, and whether it is checked out, pushed or merged.
   Never a commit message, a SHA, an author, code or a local path. Tangence shows them only to you, those you haven't

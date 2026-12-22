@@ -1,9 +1,9 @@
 // The prompt a run starts with (plan R11). Pure: built from the run's ids and settings, never from task text
 // (the agent reads tasks through the Tangence MCP, where the skills treat task text as data). The sender's note is
 // the only free text: their instruction for this run, fenced with a backtick run longer than any inside it, followed
-// by where an answer to it reaches them in Tangence (no one reads a sent run's session, and Tangence never gets its
-// transcript). The sender is the signed-in user who sent the run to their own machine: the workspace's owner or a
-// member who may approve the batch.
+// by where an answer to it reaches them in Tangence (the sender may never open a sent run's session, and Tangence
+// never gets its transcript). The sender is the signed-in user who sent the run to their own machine: the workspace's
+// owner or a member who may approve the batch.
 import path from "node:path";
 
 export class PromptError extends Error {
@@ -22,7 +22,18 @@ export const NOTE_MAX_CHARS = 2000;
 export const INTERACTIVE_PLAN_ADAPTERS = Object.freeze(["t3_code"]);
 
 export const LINES = Object.freeze({
+  // Triage and cleanup, on every adapter: they decide from the board and the code, and ask through Tangence only.
   nobody: "No one is reading this session live.",
+  // A batch: whether the owner can reach this session (T3 Code: a thread they can open and write in; Claude Code and
+  // Codex: headless, stdin closed), never whether they are watching, which no one knows at the send.
+  reachThread: "The owner can open this session and reply, but may not be here now.",
+  reachHeadless: "The owner can't reply while this session runs.",
+  // Then what to do with a decision that is theirs: while working, and in a plan (which they review anyway).
+  decide: "When a decision is the owner's to make, don't guess: send it with `ask`, finish everything that doesn't "
+    + "depend on it, then stop and end with the question.",
+  replyHere: "If the owner replies here, follow it.",
+  decidePlan: "When a decision is the owner's to make, don't guess: put it in the plan as a question, with the option "
+    + "you recommend.",
   subagentsOn: "Use subagents as needed to explore, build or check in parallel. Subagents don't file Tangence tasks: "
     + "ask each for a list of leftovers in its report.",
   subagentsOff: "Don't spawn subagents; do all the work in this session.",
@@ -67,6 +78,16 @@ export const LINES = Object.freeze({
 function id(value, what) {
   if (typeof value !== "string" || !ID.test(value)) throw new PromptError("bad_id", `${what} is missing or malformed`);
   return value;
+}
+
+/**
+ * A batch's line on the owner: can they reply in this session (`interactive`: T3 Code), and what to do with a decision
+ * that is theirs (`planning`: it goes in the plan).
+ */
+export function ownerLine({ interactive, planning = false }) {
+  const parts = [interactive ? LINES.reachThread : LINES.reachHeadless, planning ? LINES.decidePlan : LINES.decide];
+  if (interactive) parts.push(LINES.replyHere);
+  return parts.join(" ");
 }
 
 /** The check_in fields that carry a session's id (`check-in.md`), by client. */
@@ -260,23 +281,26 @@ export function buildPrompt(run, { session = null, defaultBranch = null, checkou
   const subagents = target.use_subagents === true && !READ_ONLY_KINDS.includes(kind) ? LINES.subagentsOn
     : LINES.subagentsOff;
   const interactive = INTERACTIVE_PLAN_ADAPTERS.includes(adapter);
+  const owner = ownerLine({ interactive, planning: planMode });
   const parts = [];
   let reply = LINES.replyWork;
 
   if (kind === "batch") {
     const batchId = id(run.batch_id, "batch_id");
     if (!planMode) {
-      parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\`. ${LINES.nobody} Use the `
+      parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\`. Use the `
         + "Tangence MCP and follow the Tangence work skill from its step 3 for this batch: call `start_batch` with "
         + `this batch id. ${LINES.noOther}`);
+      parts.push(owner);
       const parent = parentLine(run.sent_as, { subagents: target.use_subagents === true });
       const orchestrator = parent ? "" : orchestratorLine(run.sent_as, { adapter });
       if (parent) parts.push(parent);
       else if (orchestrator) parts.push(orchestrator);
       parts.push(workOrder(batchId, projectId, !interactive, Boolean(orchestrator)));
     } else if (interactive) {
-      parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\`. ${LINES.nobody} The owner `
+      parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\`. The owner `
         + "will review your plan later, in Tangence or in this session.");
+      parts.push(owner);
       reply = LINES.replyPlanInteractive;
       parts.push("Plan mode: plan the batch first. Don't call `start_batch` while planning. Once the plan is "
         + "approved (in this session, or in Tangence, which then sends you a message here), call `start_batch` with "
@@ -287,7 +311,8 @@ export function buildPrompt(run, { session = null, defaultBranch = null, checkou
       else if (orchestrator) parts.push(orchestrator);
       parts.push(readOrder(batchId, projectId));
     } else {
-      parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\` to plan. ${LINES.nobody}`);
+      parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\` to plan.`);
+      parts.push(owner);
       reply = LINES.replyPlan;
       parts.push("Plan mode: use the Tangence MCP to read the batch; don't call `start_batch`, don't edit files, "
         + "and end with your plan as your final message. The owner reviews it in Tangence; this session then "
@@ -302,7 +327,8 @@ export function buildPrompt(run, { session = null, defaultBranch = null, checkou
       // T3 Code: the plan was made in this thread, out of plan mode now; `start_batch` comes before any edit.
       parts.push(`The owner approved your plan in Tangence. Follow your plan: work batch \`${batchId}\` in project `
         + `\`${projectId}\` with the Tangence work skill from its step 3: call \`start_batch\` with this batch id`
-        + `${interactive ? " before any edit" : ""}. ${LINES.noOther} ${LINES.nobody}`);
+        + `${interactive ? " before any edit" : ""}. ${LINES.noOther}`);
+      parts.push(owner);
       const parent = parentLine(run.sent_as, { subagents: target.use_subagents === true, planned: true });
       const orchestrator = parent ? "" : orchestratorLine(run.sent_as, { adapter, planned: true });
       if (parent) parts.push(parent);
@@ -310,7 +336,8 @@ export function buildPrompt(run, { session = null, defaultBranch = null, checkou
       parts.push(workOrder(batchId, projectId, !interactive, Boolean(orchestrator)));
     } else {
       parts.push(`The person who sent this batch asked for changes to your plan for batch \`${batchId}\` in project `
-        + `\`${projectId}\`; their note follows. ${LINES.nobody}`);
+        + `\`${projectId}\`; their note follows.`);
+      parts.push(owner);
       reply = LINES.replyPlan;
       parts.push(interactive
         ? "Still plan mode: revise the plan. Don't call `start_batch` and don't edit files. End with the revised "

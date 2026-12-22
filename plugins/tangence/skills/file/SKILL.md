@@ -1,6 +1,6 @@
 ---
 name: file
-description: Decide what happens to work left over at the end of a task: finish it now, put it in your report, ask the user, or file a Tangence task only when no agent in this session can do it; also close a task without doing it. Use before calling create_tasks or giving an existing task a new title or text, when work is left at the end of a task, when a decision is needed and no one reads the session, or when a task turns out to be a duplicate or obsolete.
+description: Decide what happens to work left over at the end of a task: finish it now, put it in your report, ask the user, or file a Tangence task only when no agent in this session can do it; also close a task without doing it. Use before calling create_tasks or giving an existing task a new title or text, when work is left at the end of a task, when a decision is needed and the user may not be there, or when a task turns out to be a duplicate or obsolete.
 ---
 
 # Leftovers: finish, report, ask, or file
@@ -17,8 +17,8 @@ now, and files only what no agent in the session can do.
 2. **Put it in your final report,** or in the task's `complete_tasks` summary when you work a batch: what you didn't
    do or check, and why (`Not checked: …`). The user, or the agent that started you, reads it and decides. That
    ends it: a leftover named in the report isn't lost, and one not worth doing can simply be let go.
-3. **Ask** when it needs a decision: in a live conversation, in the conversation; when no one reads the session,
-   with Tangence's `ask` (below).
+3. **Ask** when it needs a decision: in a live conversation, in the conversation; in a run Tangence sent or a
+   scheduled one, or when the user may be away, with Tangence's `ask` (below).
 4. **File a task** only when no agent in this session can do it: it waits on a date or another task; it needs the
    user's account, money, signature or physical device; it needs its own plan; or it lives in a repo or system
    this session can't change.
@@ -110,8 +110,8 @@ asked.
 
 ## Ask the user through Tangence
 
-When no one is reading (a batch run, a scheduled run) or the decision can wait for the user's phone, use `ask`
-instead of stopping or filing. Tie it to the work with `task_id` and `batch_id`.
+In a run Tangence sent, a scheduled run, or when the decision can wait for the user's phone, use `ask` instead of
+guessing, stopping or filing. Tie it to the work with `task_id` and `batch_id`.
 
 | `kind` | For | Answer |
 |---|---|---|
