@@ -16,7 +16,7 @@
     "acceptEdits",
     "--session-id",
     "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
-    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
+    "--name=Batch (Tangence b_golden_1)"
   ],
   "work_auto": [
     "-p",
@@ -35,7 +35,7 @@
     "auto",
     "--session-id",
     "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
-    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
+    "--name=Batch (Tangence b_golden_1)"
   ],
   "work_full": [
     "-p",
@@ -54,7 +54,7 @@
     "bypassPermissions",
     "--session-id",
     "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
-    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
+    "--name=Batch (Tangence b_golden_1)"
   ],
   "work_ask": [
     "-p",
@@ -73,7 +73,7 @@
     "dontAsk",
     "--session-id",
     "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
-    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
+    "--name=Batch (Tangence b_golden_1)"
   ],
   "work_subagents_off": [
     "-p",
@@ -94,7 +94,7 @@
     "Agent,Task,Workflow",
     "--session-id",
     "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
-    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
+    "--name=Batch (Tangence b_golden_1)"
   ],
   "triage": [
     "-p",
@@ -312,7 +312,7 @@
     "Agent,Task,Workflow",
     "--session-id",
     "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
-    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
+    "--name=Batch (Tangence b_golden_1)"
   ],
   "continue_approved": [
     "-p",
@@ -367,7 +367,7 @@
     "auto",
     "--session-id",
     "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
-    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
+    "--name=Batch (Tangence b_golden_1)"
   ],
   "plugin_server": [
     "-p",
@@ -386,7 +386,7 @@
     "auto",
     "--session-id",
     "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
-    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)"
+    "--name=Batch (Tangence b_golden_1)"
   ],
   "strict_mcp": [
     "-p",
@@ -405,7 +405,7 @@
     "auto",
     "--session-id",
     "0e36d676-e0ec-56f5-9af0-0be1abc7d516",
-    "--name=Batch (Tangence b_d4d4d4d4d4d4d4d4d4d4d4d4)",
+    "--name=Batch (Tangence b_golden_1)",
     "--strict-mcp-config"
   ]
 }
