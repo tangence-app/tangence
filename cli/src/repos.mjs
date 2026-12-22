@@ -15,10 +15,10 @@ export class RepoError extends Error {
   }
 }
 
-/** Runs git without a shell; resolves stdout trimmed, or null when git fails. */
-export function runGit(args, { cwd } = {}) {
+/** Runs git without a shell; resolves stdout trimmed, or null when git fails, runs too long or prints too much. */
+export function runGit(args, { cwd, timeout = 10_000, maxBuffer = 1024 * 1024 } = {}) {
   return new Promise((resolve) => {
-    execFile("git", args, { cwd, timeout: 10_000, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
+    execFile("git", args, { cwd, timeout, maxBuffer, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
       (err, stdout) => resolve(err ? null : String(stdout).trim()));
   });
 }

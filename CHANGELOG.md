@@ -2,6 +2,24 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.12.0 (2026-12-22)
+
+The connector reports each checkout's branches with the branch each one was cut from, so the Worktrees panel can show
+them as a tree. Needs a Tangence server that takes `PUT /machine/branches`; with an older one the connector stops
+sending them until it restarts, and everything else works as before.
+
+- For each checkout you allowed, Tangence gets its local branches (at most 200, the newest): the name, the parent's
+  name, the dates of the last commit and of the branch's creation, how many commits it has that its parent doesn't, and
+  whether it is checked out, on `origin` or merged into its parent. Branches merged into the default branch are left
+  out. Never a path, a commit id, a commit message or an author.
+- The parent comes from git's reflog ("Created from …"), or from the commit the branch started at. When neither
+  decides, it is sent as unknown, never guessed.
+- A branch deleted after it was merged into its parent stays known for 60 days, so a plan's finished phases can be
+  counted. The connector remembers each branch's last commit and parent in `~/.tangence/branches.json` for this; that
+  file stays on this machine.
+- It looks at each checkout once a minute with two git commands that only read, and scans it when a branch or a
+  checked-out branch changed. It sends a report when it changed, or every 6 hours.
+
 ## 2.11.0 (2026-12-21)
 
 Fewer ways round the filing rules, parents by area, and one batch for small fixes. The `update_tasks` rules below
