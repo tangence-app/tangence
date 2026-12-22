@@ -229,6 +229,11 @@ the CLI stores, and how to remove it: [`cli/README.md`](cli/README.md).
 - The `tangence` CLI sends Tangence each checkout's `owner/name`, its `Tangence project:` ids and its default
   branch, and each run's progress and links. Never a local path, your hostname, a prompt or a transcript; the
   prompt it gives an agent holds ids, settings and your note, never task text.
+- From 2.12.0 it also sends the branches of each checkout you added: their names, the branch each was cut from, dates
+  (created, last commit, merged), how many commits each is ahead, and whether it is checked out, pushed or merged.
+  Never a commit message, a SHA, an author, code or a local path. Tangence shows them only to you, those you haven't
+  pushed included, and deletes them when you remove the checkout or unpair the machine, or 60 days after the last
+  report.
 - Access and refresh tokens are stored as SHA-256 hashes, never in plain text.
 - The full policy, including subprocessors: [tangence.app/privacy](https://tangence.app/privacy).
 
