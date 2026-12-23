@@ -213,7 +213,8 @@ tangence service install  # keep it running (Linux systemd, macOS launchd); or `
 - **Each agent needs the Tangence MCP** set up and logged in to the same account (see "Connect your agent"). For
   T3 Code, also run `tangence t3 login` once.
 - **Plan mode:** the agent plans read-only and sends you the plan in Tangence; approving it starts the work in the
-  same session (a T3 Code thread gets your answer as a new message, and you can also approve it in the thread).
+  same session. A T3 Code thread gets your answer as a new message; you can also approve the plan in the thread, except
+  with Antigravity, where T3 Code has no plan to approve.
 
 A session Tangence starts follows the `work` skill's [`sent.md`](plugins/tangence/skills/work/sent.md): you may
 not be there, so it sends you its questions through Tangence, works only the batch it was sent and stops on a conflict.
@@ -231,6 +232,8 @@ the CLI stores, and how to remove it: [`cli/README.md`](cli/README.md).
   branch, and each run's progress and links. Never a local path, your hostname, a prompt or a transcript; the
   prompt it gives an agent holds ids, settings and your note, never task text. A session is named after its batch (one
   task's batch has the task's title) or project, in T3 Code and Claude Code on that computer.
+- In plan mode it sends the agent's plan, for you to review. For Antigravity in T3 Code that can be the text of the plan
+  file the agent wrote, with local paths taken out.
 - From 2.12.0 it also sends the branches of each checkout you added: their names, the branch each was cut from, dates
   (created, last commit, merged), how many commits each is ahead, and whether it is checked out, pushed or merged.
   Never a commit message, a SHA, an author, code or a local path. Tangence shows them only to you, those you haven't

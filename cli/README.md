@@ -35,6 +35,8 @@ Agents only work in the checkouts you add:
 - `tangence repo scan <dir>`: offers each git repository one level below `dir`;
 - `tangence repo list` and `tangence repo remove <slot-id|dir>`.
 
+The first `tangence connect` in a terminal, right after it pairs the machine, offers the checkout you are in.
+
 Tangence learns each checkout as its `owner/name` (from the `origin` remote), the `Tangence project: <id>` lines
 in its `CLAUDE.md` or `AGENTS.md`, and its default branch, under a random slot id. Never its path.
 
@@ -82,6 +84,12 @@ pass its own server off as Tangence.
   Request changes with a note. Your answer continues the same session: Claude Code and Codex resume it, and a T3
   Code thread gets your answer as a new message (it stays in plan mode for changes). In T3 Code you can also
   approve the plan in the thread itself; Tangence then follows that turn.
+- **Plan mode with Antigravity in T3 Code:** T3 Code has no plan mode for it, so the connector's message starts with
+  `/plan `. T3 Code doesn't enforce it: only the prompt keeps the agent from changing files. You review the plan in
+  Tangence; there is none to approve in the thread. A message you type there that starts with `/plan ` makes a new plan
+  to review, and any other message is a normal turn. The connector reads the plan from the `.md` file the agent links,
+  only inside T3 Code's own Antigravity folder and up to 256 KB (else it takes the agent's last message), and takes
+  local paths out of it before sending it.
 - **Autonomy** runs from `ask` (T3 Code only: someone approves each action there) through `edits` and `auto` to
   `full`. This machine caps it: `tangence config set max-autonomy <level>` (`full` on a new pairing; a
   machine paired before 2.10 keeps its level, `auto` unless you changed it). The connector tells Tangence the cap
