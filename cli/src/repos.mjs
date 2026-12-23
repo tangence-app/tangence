@@ -229,6 +229,20 @@ export async function repoScan({ home, dir, confirm, git = runGit, randomBytes, 
   return added;
 }
 
+/**
+ * Offers the checkout `dir` is in (`connect`, right after pairing). Asks nothing outside a git repository. Returns
+ * `{slot_id, info}`, or null when there was nothing to offer or the answer was no.
+ */
+export async function repoOffer({ home, dir, confirm, git = runGit, randomBytes, now }) {
+  let info;
+  try { info = await inspectCheckout(dir, { git }); } catch { return null; }
+  const name = path.basename(info.path);
+  if (!(await confirm(`Let agents work in ${name}${info.repo ? ` (${info.repo})` : ""}, the folder you are in? [y/N] `))) return null;
+  const res = addCheckout(loadConnector(home), info, { randomBytes, now });
+  saveConnector(home, res.cfg);
+  return { slot_id: res.slot_id, info };
+}
+
 /** `tangence repo remove <slot_id|dir>`: returns the removed slot id or null. */
 export function repoRemove({ home, ref }) {
   const res = removeCheckout(loadConnector(home), ref);

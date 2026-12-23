@@ -9,7 +9,7 @@ import {
 } from "./config.mjs";
 import { createApi, resolveRelayUrl, ApiError } from "./api.mjs";
 import { pair, PairError, terminalConfirm, terminalSafe } from "./pair.mjs";
-import { repoAdd, repoScan, repoRemove, listCheckouts, RepoError } from "./repos.mjs";
+import { repoAdd, repoScan, repoRemove, repoOffer, listCheckouts, RepoError } from "./repos.mjs";
 import { createManifestSync } from "./manifest.mjs";
 import { createBranchSync } from "./branch-sync.mjs";
 import { createRelay, EXIT_MESSAGES } from "./relay.mjs";
@@ -289,11 +289,30 @@ async function cmdService(d, args) {
   }
 }
 
+/**
+ * After `connect` paired this machine: with no checkout yet, offers the folder it runs in when that is a git checkout,
+ * then says how to allow others. Terminal only (`connect` pairs nowhere else); a "no" just goes on.
+ */
+async function offerCheckout(d, home) {
+  if (listCheckouts(loadConnector(home)).length) return;
+  try {
+    const added = await repoOffer({ home, dir: d.cwd, confirm: d.confirm });
+    if (added) d.out(`  Added ${added.info.repo ?? "(no origin)"} at ${added.info.path} (${added.slot_id}).`);
+  } catch (err) {
+    if (!(err instanceof RepoError)) throw err;
+    d.out(`  ${err.message}`);
+  }
+  d.out("  Agents work only in the checkouts you add: `tangence repo add` in each one, or `tangence repo scan <dir>`");
+  d.out("  for a folder of them (in another terminal: this one runs the connector now).");
+  d.out("");
+}
+
 /** `tangence connect`: the connector itself. Runs until the relay ends it, a signal, or a revoked token. */
 async function cmdConnect(d, args) {
   const asService = args.includes("--service");
   const home = homeDir(d.env);
   let creds = readCreds(home);
+  const pairing = !creds;
   if (!creds) {
     if (asService || !d.isTTY) {
       d.out("This machine isn't paired yet. Run `tangence pair` in a terminal, then start the connector again.");
@@ -302,6 +321,7 @@ async function cmdConnect(d, args) {
     const code = await cmdPair(d, { fromConnect: true });
     if (code !== 0) return code;
     creds = readCreds(home);
+    await offerCheckout(d, home);
   }
   if (!creds || creds.revoked) {
     d.out("This machine was removed from Tangence. Run `tangence pair` to pair it again.");
@@ -325,13 +345,13 @@ async function cmdConnect(d, args) {
     return asService ? 0 : 1;
   }
   try {
-    return await runConnector(d, { asService, home, creds, relayUrl, log });
+    return await runConnector(d, { asService, home, creds, relayUrl, log, hinted: pairing });
   } finally {
     lock.release();
   }
 }
 
-async function runConnector(d, { asService, home, creds, relayUrl, log }) {
+async function runConnector(d, { asService, home, creds, relayUrl, log, hinted = false }) {
   log.event("connector_start", { machine_id: creds.machine_id });
   let relay = null;
   let stopReason = null;
@@ -372,7 +392,9 @@ async function runConnector(d, { asService, home, creds, relayUrl, log }) {
   const slots = Object.keys(cfg.slots ?? {}).length;
   d.out(`  Checkouts: ${slots} · Agents: ${agents.length ? agents.join(", ") : "none found"} · Max runs: ${cfg.max_runs}`
     + ` · Max autonomy: ${cfg.max_autonomy}`);
-  if (!slots) d.out("  No checkouts yet: run `tangence repo add` in each one agents may work in.");
+  if (!slots && !hinted) {
+    d.out("  No checkouts yet: run `tangence repo add` in each one agents may work in, or `tangence repo scan <dir>`.");
+  }
   await runner.start();
   branchSync.start(); // in the background: a big repository never delays the first claim
 

@@ -167,6 +167,72 @@ test("connect without a pairing: a message, exit 0 under the service manager, 1 
   assert.equal(s.fetch.calls.length, 0);
 });
 
+/** An unpaired machine on a terminal: `connect` pairs, then connects. `answers`: the confirmations, in order. */
+function firstConnect(t, answers) {
+  const s = setup(t, { isTTY: true, env: { TANGENCE_FAKE_ADAPTER: "fake", TANGENCE_RELAY_URL: LANE_RELAY }, routes: {
+    "POST /machine/pairings": { body: { pairing_id: "p1", poll_secret: "s1", user_code: "ABCD-EFGH", interval: 1,
+      verify_url: null, expires_at: new Date(Date.now() + 600_000).toISOString() } },
+    "POST /machine/pairings/poll": { body: { status: "approved", token: CANARIES.token, machine_id: ids.machine(),
+      label: "Linux", account_email: "m•••@e•••.com" } },
+    "PUT /machine/capabilities": { body: { accepted: true, changed: true, manifest_hash: "h" } },
+    "PUT /machine/branches": { body: { accepted: true, changed: true } },
+    "POST /machine/ticket": { body: { ticket: "tk", ws_url: "ws://127.0.0.1:8787/ws", expires_at: "2026-12-08T10:01:00Z" } },
+    "POST /machine/runs/claim": { body: { runs: [] } },
+  } });
+  const asked = [];
+  s.d.sleep = async () => {};
+  s.d.open = () => false;
+  s.d.confirm = async (q) => { asked.push(q); return answers.shift() ?? false; };
+  const run = async () => {
+    const exit = main(["connect"], s.d);
+    await until(() => s.d.WebSocket.instances.length === 1, { what: "socket" });
+    s.d.WebSocket.instances[0].open();
+    await until(() => s.lines.some((l) => l.includes("Connected.")), { what: "connected" });
+    s.d.signals.emit("SIGINT");
+    return exit;
+  };
+  return { ...s, asked, run };
+}
+
+test("connect on a new machine: pairs, offers the checkout it runs in, says how to add others, then connects", async (t) => {
+  const yes = firstConnect(t, [true, true]);
+  const app = gitRepo(path.join(yes.dir, "app"), "git@github.com:acme/app.git");
+  fs.mkdirSync(path.join(app, "src"));
+  yes.d.cwd = path.join(app, "src");
+  assert.equal(await yes.run(), 0);
+  assert.equal(yes.asked[1], "Let agents work in app (acme/app), the folder you are in? [y/N] ");
+  assert.deepEqual(Object.values(loadConnector(yes.home).slots).map((s) => s.path), [app], "the top level");
+  assert.match(yes.text(), /Added acme\/app at /);
+  assert.match(yes.text(), /`tangence repo add` in each one, or `tangence repo scan <dir>`/);
+  assert.match(yes.text(), /Checkouts: 1 ·/);
+
+  const no = firstConnect(t, [true, false]);
+  no.d.cwd = gitRepo(path.join(no.dir, "app"));
+  assert.equal(await no.run(), 0, "a no goes on");
+  assert.equal(no.asked.length, 2);
+  assert.deepEqual(loadConnector(no.home).slots, {});
+  assert.equal(no.lines.filter((l) => l.includes("tangence repo add")).length, 1, "the hint, once");
+
+  const outside = firstConnect(t, [true]);
+  assert.equal(await outside.run(), 0);
+  assert.equal(outside.asked.length, 1, "not a git checkout: only the pairing is confirmed");
+  assert.match(outside.text(), /tangence repo scan <dir>/);
+});
+
+test("connect after a declined pairing, or with a checkout listed already: no offer", async (t) => {
+  const declined = firstConnect(t, [false]);
+  declined.d.cwd = gitRepo(path.join(declined.dir, "app"));
+  assert.equal(await main(["connect"], declined.d), 1);
+  assert.equal(declined.asked.length, 1);
+
+  const known = firstConnect(t, [true]);
+  known.d.cwd = gitRepo(path.join(known.dir, "app"));
+  await repoAdd({ home: known.home, dir: known.d.cwd });
+  assert.equal(await known.run(), 0);
+  assert.equal(known.asked.length, 1);
+  assert.ok(!known.text().includes("tangence repo add"));
+});
+
 test("defaultRegistry: the fake adapter only under TANGENCE_FAKE_ADAPTER and a loopback relay (#12)", async () => {
   const real = ["claude_code", "codex", "t3_code"];
   assert.deepEqual((await defaultRegistry({ env: {}, relayUrl: LANE_RELAY })).kinds(), real);
