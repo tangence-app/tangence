@@ -58,6 +58,21 @@ const SESSION_CASES = {
     target: { adapter: "t3_code", plan_mode: true, use_subagents: false } }, { client: "t3", id: SID }],
 };
 
+/** T3 Code on Antigravity: the plan is reviewed in Tangence only (`planByMessage`). */
+for (const name of ["batch-plan-t3", "continue-changes-t3"]) {
+  const [run, session] = SESSION_CASES[name] ?? [CASES[name], { client: "t3", id: SID }];
+  test(`golden: ${name}-antigravity`, () => {
+    const text = buildPrompt(run, { session, planByMessage: true });
+    golden(`${name}-antigravity`, text);
+    assert.doesNotMatch(text, /in this session, or in Tangence|or in this session/, "T3 Code has no plan to approve there");
+  });
+}
+
+test("an approved plan's prompt is the same on Antigravity", () => {
+  const [run, session] = SESSION_CASES["continue-approved-t3"];
+  assert.equal(buildPrompt(run, { session, planByMessage: true }), buildPrompt(run, { session }));
+});
+
 /** The run's default branch (the slot's); without one, the read line names `origin/HEAD`. */
 const MAIN = { defaultBranch: "main" };
 const OPTIONS = { "cleanup": MAIN };

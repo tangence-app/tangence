@@ -27,8 +27,9 @@ from the Tangence app or their phone, and the session was started for it.
   the branch is gone, change nothing: release the tasks with route `delegate` and the reason, and stop.
 - **Plan mode** (your prompt says so): read the batch with `get_project` and `get_tasks`. Don't call `start_batch`
   and change no file while you plan. A decision only the owner can make goes in the plan as a question, with the option
-  you recommend. End with the plan as your last message: the user reviews it. In T3 Code the plan is approved in this
-  session, or in Tangence, which then sends a new message in this thread. Either way, once it is approved, call
+  you recommend. End with the plan as your last message (or in a plan file that message links, when your prompt says
+  so): the user reviews it. In T3 Code the plan is approved in this session or in Tangence, which then sends a new
+  message in this thread; your prompt says when it is only in Tangence. Either way, once it is approved, call
   `start_batch` with the batch id before any edit, then work from step 3's `check_in`. A later run told to follow your
   plan does the same. Asked for changes instead, stay in plan mode: revise the plan, again without
   `start_batch` or edits, and end with the revised plan.

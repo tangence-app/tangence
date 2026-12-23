@@ -12,6 +12,8 @@
 // 5. Project: the T3 project whose root is the checkout itself (unarchived, or created).
 // 6. Launch: `orchestration.launchThread`, commandId = uuidv5(run_id), so a retry returns the same thread.
 // 7. Watch: `orchestration.subscribeThread`; the thread's last run maps to the run's status.
+//    Antigravity has no plan mode in T3 Code: a planning turn is one whose message starts with `/plan `, run in the
+//    `default` mode, and its plan is the file the agent links (antigravity.mjs).
 // 8. Links: the hosted app, the machine's T3 web origin (only a local address), the t3code:// deep link.
 //
 // Without a session the adapter touches nothing on the network: it reports itself unavailable.
@@ -21,6 +23,9 @@ import path from "node:path";
 import net from "node:net";
 import crypto from "node:crypto";
 import { PLAN_MAX_CHARS, throwIfCancelled, unavailableProbe, uuidv5 } from "./index.mjs";
+import {
+  ANTIGRAVITY_DRIVER, antigravityDataDir, isPlanMessage, linkedPlanFiles, planMessage, readPlanFile, withoutLocalPaths,
+} from "./antigravity.mjs";
 import { connectRpc, T3RpcError } from "./t3rpc.mjs";
 import { capture, findBin, parseVersion } from "./cli-tools.mjs";
 import { loadConnector, paths, readJson, writeJsonAtomic, ensureDir } from "../config.mjs";
@@ -321,10 +326,22 @@ export function providerUsable(p) {
     && p.status !== "error" && p.status !== "disabled" && typeof p.instanceId === "string" && OPAQUE.test(p.instanceId));
 }
 
+function plansByMessage(provider) {
+  return provider?.driver === ANTIGRAVITY_DRIVER && provider.showInteractionModeToggle !== true;
+}
+
+/** The provider instance a run's target names, else the first one with its model; null when there is none. */
+export function targetInstance(catalog, target) {
+  if (typeof target?.provider_instance_id === "string" && target.provider_instance_id) return target.provider_instance_id;
+  for (const [id, p] of catalog.byInstance) if (!target?.model || p.models.has(target.model)) return id;
+  return null;
+}
+
 /**
  * `server.getConfig` → the app's catalog (R5) and what launching needs. Returns `{providers, byInstance}`:
  * `providers` as the probe reports them, `byInstance` Map(instanceId → {models: Map(slug → {reasoningId,
- * reasoning}), defaultModel, autonomy, planMode}).
+ * reasoning}), defaultModel, autonomy, planMode, planByMessage}). `planByMessage`: plan mode is a `/plan ` message
+ * (Antigravity, recognised by its driver, as long as T3 Code offers no plan toggle for it).
  */
 export function catalogFromConfig(config) {
   const providers = [];
@@ -351,11 +368,12 @@ export function catalogFromConfig(config) {
     if (!models.length) continue;
     const modes = Array.isArray(p.supportedRuntimeModes) ? p.supportedRuntimeModes : Object.values(RUNTIME_MODES);
     const autonomy = LEVELS.filter((l) => modes.includes(RUNTIME_MODES[l]));
-    const planMode = p.showInteractionModeToggle === true;
+    const planByMessage = plansByMessage(p);
+    const planMode = p.showInteractionModeToggle === true || planByMessage;
     const defaultModel = models.find((m) => m.default)?.id ?? models[0].id;
     providers.push({ instance_id: p.instanceId, name: str(p.displayName) ?? p.instanceId, models, plan_mode: planMode,
       autonomy });
-    byInstance.set(p.instanceId, { models: internal, defaultModel, autonomy, planMode });
+    byInstance.set(p.instanceId, { models: internal, defaultModel, autonomy, planMode, planByMessage });
   }
   return { providers, byInstance };
 }
@@ -363,12 +381,7 @@ export function catalogFromConfig(config) {
 /** The launch choices for a run, or throws `model_unavailable`. */
 export function launchChoice(catalog, run) {
   const target = run?.target ?? {};
-  let instanceId = typeof target.provider_instance_id === "string" ? target.provider_instance_id : null;
-  if (!instanceId) {
-    for (const [id, p] of catalog.byInstance) {
-      if (!target.model || p.models.has(target.model)) { instanceId = id; break; }
-    }
-  }
+  const instanceId = targetInstance(catalog, target);
   const p = instanceId ? catalog.byInstance.get(instanceId) : null;
   if (!p) throw new T3Error("model_unavailable", "provider");
   const model = typeof target.model === "string" && target.model ? target.model : p.defaultModel;
@@ -394,7 +407,8 @@ export function launchChoice(catalog, run) {
   return {
     modelSelection: { instanceId, model, ...(options.length ? { options } : {}) },
     runtimeMode: RUNTIME_MODES[level],
-    interactionMode: plan ? "plan" : "default",
+    interactionMode: plan && !p.planByMessage ? "plan" : "default",
+    planByMessage: plan && p.planByMessage,
     lowered: level !== want,
   };
 }
@@ -474,7 +488,7 @@ export function launchPayload(run, { projectId, choice, prompt, defaultBranch = 
     runtimeMode: choice.runtimeMode,
     interactionMode: choice.interactionMode,
     workspaceStrategy,
-    initialMessage: { text: prompt, attachments: [] },
+    initialMessage: { text: choice.planByMessage ? planMessage(prompt) : prompt, attachments: [] },
   };
 }
 
@@ -519,8 +533,17 @@ function planItem(item) {
     ? item : null;
 }
 
+/** What following needs of a message, or null for one that isn't part of a turn's text. */
+function messageOf(m) {
+  if (!m || typeof m.id !== "string" || typeof m.text !== "string" || (m.role !== "user" && m.role !== "assistant")) return null;
+  return { id: m.id, runId: typeof m.runId === "string" ? m.runId : null, role: m.role, text: m.text,
+    streaming: m.streaming === true,
+    source: typeof m.creationSource === "string" ? m.creationSource : null };
+}
+
 /**
- * `{runs, plans, requests, planTexts}` Maps from a thread projection; throws `t3_protocol` on a shape it can't read.
+ * `{runs, plans, requests, planTexts, messages}` Maps from a thread projection, and the thread's `worktree` (local
+ * only); throws `t3_protocol` on a shape it can't read.
  * `planTexts`: plan id → markdown from the `proposed_plan` turn items (a bounded projection sends a plan that isn't
  * `active` without its text, which is then in its turn item).
  */
@@ -534,7 +557,8 @@ export function stateFromProjection(projection) {
     if (p) planTexts.set(p.planId, p.markdown);
   }
   return { runs: byId(projection.runs), plans: byId(projection.plans), requests: byId(projection.runtimeRequests),
-    planTexts };
+    planTexts, messages: byId((Array.isArray(projection.messages) ? projection.messages : []).map(messageOf)),
+    worktree: projection.thread?.worktreePath ?? null };
 }
 
 /** Applies one `subscribeThread` item to the state. Returns false for an item it ignores. */
@@ -552,7 +576,10 @@ export function applyStreamItem(state, item) {
   else if (type === "plan.updated") state.plans.set(payload.id, payload);
   else if (type === "runtime-request.updated") state.requests.set(payload.id, payload);
   else if (type === "turn-item.updated" && planItem(payload)) (state.planTexts ??= new Map()).set(payload.planId, payload.markdown);
-  else return false;
+  else if (type === "message.updated" && messageOf(payload)) {
+    (state.messages ??= new Map()).set(payload.id, messageOf(payload));
+    return payload.streaming !== true;
+  } else return false;
   return true;
 }
 
@@ -591,12 +618,55 @@ export function planText(state, plan) {
   return text ? text.slice(0, PLAN_MAX_CHARS) : null;
 }
 
+const instanceOf = (run) => run?.providerInstanceId ?? run?.modelSelection?.instanceId ?? null;
+/** Messages T3 Code sends itself (its restart, a background task that ended): they carry on the turn before them. */
+const OWN_SOURCES = new Set(["server", "provider"]);
+
+/**
+ * The runs that made a plan by message, oldest first: the turn whose message starts with `/plan `, then T3 Code's own
+ * turns after it, up to `run`. Empty when `run` isn't planning, or isn't on one of `instances` (Antigravity's).
+ */
+export function planTurns(state, run, instances) {
+  const chain = [];
+  for (let r = run; r && instances.has(instanceOf(r)); r = runBefore(state.runs, r)) {
+    const message = state.messages?.get(r.userMessageId);
+    chain.unshift(r);
+    if (isPlanMessage(message?.text)) return chain;
+    if (!OWN_SOURCES.has(message?.source)) break;
+  }
+  return [];
+}
+
+function runBefore(runs, run) {
+  let best = null;
+  for (const r of runs.values()) if (ordinalOf(r) < ordinalOf(run) && (!best || ordinalOf(r) > ordinalOf(best))) best = r;
+  return best;
+}
+
+/**
+ * The plan of `planTurns`: the newest plan file their messages link to that `read(file)` returns, else their final
+ * messages. Null when they say nothing, or while one is still being written.
+ */
+export function messagePlan(state, turns, read) {
+  const own = turns.map((r) => [...(state.messages?.values() ?? [])].filter((m) => m.role === "assistant" && m.runId === r.id));
+  if (own.flat().some((m) => m.streaming)) return null;
+  const said = own.map((list) => list.map((m) => m.text).filter((text) => text.trim()));
+  for (const text of said.flat().reverse()) {
+    for (const file of linkedPlanFiles(text)) {
+      const plan = read(file);
+      if (plan) return plan;
+    }
+  }
+  return said.map((texts) => texts.at(-1)).filter(Boolean).join("\n\n") || null;
+}
+
 /**
  * R12 step 7: the thread's last run → the run's status. A proposed plan waiting for review carries its text
  * (`plan`, ≤ 10,000 characters), or no `plan` when T3 Code didn't send it. `fromOrdinal`: a continue run follows only
- * the turns from its own on (no run there yet: still `running`).
+ * the turns from its own on (no run there yet: still `running`). `planOf(state, run)`: `{text}` when a completed run
+ * planned by message (Antigravity), else null.
  */
-export function mapThread(state, { fromOrdinal = null } = {}) {
+export function mapThread(state, { fromOrdinal = null, planOf = () => null } = {}) {
   const run = lastRun(state.runs, fromOrdinal);
   if (!run) return { status: "running" };
   switch (run.status) {
@@ -607,8 +677,9 @@ export function mapThread(state, { fromOrdinal = null } = {}) {
         ? { status: "waiting", detail_code: "input_needed" } : { status: "running" };
     case "completed": {
       const plan = latestPlan(state, run.id);
-      if (!plan) return { status: "succeeded" };
-      const text = planText(state, plan);
+      const byMessage = plan ? null : planOf(state, run);
+      if (!plan && !byMessage) return { status: "succeeded" };
+      const text = plan ? planText(state, plan) : byMessage.text;
       return { status: "waiting", detail_code: "plan_ready", ...(text ? { plan: text } : {}) };
     }
     case "failed": return { status: "failed", error_code: "agent_error", detail_code: "t3_run_failed" };
@@ -643,6 +714,9 @@ export function createT3Adapter({
   let lastConn = null;
   let catalogHash = null;
   const catalogListeners = new Set();
+  let lastCatalog = null;
+  // Every Antigravity instance seen: one removed or signed out while its plan waits is still recognised.
+  const antigravity = new Set();
   let configWatch = null;
   const cfg = () => { try { return loadConnector(home); } catch { return null; } };
 
@@ -730,6 +804,10 @@ export function createT3Adapter({
     const config = await client.request("server.getConfig", {}, { timeoutMs: 20_000 });
     if (!config || typeof config !== "object" || !Array.isArray(config.providers)) throw new T3Error("t3_protocol", "config");
     const catalog = catalogFromConfig(config);
+    lastCatalog = catalog;
+    for (const p of config.providers) {
+      if (p?.driver === ANTIGRAVITY_DRIVER && typeof p.instanceId === "string") antigravity.add(p.instanceId);
+    }
     const hash = crypto.createHash("sha256").update(JSON.stringify(catalog.providers)).digest("hex");
     const changed = catalogHash !== null && hash !== catalogHash;
     catalogHash = hash;
@@ -763,6 +841,27 @@ export function createT3Adapter({
       });
       w.stream.done.then(stop, stop);
     }, stop);
+  }
+
+  // -- plans by message (Antigravity) --
+
+  function planOf(state, run) {
+    const turns = planTurns(state, run, antigravity);
+    if (!turns.length) return null;
+    const data = antigravityDataDir(t3Home(env));
+    const text = messagePlan(state, turns, (file) => readPlanFile(file, data));
+    if (!text) return {};
+    const home = env.HOME ?? env.USERPROFILE;
+    const both = (p) => [p, p ? realpathOr(p, realpath) : null];
+    const plan = withoutLocalPaths(text, { t3Home: t3Home(env), homes: both(home),
+      checkouts: [state.worktree, ...Object.values(cfg()?.slots ?? {}).map((s) => s?.path)].flatMap(both) });
+    return { text: plan.slice(0, PLAN_MAX_CHARS) };
+  }
+
+  /** After a restart the instances may not be known yet; they are only read for a thread with a `/plan ` message. */
+  async function knowInstances(client, state) {
+    if (lastCatalog || ![...state.messages.values()].some((m) => m.role === "user" && isPlanMessage(m.text))) return;
+    await readCatalog(client);
   }
 
   // -- events --
@@ -861,7 +960,8 @@ export function createT3Adapter({
     // window is longer until the thread is seen working again (review 05 #12).
     let recovering = false;
     while (!handle.abandoned) {
-      const state = { runs: new Map(), plans: new Map(), requests: new Map(), planTexts: new Map(), synced: false };
+      const state = { runs: new Map(), plans: new Map(), requests: new Map(), planTexts: new Map(),
+        messages: new Map(), synced: false };
       let planHold = null; // a plan without its text yet: until when to wait for it
       let broken = null; // the stream's end: an error, or "ended"
       let changed = false;
@@ -884,8 +984,12 @@ export function createT3Adapter({
           (err) => { broken ??= err; handle.poke(); });
         let settleUntil = null;
         while (!handle.abandoned && !broken) {
-          if (state.synced) resolveFrom(handle, state);
-          const from = { fromOrdinal: handle.fromOrdinal };
+          if (state.synced) {
+            resolveFrom(handle, state);
+            await knowInstances(client, state);
+            if (broken || handle.abandoned) continue; // it happened meanwhile, with nobody waiting for the poke
+          }
+          const from = { fromOrdinal: handle.fromOrdinal, planOf };
           if (handle.cancelRequested && state.synced) {
             // `cancelled` only once T3 Code shows the run stopped (review 05 #12); a run that ended another way
             // first reports how it ended; one still working after the wait is a failed stop.
@@ -1089,6 +1193,11 @@ export function createT3Adapter({
       return typeof run?.id !== "string" ? null : { client: "t3", id: threadIdFor(run.id) };
     },
 
+    /** True when this run plans by message: T3 Code has no plan to approve in the thread (prompt.mjs says so). */
+    planByMessage(run) {
+      return lastCatalog?.byInstance.get(targetInstance(lastCatalog, run?.target))?.planByMessage === true;
+    },
+
     events: (handle) => follow(handle),
 
     async cancel(handle) {
@@ -1135,7 +1244,8 @@ export function createT3Adapter({
   /**
    * A continue run (the owner answered the plan in Tangence): a new turn in the thread the plan was made in, with the
    * continue prompt. Approve works the batch (`default` mode, the plan marked implemented when it is still active);
-   * Request changes stays in plan mode. A turn newer than the plan already there (approved in T3 Code meanwhile, or
+   * Request changes stays in plan mode. On Antigravity both run in `default` mode, there is no plan to mark, and changes
+   * are asked with `/plan ` again. A turn newer than the plan already there (approved in T3 Code meanwhile, or
    * this run's own after a restart) is followed instead of starting another. The message's commandId is derived from
    * the run id: a retry replays it.
    */
@@ -1154,7 +1264,12 @@ export function createT3Adapter({
         const projection = await read();
         throwIfCancelled(signal);
         const state = stateFromProjection(projection);
-        const plan = latestPlan(state);
+        // The thread's provider now: the owner may have switched it in T3 Code since the plan.
+        const instance = instanceOf(projection.thread) ?? run.target?.provider_instance_id;
+        const byMessage = (lastCatalog ?? await readCatalog(client)).byInstance.get(instance)?.planByMessage
+          ?? antigravity.has(instance);
+        throwIfCancelled(signal);
+        const plan = byMessage ? null : latestPlan(state);
         const planRun = plan ? state.runs.get(plan.runId) ?? null : null;
         const last = lastRun(state.runs);
         let fromOrdinal = null;
@@ -1169,6 +1284,9 @@ export function createT3Adapter({
           fromOrdinal = last ? ordinalOf(last) + 1 : null;
         }
         const messageId = messageIdFor(run.id);
+        // This run's own turn, sent before a restart: followed, whatever it became.
+        const own = [...state.runs.values()].find((r) => r?.userMessageId === messageId);
+        if (own) newer = own;
         const handle = makeHandle({ runId: run.id, threadId, origin: conn.origin, environmentId: conn.environmentId,
           continued: true, fromOrdinal: newer ? ordinalOf(newer) : fromOrdinal, messageId });
         // Before anything is sent: the old waiting run's follower on this thread stops (it posts nothing more and
@@ -1177,13 +1295,15 @@ export function createT3Adapter({
         ctx.onSpawn?.({ external: { thread_id: threadId } });
         let code = "followed";
         if (!newer) {
-          const mode = run.target?.plan_mode === true ? "plan" : "default";
+          const planning = run.target?.plan_mode === true;
+          const mode = planning && !byMessage ? "plan" : "default";
           const commands = [];
           if (projection.thread?.interactionMode !== mode) {
             commands.push({ type: "thread.interaction-mode.set", commandId: uuidv5(`${run.id}:t3-mode`), threadId,
               interactionMode: mode });
           }
-          commands.push(turnPayload(run, { threadId, messageId, prompt: ctx.prompt,
+          commands.push(turnPayload(run, { threadId, messageId,
+            prompt: planning && byMessage ? planMessage(ctx.prompt) : ctx.prompt,
             plan: mode === "default" && plan?.status === "active" ? plan : null }));
           try {
             await dispatchAll(client, commands);
