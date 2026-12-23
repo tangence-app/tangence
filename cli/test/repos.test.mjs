@@ -5,7 +5,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import {
   normalizeRemote, readProjectIds, inspectCheckout, addCheckout, removeCheckout, listCheckouts, findRepos,
-  refreshCheckouts, repoAdd, repoScan, repoRemove, newSlotId, RepoError,
+  refreshCheckouts, repoAdd, repoScan, repoRemove, repoOffer, newSlotId, RepoError,
 } from "../src/repos.mjs";
 import { defaultConnector, loadConnector } from "../src/config.mjs";
 import { tempDir, ids } from "../testkit/index.mjs";
@@ -126,6 +126,30 @@ test("repo add, scan (asks per repo), list, remove, on disk", async (t) => {
   assert.deepEqual(listCheckouts(loadConnector(home)).map((c) => c.repo), ["acme/one", "acme/two"]);
   assert.equal(repoRemove({ home, ref: first.slot_id }), first.slot_id);
   assert.deepEqual(listCheckouts(loadConnector(home)).map((c) => c.repo), ["acme/two"]);
+});
+
+test("the questions about a checkout: its whole path, no terminal escapes; never the home folder's own repository", async (t) => {
+  const { dir, cleanup } = tempDir();
+  t.after(cleanup);
+  const home = path.join(dir, "home");
+  const real = fs.realpathSync(dir);
+  const asked = [];
+  const no = async (q) => { asked.push(q); return false; };
+  const odd = makeRepo(dir, "code/a\u001b[2Kb");
+  assert.equal(await repoOffer({ home, dir: odd, confirm: no }), null);
+  await repoScan({ home, dir: path.join(dir, "code"), confirm: no });
+  assert.deepEqual(asked, [`Let agents work in ${real}/code/a[2Kb, the folder you are in? [y/N] `, "Add a[2Kb? [y/N] "]);
+
+  // Dotfiles kept in git: the repository around `src` is the whole home folder.
+  const user = makeRepo(dir, "user");
+  fs.mkdirSync(path.join(user, "src"));
+  asked.length = 0;
+  const yes = async (q) => { asked.push(q); return true; };
+  assert.equal(await repoOffer({ home, dir: path.join(user, "src"), confirm: yes, userHome: user }), null);
+  assert.equal(await repoOffer({ home, dir: user, confirm: yes, userHome: path.join(user, "src") }), null, "nor one around it");
+  assert.deepEqual(asked, []);
+  const app = makeRepo(user, "app");
+  assert.equal((await repoOffer({ home, dir: app, confirm: yes, userHome: user })).info.path, fs.realpathSync(app));
 });
 
 test("refreshCheckouts picks up new project lines and notices a removed folder", async (t) => {

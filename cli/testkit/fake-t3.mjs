@@ -4,7 +4,7 @@
 //   const t3 = await fakeT3({config, projects});
 //   t3.url · t3.calls (HTTP) · t3.requests (RPC Request frames) · t3.threads (Map id → {projection, launches,
 //   dispatches}) · t3.event(threadId, type, payload): updates the projection and pushes {kind: "event"} to subscribers
-//   (run.*, plan.*, runtime-request.*, turn-item.*). `message.dispatch` starts a run (ordinal + 1, its userMessageId)
+//   (run.*, plan.*, runtime-request.*, turn-item.*, message.*). `message.dispatch` starts a run (ordinal + 1, its userMessageId)
 //   and `thread.interaction-mode.set` sets the thread's mode, once per commandId (a retry replays the receipt).
 //   t3.setConfig(config) · t3.dropSockets() · t3.sendRaw(text) · t3.rpc[tag] = (payload, reply) => …
 import http from "node:http";
@@ -28,6 +28,13 @@ export function t3Provider(over = {}) {
     ],
     ...over,
   };
+}
+
+/** Antigravity as T3 Code reports it: no plan toggle. The owner may rename it and give it another instance id. */
+export function antigravityProvider(over = {}) {
+  return t3Provider({ instanceId: "antigravity", driver: "antigravity", displayName: "Antigravity",
+    showInteractionModeToggle: false, models: [{ slug: "gemini-4-pro", name: "Gemini 4 Pro", isDefault: true, capabilities: null }],
+    ...over });
 }
 
 function encodeFrame(opcode, payload) {
@@ -86,7 +93,7 @@ export async function fakeT3({
   function thread(id) {
     if (!threads.has(id)) {
       threads.set(id, { projection: { thread: { id, interactionMode: "default" }, runs: [], plans: [], runtimeRequests: [],
-        turnItems: [] }, subs: new Set(), launches: [], dispatches: [] });
+        turnItems: [], messages: [] }, subs: new Set(), launches: [], dispatches: [] });
     }
     return threads.get(id);
   }
@@ -100,13 +107,20 @@ export async function fakeT3({
     const t = thread(threadId);
     const list = type.startsWith("run.") ? t.projection.runs : type.startsWith("plan.") ? t.projection.plans
       : type.startsWith("runtime-request.") ? t.projection.runtimeRequests
-        : type.startsWith("turn-item.") ? t.projection.turnItems : null;
+        : type.startsWith("turn-item.") ? t.projection.turnItems
+          : type.startsWith("message.") ? t.projection.messages : null;
     if (list) {
       const i = list.findIndex((x) => x.id === payload.id);
       if (i >= 0) list[i] = { ...list[i], ...payload }; else list.push(payload);
     }
     seq += 1;
     push(t, { kind: "event", sequence: seq, event: { type, payload: list ? list.find((x) => x.id === payload.id) : payload } });
+  }
+
+  /** A user message and the run it starts. */
+  function userTurn(threadId, { messageId, text, creationSource = "web", runId, ordinal, ...run }) {
+    event(threadId, "message.updated", { id: messageId, runId, role: "user", text, streaming: false, creationSource });
+    event(threadId, "run.created", { id: runId, ordinal, status: "running", userMessageId: messageId, ...run });
   }
 
   const rpc = {
@@ -123,10 +137,15 @@ export async function fakeT3({
       const t = thread(id);
       t.launches.push(p);
       t.projection.thread.interactionMode = p.interactionMode ?? "default";
+      const providerInstanceId = p.modelSelection?.instanceId;
+      t.projection.thread.providerInstanceId = providerInstanceId;
       const result = { threadId: id, projection: t.projection, resumed: false, sequence: seq };
       receipts.set(p.commandId, result);
       r.exit(result);
-      if (runAfterLaunch) setImmediate(() => event(id, "run.created", { id: `${id}-run-1`, ordinal: 1, status: "running" }));
+      if (runAfterLaunch) {
+        setImmediate(() => userTurn(id, { messageId: `${id}-msg-1`, text: p.initialMessage?.text ?? "", runId: `${id}-run-1`,
+          ordinal: 1, providerInstanceId }));
+      }
     },
     "orchestration.subscribeThread": (p, r) => {
       if (!threads.has(p.threadId)) {
@@ -173,8 +192,9 @@ export async function fakeT3({
         if (p.sourcePlanRef) setImmediate(() => event(p.threadId, "plan.updated", { id: p.sourcePlanRef.planId, status: "completed" }));
         if (runAfterDispatch) {
           const ordinal = Math.max(0, ...t.projection.runs.map((x) => x.ordinal ?? 0)) + 1;
-          setImmediate(() => event(p.threadId, "run.created", { id: `${p.threadId}-run-${ordinal}`, ordinal, status: "running",
-            userMessageId: p.messageId, ...(p.sourcePlanRef ? { sourcePlanRef: p.sourcePlanRef } : {}) }));
+          setImmediate(() => userTurn(p.threadId, { messageId: p.messageId, text: p.text, creationSource: p.creationSource,
+            runId: `${p.threadId}-run-${ordinal}`, ordinal, providerInstanceId: t.projection.thread.providerInstanceId,
+            ...(p.sourcePlanRef ? { sourcePlanRef: p.sourcePlanRef } : {}) }));
         }
         return;
       }
@@ -321,7 +341,7 @@ export async function fakeT3({
   const url = `http://127.0.0.1:${server.address().port}`;
   return {
     url, calls, requests, threads, rpc, tokens, state,
-    thread, event,
+    thread, event, userTurn,
     sockets: () => sockets.size,
     setConfig(next) {
       state.config = next;

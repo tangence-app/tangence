@@ -644,6 +644,8 @@ export function createRunner({
     // `check_in` (a run at `ask` or `edits` has no shell to look it up).
     let session = null;
     try { session = typeof adapter.checkInId === "function" ? adapter.checkInId(run) : null; } catch { session = null; }
+    let planByMessage = false;
+    try { planByMessage = adapter.planByMessage?.(run) === true; } catch { /* the usual wording */ }
     let prompt;
     // A triage or cleanup prompt names the default branch and the owner's other checkouts here (the other slots).
     const readOnly = READ_ONLY_KINDS.includes(run.kind);
@@ -651,7 +653,8 @@ export function createRunner({
       .filter(([id, s]) => id !== run.slot_id && s && s.path !== slot.path)
       .map(([, s]) => ({ repo: s.repo, path: s.path })) : [];
     try {
-      prompt = buildPrompt(run, { session, defaultBranch: readOnly ? slot.default_branch ?? null : null, checkouts });
+      prompt = buildPrompt(run, { session, planByMessage, checkouts,
+        defaultBranch: readOnly ? slot.default_branch ?? null : null });
     } catch { return fail("agent_error", "bad_run"); }
     if (stopped) return; // the record stays "claimed": the next connector reports connector_restarted
     persist(entry, { status: "starting" });

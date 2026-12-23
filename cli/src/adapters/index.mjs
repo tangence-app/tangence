@@ -13,6 +13,9 @@
 //   checkInId?(run): {client, id} | null           // optional: the session id the agent will have, when it is fixed
 //                                                  // before the start (`claude_code` session, `t3` thread), for the
 //                                                  // prompt's check-in line; null when it is only known later
+//   planByMessage?(run): boolean                   // optional: the run plans in a session the owner can write in, but
+//                                                  // with no plan to approve there (T3 Code's Antigravity): the prompt
+//                                                  // says the review is in Tangence
 //   detach?(handle): void                          // optional: let go of a run that ended on the backend without a
 //                                                  // cancel (a plan answered: its continue run uses the same session).
 //                                                  // The events end; the agent is never stopped. A handle with

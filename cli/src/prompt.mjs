@@ -61,6 +61,8 @@ export const LINES = Object.freeze({
   replyPlan: "Anything the note asks you to say or answer goes in your plan: the sender reads it in Tangence.",
   replyPlanInteractive: "Anything the note asks you to say or answer goes in your plan, and once you work the batch, "
     + "in the `complete_tasks` summary of the task it concerns or the `release_tasks` reason.",
+  // T3 Code on Antigravity: no plan of T3 Code's own to approve in the thread; the connector reads the plan from here.
+  planOut: "in your implementation plan file, linked in your last message, or in that message itself",
   replyTriage: "Anything the note asks you to say or answer goes where the sender reads it in Tangence: the `note` "
     + "of the `triage_tasks` assessment it concerns (or of the first one).",
   replyCleanup: "Anything the note asks you to say or answer goes where the sender reads it in Tangence: the "
@@ -267,9 +269,10 @@ export function deepCheckLine(limits) {
  * @param {{client: string, id: string}|null} [o.session]  the session id the adapter fixed before the start
  * @param {string|null} [o.defaultBranch]  a triage or cleanup run's default branch (the slot's), for `readLine`
  * @param {{repo: string, path: string}[]} [o.checkouts]  the owner's other checkouts here, for `checkoutsLine`
+ * @param {boolean} [o.planByMessage]  the adapter's `planByMessage`: the plan is reviewed in Tangence only
  * @returns {string}
  */
-export function buildPrompt(run, { session = null, defaultBranch = null, checkouts = [] } = {}) {
+export function buildPrompt(run, { session = null, defaultBranch = null, checkouts = [], planByMessage = false } = {}) {
   if (!run || typeof run !== "object") throw new PromptError("bad_run", "no run");
   const kind = run.kind;
   const projectId = id(run.project_id, "project_id");
@@ -299,10 +302,15 @@ export function buildPrompt(run, { session = null, defaultBranch = null, checkou
       parts.push(workOrder(batchId, projectId, !interactive, Boolean(orchestrator)));
     } else if (interactive) {
       parts.push(`Tangence sent you batch \`${batchId}\` in project \`${projectId}\`. The owner `
-        + "will review your plan later, in Tangence or in this session.");
+        + `will review your plan later, in Tangence${planByMessage ? "" : " or in this session"}.`);
       parts.push(owner);
       reply = LINES.replyPlanInteractive;
-      parts.push("Plan mode: plan the batch first. Don't call `start_batch` while planning. Once the plan is "
+      parts.push(planByMessage
+        ? "Plan mode: plan the batch first. Don't call `start_batch` or edit the repo's files while planning. End with "
+          + `the whole plan: ${LINES.planOut}. Then stop: Tangence shows it to the owner and sends you their answer `
+          + "here as a message. Once they approve it, call `start_batch` with this batch id before any edit, then follow "
+          + `the Tangence work skill from its step 3. ${LINES.noOther}`
+        : "Plan mode: plan the batch first. Don't call `start_batch` while planning. Once the plan is "
         + "approved (in this session, or in Tangence, which then sends you a message here), call `start_batch` with "
         + `this batch id before any edit, then follow the Tangence work skill from its step 3. ${LINES.noOther}`);
       const parent = parentLine(run.sent_as, { subagents: target.use_subagents === true, planning: true });
@@ -339,7 +347,10 @@ export function buildPrompt(run, { session = null, defaultBranch = null, checkou
         + `\`${projectId}\`; their note follows.`);
       parts.push(owner);
       reply = LINES.replyPlan;
-      parts.push(interactive
+      parts.push(interactive && planByMessage
+        ? "Still plan mode: revise the plan. Don't call `start_batch` and don't edit the repo's files. End with the "
+          + `whole revised plan: ${LINES.planOut}. Then stop: the owner reviews it again in Tangence.`
+        : interactive
         ? "Still plan mode: revise the plan. Don't call `start_batch` and don't edit files. End with the revised "
           + "plan as your final message: the owner reviews it again, in Tangence or in this session."
         : "Still plan mode: revise the plan. Don't call `start_batch`, don't edit files, and end with the "

@@ -2,6 +2,23 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.14.0 (2026-12-23)
+
+Plan mode works in T3 Code threads that use Antigravity, and `tangence connect` on a new machine says which checkouts
+agents may work in. With an older connector the app keeps plan mode off for Antigravity.
+
+- T3 Code has no plan mode of its own for Antigravity, so the connector asks for a plan in the message, which starts
+  with `/plan `. T3 Code doesn't enforce it: the prompt also tells the agent to change nothing while it plans.
+- When that turn ends, the plan waits for you in Tangence: the text of the plan file the agent links, or its last
+  message when it links none. The connector reads only a `.md` file inside T3 Code's own Antigravity folder, up to
+  256 KB, and takes local paths out of the text before it sends it.
+- Approve sends a normal message in the thread; Request changes sends another `/plan ` message. There is no plan to
+  approve in T3 Code itself. A message you type there that starts with `/plan ` makes a new plan to review; any other
+  message is a normal turn.
+- The first `tangence connect` on a machine pairs it, then offers the git checkout you are in, with its full path, and
+  says how to add others (`tangence repo add`, `tangence repo scan <dir>`). It asks only in a terminal, and never for
+  a repository that holds your whole home folder.
+
 ## 2.13.0 (2026-12-22)
 
 Sessions Tangence starts have readable names, and a sent batch no longer tells the agent that no one is reading: it

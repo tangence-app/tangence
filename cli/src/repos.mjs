@@ -5,6 +5,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { MAX_SLOTS, loadConnector, saveConnector } from "./config.mjs";
+import { terminalSafe } from "./pair.mjs";
 
 export class RepoError extends Error {
   /** codes: not_a_repo, not_found, too_many, not_a_dir */
@@ -219,7 +220,7 @@ export async function repoScan({ home, dir, confirm, git = runGit, randomBytes, 
     let info;
     try { info = await inspectCheckout(repoDir, { git }); } catch { continue; }
     if (Object.values(cfg.slots).some((s) => s.path === info.path)) continue;
-    const name = path.basename(info.path);
+    const name = terminalSafe(path.basename(info.path), 120); // a folder's name may hold escape sequences
     const yes = await confirm(`Add ${name}${info.repo ? ` (${info.repo})` : ""}? [y/N] `);
     if (!yes) continue;
     const res = addCheckout(cfg, info, { randomBytes, now });
@@ -227,6 +228,29 @@ export async function repoScan({ home, dir, confirm, git = runGit, randomBytes, 
     added.push({ slot_id: res.slot_id, info });
   }
   return added;
+}
+
+/**
+ * Offers the checkout `dir` is in (`connect`, right after pairing). The question names the folder agents would get: the
+ * repository's top level, which may be above `dir`. Asks nothing outside a git repository, nor for one that holds the
+ * owner's whole home folder (`userHome`; `tangence repo add` still takes it). Returns `{slot_id, info}`, or null when
+ * there was nothing to offer or the answer was no.
+ */
+export async function repoOffer({ home, dir, confirm, userHome = null, git = runGit, randomBytes, now }) {
+  let info;
+  try { info = await inspectCheckout(dir, { git }); } catch { return null; }
+  if (userHome) {
+    let real = path.resolve(userHome);
+    try { real = fs.realpathSync(userHome); } catch { /* as given */ }
+    const rel = path.relative(info.path, real);
+    if (!rel || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel))) return null;
+  }
+  const where = info.path === fs.realpathSync(dir) ? "the folder you are in" : "the whole repository you are in";
+  const what = `${terminalSafe(info.path, 1000)}${info.repo ? ` (${info.repo})` : ""}`;
+  if (!(await confirm(`Let agents work in ${what}, ${where}? [y/N] `))) return null;
+  const res = addCheckout(loadConnector(home), info, { randomBytes, now });
+  saveConnector(home, res.cfg);
+  return { slot_id: res.slot_id, info };
 }
 
 /** `tangence repo remove <slot_id|dir>`: returns the removed slot id or null. */
