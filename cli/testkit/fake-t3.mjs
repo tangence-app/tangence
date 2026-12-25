@@ -6,6 +6,9 @@
 //   dispatches}) · t3.event(threadId, type, payload): updates the projection and pushes {kind: "event"} to subscribers
 //   (run.*, plan.*, runtime-request.*, turn-item.*, message.*). `message.dispatch` starts a run (ordinal + 1, its userMessageId)
 //   and `thread.interaction-mode.set` sets the thread's mode, once per commandId (a retry replays the receipt).
+//   `thread.auto-settle` settles the thread as T3 Code does: refused when `settledOverride` is set or the thread's
+//   `updatedAt` is after `snapshotAt`, and a refused commandId stays refused (`autoSettle: false`: a T3 Code that doesn't
+//   know the command). t3.touch(threadId, fields) changes the thread and its `updatedAt`.
 //   t3.setConfig(config) · t3.dropSockets() · t3.sendRaw(text) · t3.rpc[tag] = (payload, reply) => …
 import http from "node:http";
 import crypto from "node:crypto";
@@ -77,7 +80,7 @@ function decodeFrames(buf) {
 export async function fakeT3({
   environmentId = "env-test-1", protocol = 2, serverVersion = "0.0.30", config = { providers: [t3Provider()] },
   projects = [], token = "t3-session-token", sessionId = "sess-1", sessionExpiresAt = "2027-01-07T10:00:00.000Z",
-  ticketRoute = "/api/auth/websocket-ticket/rpc", runAfterLaunch = true, runAfterDispatch = true,
+  ticketRoute = "/api/auth/websocket-ticket/rpc", runAfterLaunch = true, runAfterDispatch = true, autoSettle = true,
 } = {}) {
   const calls = [];
   const requests = [];
@@ -90,9 +93,19 @@ export async function fakeT3({
   const state = { config, projects: projects.map((p) => ({ ...p })) };
   let seq = 0;
 
+  let clock = Date.parse("2026-12-20T10:00:00.000Z");
+  const stamp = () => new Date(clock += 1).toISOString(); // a DateTimeUtc on the wire: ISO, milliseconds, Z
+
+  /** Changes the thread's own fields, as a write in T3 Code does. */
+  function touch(id, fields = {}) {
+    Object.assign(thread(id).projection.thread, fields, { updatedAt: stamp() });
+  }
+
   function thread(id) {
     if (!threads.has(id)) {
-      threads.set(id, { projection: { thread: { id, interactionMode: "default" }, runs: [], plans: [], runtimeRequests: [],
+      threads.set(id, { projection: { thread: { id, interactionMode: "default", createdAt: stamp(),
+        updatedAt: stamp(), archivedAt: null, deletedAt: null, settledOverride: null, settledAt: null, pinnedAt: null,
+        snoozedUntil: null, autoSettleDisabledAt: null }, runs: [], plans: [], runtimeRequests: [],
         turnItems: [], messages: [] }, subs: new Set(), launches: [], dispatches: [] });
     }
     return threads.get(id);
@@ -197,6 +210,25 @@ export async function fakeT3({
             ...(p.sourcePlanRef ? { sourcePlanRef: p.sourcePlanRef } : {}) }));
         }
         return;
+      }
+      if (p.type === "thread.auto-settle") {
+        if (!autoSettle || new Date(p.snapshotAt).toISOString() !== p.snapshotAt) {
+          r.fail([{ _tag: "Die", defect: 'Expected "thread.create" | …, got "thread.auto-settle"' }]);
+          return;
+        }
+        const refuse = (cause) => r.fail([{ _tag: "Fail", error: { _tag: "OrchestrationV2DispatchCommandError",
+          commandId: p.commandId, commandType: p.type, message: "Failed to dispatch orchestration V2 command", cause } }]);
+        const receipt = receipts.get(p.commandId);
+        if (receipt?.rejected) { refuse({ _tag: "OrchestratorCommandPreviouslyRejectedError" }); return; }
+        if (receipt) { r.exit(receipt); return; }
+        const th = thread(p.threadId).projection.thread;
+        if (th.settledOverride !== null || Date.parse(th.updatedAt) > Date.parse(p.snapshotAt)) {
+          receipts.set(p.commandId, { rejected: true });
+          refuse({ _tag: "OrchestratorDispatchError" });
+          return;
+        }
+        touch(p.threadId, { settledOverride: "settled", settledAt: stamp() });
+        receipts.set(p.commandId, { sequence: seq });
       }
       r.exit({ sequence: seq });
       if (p.type === "thread.stop" && threads.has(p.threadId)) {
@@ -341,7 +373,7 @@ export async function fakeT3({
   const url = `http://127.0.0.1:${server.address().port}`;
   return {
     url, calls, requests, threads, rpc, tokens, state,
-    thread, event, userTurn,
+    thread, event, userTurn, touch,
     sockets: () => sockets.size,
     setConfig(next) {
       state.config = next;

@@ -3,12 +3,15 @@
 // 0700 folder, written atomically, pruned together after 7 days, never uploaded.
 //
 // record {run_id, adapter, kind, plan_headless, detail_code, pid, pid_started, external, session_key, links,
-//         resume_command, status, final, offset, pending_events, orphaned, starting_queued, created_at, updated_at}
+//         resume_command, status, final, offset, pending_events, orphaned, starting_queued, settle?, created_at,
+//         updated_at}
 //   status          "claimed" | "starting" | the adapter's last RunEvent status
 //   final           true once the agent's run ended (its last event is queued in pending_events)
 //   pending_events  the backend events not posted yet, oldest first ({type, at, ...}, 02's shapes)
 //   orphaned        true once the backend said 404 run_not_found, or listed the run in a claim's `ended`: nothing
 //                   more is posted
+//   settle          {turn, attempts, since} while the ended run's session is still to settle (settler.mjs), else null
+//                   or missing (a run that isn't settled, an older connector's file)
 //   starting_queued true once `starting` is queued (a restarted connector queues it for a started agent otherwise)
 import fs from "node:fs";
 import path from "node:path";
@@ -92,8 +95,8 @@ export function createRunsStore({ dir, now = () => Date.now() }) {
     });
   }
 
-  /** Every record that still needs work: a run not ended, or events not posted yet. */
-  function listOpen() {
+  /** Every record that isn't orphaned, by run id. */
+  function listKnown() {
     let names;
     try { names = fs.readdirSync(dir); } catch { return []; }
     const out = [];
@@ -101,11 +104,18 @@ export function createRunsStore({ dir, now = () => Date.now() }) {
       const m = FILE_RE.exec(name);
       if (!m || m[2] !== "json") continue;
       const rec = read(m[1]);
-      if (!rec || rec.orphaned) continue;
-      if (!rec.final || (Array.isArray(rec.pending_events) && rec.pending_events.length)) out.push(rec);
+      if (rec && !rec.orphaned) out.push(rec);
     }
     return out;
   }
+
+  const isOpen = (rec) => !rec.final || (Array.isArray(rec.pending_events) && rec.pending_events.length > 0);
+
+  /** Every record that still needs work: a run not ended, or events not posted yet. */
+  const listOpen = () => listKnown().filter(isOpen);
+
+  /** The runs reported to the end whose session is still to settle (settler.mjs). */
+  const listToSettle = () => listKnown().filter((rec) => !isOpen(rec) && rec.settle && typeof rec.settle === "object");
 
   /**
    * Deletes run files older than 7 days (by last write), except the runs in `keep`. A record goes with its
@@ -152,5 +162,5 @@ export function createRunsStore({ dir, now = () => Date.now() }) {
     }
   }
 
-  return { dir, file, outPath, read, write, create, listOpen, prune, readOutput };
+  return { dir, file, outPath, read, write, create, listOpen, listToSettle, prune, readOutput };
 }

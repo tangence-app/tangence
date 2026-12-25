@@ -76,6 +76,9 @@ pass its own server off as Tangence.
   `tangence t3 logout` revokes it. If T3 Code listens somewhere else than its default address:
   `tangence config set t3.url <url>` (https, or plain http on this machine only). The session only ever goes back to
   the address and the T3 Code it was issued by: if T3 Code moves, sign in again.
+- **A triage or cleanup thread is settled in T3 Code** once the run succeeds, so it leaves your active list; its
+  questions wait for you in Tangence. A thread you wrote in, pinned, snoozed or reopened stays, and so does every other
+  run's.
 - **Claude Code and Codex work in your checkout itself**, one run at a time per checkout: a second run sent to the
   same checkout waits until the first ends. If the checkout has uncommitted changes, the agent changes nothing and
   hands the tasks back (route `delegate`), and it only switches branches from the default branch.

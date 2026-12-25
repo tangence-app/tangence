@@ -28,6 +28,8 @@
 // prompt, `max_turns` to the adapter (Claude Code's `--max-turns`), and `wall_minutes` (60 when missing) is a hard
 // stop: the agent is cancelled that long after its start and the run ends failed `timed_out`/`wall_time` (also after
 // a restart). On start, the worktrees a 2.7 connector made for these runs are swept (triage-view.mjs).
+// Once Tangence has the `succeeded` of a triage or cleanup run, its session is settled where the adapter can (T3 Code),
+// apart from everything above: settler.mjs.
 import fs from "node:fs";
 import { loadConnector, capAutonomy } from "./config.mjs";
 import { buildPrompt, runLimits, INTERACTIVE_PLAN_ADAPTERS, READ_ONLY_KINDS } from "./prompt.mjs";
@@ -37,6 +39,7 @@ import { isAlive as defaultIsAlive, signalAgent as defaultSignalAgent } from "./
 import { backoffDelay } from "./relay.mjs";
 import { silentLogger } from "./log.mjs";
 import { sweepViews } from "./triage-view.mjs";
+import { createSettler, endRefused, settleMark } from "./settler.mjs";
 
 export const CLAIM_INTERVAL_MS = 5 * 60_000;
 /** How long after a run frees its place the follow-up claim waits (the other ends of a burst join it). */
@@ -201,7 +204,7 @@ export function createRunner({
   freedClaimMs = FREED_CLAIM_MS, probeTimeoutMs = PROBE_TIMEOUT_MS, sameProcess = defaultSameProcess,
   pidStartTime = defaultPidStartTime, isAlive = defaultIsAlive, signalAgent = defaultSignalAgent,
   exclusiveAdapters = CHECKOUT_EXCLUSIVE_ADAPTERS, views = { sweepViews },
-  wallMinuteMs = WALL_MINUTE_MS,
+  wallMinuteMs = WALL_MINUTE_MS, settleOpts = {},
 }) {
   /** run_id → {record, handle, adapter, live, waiting, cancelRequested, posting, task} */
   const tracked = new Map();
@@ -219,6 +222,7 @@ export function createRunner({
   const sleepers = new Set();
   /** checkout (real path) → the run id of its live headless run; runs waiting for it are `held` (not live). */
   const checkoutOwners = new Map();
+  const settler = createSettler({ store, registry, clock, log, ...settleOpts });
 
   const iso = () => new Date(clock.now()).toISOString();
   /** Runs whose agent is live here: followed, cancelled on a revoke, kept until they end. */
@@ -287,6 +291,7 @@ export function createRunner({
   function handleRevoked(code) {
     if (revoked) return;
     revoked = true;
+    settler.stop();
     log.event("runner_revoked", { code });
     try { onRevoked(code); } catch { /* main stops everything */ }
   }
@@ -337,7 +342,8 @@ export function createRunner({
         if (err?.status === 422) {
           // The backend refused this event as sent (`invalid_event`): drop it and keep the ones after it.
           log.event("run_event_rejected", { run_id: runId, status: body.type, code: err?.code, http_status: 422 });
-          persist(entry, { pending_events: entry.record.pending_events.slice(1) });
+          persist(entry, { pending_events: entry.record.pending_events.slice(1),
+            ...(entry.record.settle && body.type === "succeeded" ? { settle: null } : {}) });
           continue;
         }
         // Everything else is retried: 5xx, 429, network, a 404 or 403 from an edge or proxy, a 2xx that isn't JSON.
@@ -351,7 +357,8 @@ export function createRunner({
         continue;
       }
       attempt = 0;
-      persist(entry, { pending_events: entry.record.pending_events.slice(1) });
+      persist(entry, { pending_events: entry.record.pending_events.slice(1),
+        ...(entry.record.settle && endRefused(body, res) ? { settle: null } : {}) });
       log.event("run_event_posted", { run_id: runId, status: body.type });
       // 02's RunEventOut: a connector that reads `cancelled` stops the agent (a cancel it missed while offline).
       if (res && typeof res === "object" && res.status === "cancelled" && !entry.record.final) {
@@ -404,7 +411,10 @@ export function createRunner({
   function forgetIfDone(entry) {
     const rec = entry.record;
     if (entry.live || entry.task || entry.posting) return;
-    if (rec.final && (rec.orphaned || !rec.pending_events.length)) tracked.delete(rec.run_id);
+    if (!rec.final || (!rec.orphaned && rec.pending_events.length)) return;
+    if (!tracked.delete(rec.run_id)) return;
+    // Nothing here writes this run file any more: the settler has it to itself.
+    if (!revoked) settler.start(rec);
   }
 
   // ---- one run -----------------------------------------------------------------------------------------------
@@ -447,7 +457,10 @@ export function createRunner({
       return;
     }
     const body = finalBody(entry.record, ev);
-    enqueue(entry, body, { status: ev.status, final: true, ...(Number.isInteger(ev.offset) ? { offset: ev.offset } : {}) });
+    const settle = entry.cancelRequested || entry.wallTimedOut || entry.record.wall_timed_out ? null
+      : settleMark({ record: entry.record, adapter: entry.adapter, handle: entry.handle, ev, at: iso() });
+    enqueue(entry, body, { status: ev.status, final: true, ...(settle ? { settle } : {}),
+      ...(Number.isInteger(ev.offset) ? { offset: ev.offset } : {}) });
     setLive(entry, false);
     log.event("run_finished", { run_id: entry.record.run_id, adapter: entry.record.adapter, status: body.type,
       error_code: body.error_code, detail_code: body.detail_code });
@@ -955,6 +968,8 @@ export function createRunner({
         log.event("run_recover_failed", { run_id: rec.run_id });
       }
     }
+    // Runs reported to the end whose session was still to settle. One recovered above is settled from there.
+    for (const rec of store.listToSettle()) if (!tracked.has(rec.run_id)) settler.start(rec);
     try { onLoad(placesTaken()); } catch { /* ignore */ }
   }
 
@@ -1012,6 +1027,7 @@ export function createRunner({
       if (freedTimer !== null) clock.clearTimeout(freedTimer);
       freedTimer = null;
       resolveStop();
+      settler.stop();
       for (const s of sleepers) { clock.clearTimeout(s.timer); s.resolve(); }
       sleepers.clear();
       for (const e of tracked.values()) {
