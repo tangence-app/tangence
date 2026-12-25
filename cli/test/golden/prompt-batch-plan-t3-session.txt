@@ -1,6 +1,6 @@
 Tangence sent you batch `b_golden_1` in project `prj_golden_1`. The owner will review your plan later, in Tangence or in this session.
 
-The owner can open this session and reply, but may not be here now. When a decision is the owner's to make, don't guess: put it in the plan as a question, with the option you recommend. If the owner replies here, follow it.
+The owner can open this session and reply, but may not be here now. When a decision is the owner's to make, don't guess: put it in the plan as a question, with the option you recommend. If the owner replies here, follow it. If the batch lists tasks under `included`, the owner chose to add them although they were ideas or need a plan or an answer: don't release them for that; follow the work skill's `included.md` for them.
 
 Plan mode: plan the batch first. Don't call `start_batch` while planning. Once the plan is approved (in this session, or in Tangence, which then sends you a message here), call `start_batch` with this batch id before any edit, then follow the Tangence work skill from its step 3. If it returns a conflict, stop. Don't call `get_next_batch` or take another batch.
 

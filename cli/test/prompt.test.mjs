@@ -358,6 +358,20 @@ test("a parent send planned in the session (T3 Code plan mode): the plan covers 
   assert.ok(!buildPrompt(batch({ adapter: "t3_code", plan_mode: true }, sent)).includes("First write a plan file"));
 });
 
+test("included tasks are the owner's choice: one sentence in every batch and continue prompt, none in triage or cleanup", () => {
+  for (const sent_as of [undefined, { parent_id: "t_golden_parent" }, { mode: "orchestrator" }]) {
+    for (const name of ["batch", "batch-plan-headless", "batch-plan-t3", "continue-approved", "continue-changes"]) {
+      const p = buildPrompt({ ...CASES[name], sent_as });
+      assert.equal(p.split(LINES.included).length, 2, `${name}: once`);
+    }
+  }
+  for (const name of ["triage", "cleanup"]) assert.ok(!buildPrompt(CASES[name]).includes("`included`"), name);
+  assert.match(LINES.included, /^If the batch lists/, "a batch from an older server has no `included`");
+  assert.equal(LINES.included.match(/[.](\s|$)/g).length, 1, "one sentence");
+  // Asking stays Tangence's: the line gives no leave to wait in the session.
+  assert.ok(buildPrompt(CASES.batch).includes("Never wait for a reply in this session"));
+});
+
 test("a malformed sent_as gives no parent line; the run goes on", () => {
   for (const bad of [{}, { parent_id: "a b" }, { parent_id: "x`y" }, { parent_id: 7 }, "t_golden_parent", []]) {
     assert.equal(parentLine(bad, { subagents: true }), "", JSON.stringify(bad));

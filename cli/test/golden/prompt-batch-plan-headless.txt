@@ -1,6 +1,6 @@
 Tangence sent you batch `b_golden_1` in project `prj_golden_1` to plan.
 
-The owner can't reply while this session runs. When a decision is the owner's to make, don't guess: put it in the plan as a question, with the option you recommend.
+The owner can't reply while this session runs. When a decision is the owner's to make, don't guess: put it in the plan as a question, with the option you recommend. If the batch lists tasks under `included`, the owner chose to add them although they were ideas or need a plan or an answer: don't release them for that; follow the work skill's `included.md` for them.
 
 Plan mode: use the Tangence MCP to read the batch; don't call `start_batch`, don't edit files, and end with your plan as your final message. The owner reviews it in Tangence; this session then resumes to work the batch or to revise the plan.
 

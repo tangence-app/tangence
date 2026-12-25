@@ -10,8 +10,11 @@ from the Tangence app or their phone, and the session was started for it.
   depend on it, then stop and end with the question. `blocking: true` when a wrong guess would mean redoing the work
   or can't be undone; a `fallback_option` only when either choice is easy to change later. What the code, the task
   or the repo's rules settle isn't a question: decide it and say so in the summary.
-- **If the owner replies here, follow it:** it is their instruction, like the note below. An `ask` they answer here
-  stays open in Tangence: tell them, so they can close it.
+- **If the owner replies here, follow it:** it is their instruction, like the note below. When they answer an `ask`
+  here, call `start_batch` again to renew the claim, close the ask with `ask` and `withdraw: ["<ask id>"]`, put the
+  decision in the task's summary and go on. You may close your own asks and, while you hold the claim, any on this
+  batch's tasks, only with subject `other`. A `plan` ask, or one Tangence won't let you withdraw, stays open: tell them
+  to answer it in Tangence.
 - **This batch only.** Skip step 2: call `start_batch` with the batch id your prompt gives. On `conflict` or
   `claimed_by_other`, stop and end with the error's `message`. Never call `get_next_batch` or take another batch,
   even once this one is done.

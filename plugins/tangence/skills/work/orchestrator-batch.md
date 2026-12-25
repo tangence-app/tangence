@@ -53,6 +53,9 @@ Before spawning anything, check all four dependency signals across the batch:
   - checks run and any `Not checked: …` items,
   - leftovers (work found outside the task, not filed),
   - any blocker or question for the owner.
+- **Tasks in the batch's `included`** follow [`included.md`](included.md): one that needs a plan gets a subagent that
+  plans and builds it in its worktree. You collect and send the questions; a task that waits on one goes in a later
+  wave.
 
 ## 4. Mid-run surprise dependencies and partial failures
 
@@ -60,7 +63,8 @@ Before spawning anything, check all four dependency signals across the batch:
 - **Release or ask only for the affected task:** if a task turns out to need a plan, hits a missing or
   already-checked-out `target_branch`, or needs a human decision, call `release_tasks` (route `delegate`, `schedule`
   with `hold: "plan"` or `hold: "decision"`, or `do`, plus a clear reason) and/or open an `ask` for that task only. If
-  downstream tasks depend on it, release them too with a note naming the failed or blocked task.
+  downstream tasks depend on it, release them too with a note naming the failed or blocked task. Exception: a task in
+  `included` isn't released for needing a plan or a decision, nor are the tasks that wait on it (`included.md`).
 - **Unexpected file conflicts:** if two Wave 1 tasks collide on the same file, don't force-merge silently. Land the
   first cleanly, then rebase/replay the second on top of it — or release the second with a clear note if replaying is
   unsafe.

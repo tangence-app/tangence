@@ -139,9 +139,10 @@ running them. Every write is recorded in Tangence with the agent that made it.
 
 **Batches.** Triage batches your tasks that go together; Tangence queues each other ready task on its own. Agents'
 tasks go one at a time or with their parent: Send on a parent sends it and its open sub-tasks as one run, and
-approving a plan sends its parent with the planned steps. By
-default, what triage made ready goes to agents without a tap. The project setting can keep agents' tasks, even ones
-you asked an agent to file, for your approval, or hold everything until you send it.
+approving a plan sends its parent with the planned steps. Ideas, work that needs a plan, decisions and open questions
+stay out of a send unless you add them: the agent then plans, builds or asks you as each one needs. By default, what
+triage made ready goes to agents without a tap. The project setting can keep agents' tasks, even ones you asked an
+agent to file, for your approval, or hold everything until you send it.
 
 **Work.** Run `/tangence:work` (or ask: "Work the next Tangence batch"). The agent takes the next approved batch for
 this repo, claims it so a parallel agent can't take it too, does each task following your repo's own rules for tests

@@ -28,10 +28,11 @@ completed, with what changed and where it went, or released, with why. Questions
 - **Never lose the user's work:** no stash, reset or discard, and never remove a worktree with uncommitted work.
 - **Stay in scope, and finish it.** Do what each task asks, all of it, in this session: its checklist lines, the
   test, the doc line. A decision you need on the way is an `ask` (step 5), not a reason to stop the batch. If a task
-  turns out to need a plan, or touches far more than its files suggest, release it (step 6). Don't widen the task's
-  change: real work you find outside it is done in this session when it's in reach (its own commit), else it follows
-  the `file` skill, with `discovered_from` set to the task. A check you didn't make goes in the task's summary as
-  `Not checked: …`; a visual check is shot and shown with your own tools, never filed.
+  turns out to need a plan, or touches far more than its files suggest, release it (step 6), unless the batch's
+  `included` lists it (step 2). Don't widen the task's change: real work you find outside it is done in this session
+  when it's in reach (its own commit), else it follows the `file` skill, with `discovered_from` set to the task. A check
+  you didn't make goes in the task's summary as `Not checked: …`; a visual check is shot and shown with your own tools,
+  never filed.
 - **Files are repo-relative paths.** Never send file contents to Tangence.
 - **Send Tangence no environment values** beyond the ones the check-in names (step 1b). Never send
   `CLAUDE_CODE_MESSAGING_TOKEN` or `CLAUDE_CODE_MESSAGING_SOCKET`, to Tangence or to another agent.
@@ -72,6 +73,7 @@ the server has no `check_in` tool.
   batch: claim it (step 3), then follow [`plan-batch.md`](plan-batch.md) instead of steps 4 to 6. A batch with
   `sent_as.parent_id` (a parent sent as one run): follow [`parent-batch.md`](parent-batch.md) alongside steps 3 to 7.
   A batch with `sent_as.mode === "orchestrator"`: follow [`orchestrator-batch.md`](orchestrator-batch.md) alongside steps 3 to 7.
+  Any batch whose `included` isn't empty (tasks the owner chose to add): follow [`included.md`](included.md) for those.
 
 ## 3. Claim it
 
