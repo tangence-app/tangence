@@ -16,7 +16,8 @@ const guardFetch = (url, init) => (String(url).startsWith(DEFAULT_ORIGIN)
 const FAST = { delaysMs: [5], timeoutMs: 2_000 };
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const settles = (t3) => t3.requests.filter((r) => r.payload?.type === "thread.auto-settle").map((r) => r.payload);
-const reads = (t3) => t3.requests.filter((r) => r.tag === "orchestration.getThreadProjection").length;
+/** The settle's reads of the thread: every subscription after the follower's own. */
+const reads = (t3) => Math.max(0, t3.requests.filter((r) => r.tag === "orchestration.subscribeThread").length - 1);
 const SETTLE_EVENTS = ["run_settled", "run_settle_skipped", "run_settle_failed"];
 const outcomes = (h) => h.sink.events().filter((e) => SETTLE_EVENTS.includes(e.event))
   .map((e) => [e.event, e.reason ?? e.code ?? null]);
@@ -169,7 +170,6 @@ test("a thread the owner used, kept or put away, or with work left in it, is lef
     queued: (id) => t3.event(id, "run.created", { id: "turn-0", ordinal: 0, status: "queued", userMessageId: "m0" }),
     not_completed: (id) => t3.event(id, "run.updated", { id: "turn-1", status: "failed" }),
     request_pending: (id) => t3.event(id, "runtime-request.updated", { id: "q", status: "pending" }),
-    background_work: (id) => { t3.thread(id).projection.subagents = [{ id: "s", status: "running" }]; },
     pinned: (id) => t3.touch(id, { pinnedAt: when }),
     snoozed: (id) => t3.touch(id, { snoozedUntil: when }),
     auto_settle_off: (id) => t3.touch(id, { autoSettleDisabledAt: when }),
@@ -182,6 +182,10 @@ test("a thread the owner used, kept or put away, or with work left in it, is lef
     change(id);
     assert.deepEqual(await adapter.settle(record, { turn: "turn-1", attempt: 1 }), { result: "skipped", code }, code);
   }
+  const busy = endedThread(t3, ids.run("de"));
+  t3.thread(busy.id).projection.subagents = [{ id: "s", status: "running" }];
+  assert.deepEqual(await adapter.settle(busy.record, { turn: "turn-1", attempt: 1 }), { result: "retry", code: "background_work" },
+    "it may be over a moment later");
   assert.deepEqual(settles(t3), []);
 
   // The other shapes of work left, and T3 Code's own turns, which aren't the owner's.
@@ -191,23 +195,73 @@ test("a thread the owner used, kept or put away, or with work left in it, is lef
   const left = (over) => settleBlocker({ ...p, ...over }, "turn-1");
   assert.equal(left({ subagents: [{ id: "s", status: "completed", completionDelivery: { state: "pending" } }] }), "background_work");
   assert.equal(left({ subagents: [{ id: "s", status: "completed", completionDelivery: { state: "delivered" } }] }), null);
-  assert.equal(left({ providerThreads: [{ id: "pt", pendingBackgroundTasks: [{ taskId: "x", kind: "command" }] }] }), "background_work");
-  assert.equal(left({ turnItems: [{ id: "i", type: "command_execution", status: "running" }] }), "background_work");
-  assert.equal(left({ turnItems: [{ id: "i", type: "command_execution", status: "completed" }] }), null);
+  assert.equal(left({ providerThreads: [{ id: "pt", pendingBackgroundTasks: [{ taskId: "x", kind: "background_task" }] }] }), "background_work");
+  assert.equal(left({ providerThreads: [{ id: "pt", pendingBackgroundTasks: [{ taskId: "x", kind: "command", awaited: true }] }] }), "background_work");
+  assert.equal(left({ providerThreads: [{ id: "pt", pendingBackgroundTasks: [{ taskId: "x", kind: "command" }, { taskId: "y", kind: "monitor" }] }] }),
+    null, "a command nobody waits on, as T3 Code has it");
+  assert.equal(left({ turnItems: [{ id: "i", type: "dynamic_tool", status: "running" }] }), "background_work");
+  assert.equal(left({ turnItems: [{ id: "i", type: "dynamic_tool", status: "completed" }] }), null);
   assert.equal(left({ thread: { ...p.thread, guestShare: { messages: [{ status: "pending" }] } } }), "request_pending");
   assert.equal(left({ thread: { ...p.thread, pullRequests: [{ watch: { startedAt: when }, source: "manual" }] } }), "background_work");
   const two = (creationSource) => settleBlocker({ ...p, runs: [...p.runs, { id: "turn-2", ordinal: 2, status: "completed", userMessageId: "m2" }],
     messages: [...p.messages, ...(creationSource ? [{ id: "m2", role: "user", creationSource }] : [])] }, "turn-2");
   assert.equal(two("server"), null, "T3 Code went on by itself, and the run was followed to there");
   assert.equal(two("web"), "thread_used");
-  assert.equal(two(null), "thread_used", "a turn whose message isn't in the read");
+  assert.equal(two(null), "thread_used", "a turn without its message");
+
+  // T3 Code relays some of the owner's words itself: `server`, but by the user.
+  const relayed = (id, createdBy) => settleBlocker({ ...p, messages: [...p.messages,
+    { id, role: "user", createdBy, creationSource: "server", runId: "turn-1" }] }, "turn-1");
+  assert.equal(relayed("async-answer:q1", "user"), "thread_used");
+  assert.equal(relayed("approval-feedback:q1", "user"), "thread_used");
+  assert.equal(relayed("limit-resume:x:1", "user"), null, "T3 Code went on after a usage limit");
+  assert.equal(relayed("wake:1", "agent"), null);
+});
+
+test("a long thread: what the owner wrote early on still counts, and an untouched one is settled", async (t) => {
+  const t3 = await fakeT3();
+  t.after(t3.close);
+  const { adapter } = t3Adapter(t, t3);
+  const work = (id, runId, n) => {
+    for (let i = 0; i < n; i += 1) t3.event(id, "turn-item.updated", { id: `${runId}-i${i}`, runId, type: "command_execution", status: "completed" });
+  };
+  const cases = [
+    ["wrote during the run", { result: "skipped", code: "thread_used" }, (id) => {
+      t3.event(id, "message.updated", { id: "m2", runId: "turn-1", role: "user", text: "also this", creationSource: "web", createdBy: "user" });
+      work(id, "turn-1", 200);
+      return "turn-1";
+    }],
+    ["a second turn, followed to its end", { result: "skipped", code: "thread_used" }, (id) => {
+      t3.userTurn(id, { messageId: "m2", text: "and this", runId: "turn-2", ordinal: 2, status: "completed" });
+      work(id, "turn-2", 200);
+      return "turn-2";
+    }],
+    ["untouched", { result: "settled" }, (id) => { work(id, "turn-1", 200); return "turn-1"; }],
+  ];
+  for (const [i, [what, want, act]] of cases.entries()) {
+    const { id, record } = endedThread(t3, ids.run(`e${i + 10}`));
+    assert.deepEqual(await adapter.settle(record, { turn: act(id), attempt: 1 }), want, what);
+  }
+});
+
+test("stopping the connector lets go of a request T3 Code never answers", async (t) => {
+  for (const [pair, tag] of [["1f", "orchestration.subscribeThread"], ["2f", "orchestration.dispatchCommand"]]) {
+    const s = await started(t, t3Run(pair));
+    let asked = false;
+    s.t3.rpc[tag] = () => { asked = true; };
+    s.end();
+    await until(() => asked, { what: tag });
+    s.runner.stop();
+    await until(() => s.t3.sockets() === 0, { what: `${tag}: the socket let go`, timeoutMs: 3_000 });
+    assert.equal(s.h.store.listToSettle().length, 1, "the next connector finishes it");
+  }
 });
 
 test("the owner replies between the run's end and the settle: the thread stays", async (t) => {
   const run = t3Run("e1");
   const s = await started(t, run);
-  const read = s.t3.rpc["orchestration.getThreadProjection"];
-  s.t3.rpc["orchestration.getThreadProjection"] = (p, r) => {
+  const read = s.t3.rpc["orchestration.subscribeThread"];
+  s.t3.rpc["orchestration.subscribeThread"] = (p, r) => {
     s.t3.userTurn(s.id, { messageId: "own", text: "one more thing", runId: "own-run", ordinal: 2 });
     read(p, r);
   };
@@ -220,9 +274,9 @@ test("the owner replies between the run's end and the settle: the thread stays",
 test("refused because T3 Code still wrote to the thread: read again, a new commandId, settled", async (t) => {
   const run = t3Run("e2");
   const s = await started(t, run);
-  const read = s.t3.rpc["orchestration.getThreadProjection"];
+  const read = s.t3.rpc["orchestration.subscribeThread"];
   let late = 2;
-  s.t3.rpc["orchestration.getThreadProjection"] = (p, r) => { read(p, r); if (late-- > 0) s.t3.touch(s.id); };
+  s.t3.rpc["orchestration.subscribeThread"] = (p, r) => { read(p, r); if (late-- > 0) s.t3.touch(s.id); };
   s.end();
   await until(() => outcomes(s.h).length, { what: "settled" });
   assert.deepEqual(outcomes(s.h), [["run_settled", null]]);
@@ -234,8 +288,8 @@ test("refused because T3 Code still wrote to the thread: read again, a new comma
 test("refused every time: given up after the last try, for good", async (t) => {
   const run = t3Run("e3");
   const s = await started(t, run);
-  const read = s.t3.rpc["orchestration.getThreadProjection"];
-  s.t3.rpc["orchestration.getThreadProjection"] = (p, r) => { read(p, r); s.t3.touch(s.id); };
+  const read = s.t3.rpc["orchestration.subscribeThread"];
+  s.t3.rpc["orchestration.subscribeThread"] = (p, r) => { read(p, r); s.t3.touch(s.id); };
   s.end();
   await until(() => outcomes(s.h).length, { what: "given up" });
   assert.deepEqual(outcomes(s.h), [["run_settle_failed", "t3_failed"]]);

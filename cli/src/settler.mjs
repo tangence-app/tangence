@@ -13,9 +13,12 @@ import { READ_ONLY_KINDS } from "./prompt.mjs";
 import { silentLogger } from "./log.mjs";
 
 export const SETTLE_KINDS = READ_ONLY_KINDS;
-export const SETTLE_ATTEMPTS = 6;
-/** The pause after each try: T3 Code still writes to a thread just after its run ends, or is restarting. */
-export const SETTLE_DELAYS_MS = Object.freeze([1_000, 2_000, 5_000, 15_000, 30_000]);
+export const SETTLE_ATTEMPTS = 8;
+/**
+ * The pause after each try: T3 Code still writes to a thread just after its run ends, then may be restarting or on a
+ * machine too busy to answer for some minutes. Every try reads the thread again, so a late one is as careful.
+ */
+export const SETTLE_DELAYS_MS = Object.freeze([1_000, 2_000, 5_000, 15_000, 30_000, 120_000, 300_000]);
 /** One try at most (the adapter bounds its own requests; this is for one that never answers). */
 export const SETTLE_TIMEOUT_MS = 90_000;
 /** A mark older than this is dropped: the owner has seen the thread by then. */
@@ -63,15 +66,17 @@ export function createSettler({
 
   async function attempt(adapter, record, mark) {
     const limit = wait(timeoutMs, { result: "retry", code: "timeout" });
+    const abort = new AbortController(); // the try is over, here or at stop(): the adapter lets go of its request
     try {
       return await Promise.race([
-        Promise.resolve().then(() => adapter.settle(record, { turn: mark.turn, attempt: mark.attempts })),
+        Promise.resolve().then(() => adapter.settle(record, { turn: mark.turn, attempt: mark.attempts, signal: abort.signal })),
         limit.promise,
       ]);
     } catch {
       return { result: "failed", code: "error" };
     } finally {
       limit.end();
+      abort.abort();
     }
   }
 

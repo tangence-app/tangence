@@ -20,13 +20,14 @@
 //                                                  // cancel (a plan answered: its continue run uses the same session).
 //                                                  // The events end; the agent is never stopped. A handle with
 //                                                  // `detached` or `superseded` set closes its run file quietly.
-//   settle?(record, {turn, attempt}): Promise<{result, code?}>
+//   settle?(record, {turn, attempt, signal}): Promise<{result, code?}>
 //                                                  // optional: put the session of a finished triage or cleanup run
 //                                                  // away (settler.mjs decides when, and tries again on `retry`).
 //                                                  // One try: `settled`, `skipped` (the owner is using it, or put it
 //                                                  // away or kept it themselves), `retry` or `failed`, with a fixed
 //                                                  // code. `turn`: what the handle had as `turn` with its final event,
-//                                                  // the agent's last turn there; `attempt`: 1, 2, …
+//                                                  // the agent's last turn there; `attempt`: 1, 2, …; `signal`
+//                                                  // aborts when the try is over (its time is up, the connector stops)
 // }
 //
 // run      the claimed run (02's shape): {id, kind, project_id, batch_id, task_ids, resume_of, slot_id, note,

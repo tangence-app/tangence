@@ -111,6 +111,19 @@ export async function fakeT3({
     return threads.get(id);
   }
 
+  /**
+   * `getThreadProjection` as T3 Code answers it: the newest 77 turn items, and of a long thread only the runs and
+   * messages those belong to (a run that still works is always there). A subscription's snapshot is the whole thread.
+   */
+  function newestHistory(p) {
+    if (p.turnItems.length <= 77) return p;
+    const items = p.turnItems.slice(-77);
+    const runIds = new Set(items.map((i) => i.runId));
+    const messageIds = new Set(items.map((i) => i.messageId).filter(Boolean));
+    const runs = p.runs.filter((x) => runIds.has(x.id) || !["completed", "failed", "cancelled", "interrupted"].includes(x.status));
+    return { ...p, turnItems: items, runs, messages: p.messages.filter((m) => messageIds.has(m.id)) };
+  }
+
   function push(t, item) {
     for (const s of t.subs) s.chunk([item]);
   }
@@ -177,7 +190,7 @@ export async function fakeT3({
         r.fail({ _tag: "Fail", error: { _tag: "OrchestrationV2GetThreadProjectionError", threadId: p.threadId } });
         return;
       }
-      r.exit(structuredClone(thread(p.threadId).projection));
+      r.exit(newestHistory(structuredClone(thread(p.threadId).projection)));
     },
     "orchestration.dispatchCommand": (p, r) => {
       if (p.type === "message.dispatch" || p.type === "thread.interaction-mode.set") {
