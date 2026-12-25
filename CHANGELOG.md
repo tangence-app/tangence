@@ -2,6 +2,26 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.15.0 (2026-12-25)
+
+When you send a task, you can add the ones a send leaves out: ideas, work that needs a plan, a decision or an open
+question. This version tells the agent what to do with them. Needs a Tangence server that lists them as the batch's
+`included`; with an older one nothing changes.
+
+- `/tangence:work` has a new `included.md`, for a parent's batch, an orchestrator batch and a single task. The agent no
+  longer releases such a task because it needs a plan or an answer.
+- Work that needs a plan: one subagent writes the plan, then builds it, and may use subagents of its own. It doesn't
+  stop for your approval. An idea is built as a request, planned first when it is vague.
+- A decision or an open question: the agent collects the questions of the whole batch before it edits anything, sends
+  them with `ask`, does everything that doesn't depend on them, then stops with the questions. In T3 Code it also
+  lists them in the session, and goes on when you reply there. A task that was only waiting for a date is just done.
+- An ask you answer in a T3 Code session is now closed by the agent, which puts your decision in the task's summary;
+  before, it stayed open in Tangence for you to close. That covers its own asks and other sessions' questions on the
+  tasks of the batch it holds, never an approval, a review or a question to somebody else.
+- "Plan first, wait for my OK" works as before: the plan also covers the added tasks and lists their questions, each
+  with the option the agent recommends.
+- The connector's prompt for a batch says that these tasks are your choice.
+
 ## 2.14.0 (2026-12-23)
 
 Plan mode works in T3 Code threads that use Antigravity, and `tangence connect` on a new machine says which checkouts

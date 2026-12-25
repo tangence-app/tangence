@@ -1,6 +1,6 @@
 The person who sent this batch asked for changes to your plan for batch `b_golden_1` in project `prj_golden_1`; their note follows.
 
-The owner can open this session and reply, but may not be here now. When a decision is the owner's to make, don't guess: put it in the plan as a question, with the option you recommend. If the owner replies here, follow it.
+The owner can open this session and reply, but may not be here now. When a decision is the owner's to make, don't guess: put it in the plan as a question, with the option you recommend. If the owner replies here, follow it. If the batch lists tasks under `included`, the owner chose to add them although they were ideas or need a plan or an answer: don't release them for that; follow the work skill's `included.md` for them.
 
 Still plan mode: revise the plan. Don't call `start_batch` and don't edit the repo's files. End with the whole revised plan: in your implementation plan file, linked in your last message, or in that message itself. Then stop: the owner reviews it again in Tangence.
 

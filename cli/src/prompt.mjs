@@ -34,6 +34,10 @@ export const LINES = Object.freeze({
   replyHere: "If the owner replies here, follow it.",
   decidePlan: "When a decision is the owner's to make, don't guess: put it in the plan as a question, with the option "
     + "you recommend.",
+  // Tasks the owner ticked in the Send dialog (`included` on the batch, read from `start_batch`: the run doesn't say
+  // whether there are any). The full rules are the work skill's `included.md`.
+  included: "If the batch lists tasks under `included`, the owner chose to add them although they were ideas or need a "
+    + "plan or an answer: don't release them for that; follow the work skill's `included.md` for them.",
   subagentsOn: "Use subagents as needed to explore, build or check in parallel. Subagents don't file Tangence tasks: "
     + "ask each for a list of leftovers in its report.",
   subagentsOff: "Don't spawn subagents; do all the work in this session.",
@@ -284,7 +288,7 @@ export function buildPrompt(run, { session = null, defaultBranch = null, checkou
   const subagents = target.use_subagents === true && !READ_ONLY_KINDS.includes(kind) ? LINES.subagentsOn
     : LINES.subagentsOff;
   const interactive = INTERACTIVE_PLAN_ADAPTERS.includes(adapter);
-  const owner = ownerLine({ interactive, planning: planMode });
+  const owner = `${ownerLine({ interactive, planning: planMode })} ${LINES.included}`;
   const parts = [];
   let reply = LINES.replyWork;
 
