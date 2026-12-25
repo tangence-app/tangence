@@ -2,6 +2,18 @@
 
 All notable changes to this repository are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.16.0 (2026-12-26)
+
+A triage or a cleanup sent to T3 Code no longer leaves its thread on your active list.
+
+- When a triage or cleanup run succeeds, the connector settles its T3 Code thread, even if the run asked you
+  something: you answer that in Tangence. Threads of batches and plans, and of runs that failed, were cancelled or
+  wait on you, stay as they are.
+- It leaves the thread alone if you wrote in it, pinned it, snoozed it, reopened it or turned auto-settle off for it,
+  or if something still runs in it. Threads of runs that ended before this version aren't touched.
+- It needs a T3 Code that knows the `thread.auto-settle` command; with an older one the thread just stays.
+- `/tangence:triage` leaves the steps of a plan under their planned task alone.
+
 ## 2.15.0 (2026-12-25)
 
 When you send a task, you can add the ones a send leaves out: ideas, work that needs a plan, a decision or an open

@@ -46,8 +46,7 @@ target branch, plus agents' parents and the owner's batches. You have the code; 
 4. Call `get_project`. Keep: `labels` (the names you may reuse), `worktrees` (active unmerged branches: `repo`,
    `branch`, `status`, `open_tasks`), `batches` (live ones; a `proposed` one with `curated_at` null is still open
    to triage; `ticket: true` is one queued task you may pull into a batch), `top_blockers`, `documents`, `repos` and
-   `settings`. When a task
-   depends on a document (a spec, the design system), read it with `get_document`.
+   `settings`. When a task depends on a document (a spec, the design system), read it with `get_document`.
 
 ## 2. Check in and read the tasks
 
@@ -123,6 +122,7 @@ batch (`not_owners_task`): the owner sends a parent whole, so a loose agent's ta
   area (`parent_id`). None: a `new_parents` entry for 2+ agents' tasks of one area, this call's and loose ones you
   read in step 2 (`todo`, no parent, no batch): a `key` (≤ 40 characters), `task_ids`, a `title` as the owner would
   say it (≤ 6 words at the top level, no file names), `parent_id` to nest it. A lone one stays loose.
+- **A plan's steps under their planned task stay as they are:** no new route, no drop, no move.
 
 **A batch is 2 to 5 of the owner's ready leaf `delegate` tasks** one agent does together (one session, branch, PR):
 no date or open blocker to wait on, no open sub-tasks or blocking ask, and gaining from going together (one parent,

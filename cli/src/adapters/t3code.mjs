@@ -14,7 +14,9 @@
 // 7. Watch: `orchestration.subscribeThread`; the thread's last run maps to the run's status.
 //    Antigravity has no plan mode in T3 Code: a planning turn is one whose message starts with `/plan `, run in the
 //    `default` mode, and its plan is the file the agent links (antigravity.mjs).
-// 8. Links: the hosted app, the machine's T3 web origin (only a local address), the t3code:// deep link.
+// 8. Settle: once a triage or cleanup run is over in Tangence, `thread.auto-settle` takes its thread off the active list.
+//    T3 Code refuses it when the thread changed after the read it was decided on.
+// 9. Links: the hosted app, the machine's T3 web origin (only a local address), the t3code:// deep link.
 //
 // Without a session the adapter touches nothing on the network: it reports itself unavailable.
 // Logs carry ids and fixed codes only; the checkout's path and the server's origin never leave the machine.
@@ -689,6 +691,93 @@ export function mapThread(state, { fromOrdinal = null, planOf = () => null } = {
   }
 }
 
+const isSet = (v) => v !== undefined && v !== null;
+/** Work a subagent or a background item is still doing. */
+const WORKING = new Set(["pending", "running", "waiting"]);
+const BACKGROUND_ITEMS = new Set(["dynamic_tool", "subagent"]);
+/** Background work T3 Code lets a thread settle with, unless the agent said it waits on it (a dev server, a watcher). */
+const IDLE_BACKGROUND = new Set(["command", "monitor"]);
+
+/**
+ * Why a finished run's thread is left as it is, as a fixed code, or null when it can be settled. `turn`: the last run
+ * the Tangence run followed. T3 Code itself checks only `settledOverride` and that nothing changed since the read, so
+ * everything else that says the owner wants the thread, or that something still works in it, is checked here.
+ * `projection` is the whole thread (`readWholeThread`): `getThreadProjection` holds only the newest history, where a
+ * message the owner wrote early in a long run is missing and the oldest turn left can be theirs.
+ */
+export function settleBlocker(projection, turn) {
+  const { thread } = projection;
+  const list = (v) => (Array.isArray(v) ? v.filter(Boolean) : []);
+  if (isSet(thread.deletedAt) || isSet(thread.archivedAt)) return "archived";
+  if (thread.settledOverride === "settled" || isSet(thread.settledAt)) return "already_settled";
+  if (isSet(thread.settledOverride)) return "reopened";
+  if (isSet(thread.pinnedAt)) return "pinned";
+  if (isSet(thread.snoozedUntil)) return "snoozed";
+  if (isSet(thread.autoSettleDisabledAt)) return "auto_settle_off";
+  const { runs, requests } = stateFromProjection(projection);
+  const last = lastRun(runs);
+  if (!last || last.id !== turn) return "newer_turn";
+  if (last.status !== "completed") return "not_completed";
+  if ([...runs.values()].some((r) => ACTIVE_RUN.has(r.status))) return "queued";
+  if ([...requests.values()].some((q) => q.status === "pending")
+    || list(thread.guestShare?.messages).some((m) => m.status === "pending")) return "request_pending";
+  // Any message but the launch's and T3 Code's own (a wake, its restart) is somebody using the thread. What the owner
+  // answered or wrote on an approval also comes from `server`, but as `user`; so does T3 Code's own "Continue where
+  // you left off." after a usage limit, which its id tells apart.
+  const first = [...runs.values()].reduce((a, b) => (ordinalOf(b) < ordinalOf(a) ? b : a));
+  const own = (m) => isSet(m) && (m.createdBy === "user" ? String(m.id).startsWith("limit-resume:")
+    : OWN_SOURCES.has(m.creationSource) || isSet(m.notification) || isSet(m.delegatedCompletion));
+  const messages = list(projection.messages);
+  const byId = new Map(messages.map((m) => [m.id, m]));
+  if (messages.some((m) => m.role === "user" && m.id !== first.userMessageId && !own(m))
+    || [...runs.values()].some((r) => r !== first && !own(byId.get(r.userMessageId)))) return "thread_used";
+  const working = list(projection.subagents).some((s) => WORKING.has(s.status)
+      || ["pending", "claimed"].includes(s.completionDelivery?.state))
+    || list(projection.providerThreads).some((p) => (!isSet(thread.activeProviderThreadId) || p.id === thread.activeProviderThreadId)
+      && list(p.pendingBackgroundTasks).some((b) => b.awaited === true || !IDLE_BACKGROUND.has(b.kind)))
+    || list(projection.turnItems).some((i) => BACKGROUND_ITEMS.has(i.type) && WORKING.has(i.status)
+      && !(i.type === "dynamic_tool" && i.input?.persistent === true))
+    || list(thread.pullRequests).some((l) => isSet(l.watch) && l.source !== "stack-dismissed" && l.snapshot?.state !== "merged");
+  return working ? "background_work" : null;
+}
+
+/**
+ * The whole thread as it is now. A subscription's snapshot holds all of it unless the client asks for a bounded one;
+ * `getThreadProjection` is always cut to the newest ~75 items. Rejects `t3_closed` when `signal` aborts.
+ */
+function readWholeThread(client, threadId, { timeoutMs, signal }) {
+  return new Promise((resolve, reject) => {
+    let sub = null;
+    let done = false;
+    const end = (settle, value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      settle(value);
+      sub?.cancel();
+    };
+    const onAbort = () => end(reject, new T3Error("t3_closed"));
+    const timer = setTimeout(() => end(reject, new T3Error("t3_timeout")), timeoutMs);
+    if (signal?.aborted) { onAbort(); return; }
+    signal?.addEventListener("abort", onAbort);
+    sub = client.stream("orchestration.subscribeThread", { threadId }, (item) => {
+      if (item?.kind === "snapshot") end(resolve, item.projection);
+    });
+    sub.done.then(() => end(reject, new T3Error("t3_closed")), (err) => end(reject, err));
+  });
+}
+
+/** `promise`, or a `t3_closed` rejection as soon as `signal` aborts. */
+function untilAborted(promise, signal) {
+  if (!signal) return promise;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new T3Error("t3_closed"));
+    if (signal.aborted) onAbort(); else signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
 function isFinal(ev) {
   return ev.status === "succeeded" || ev.status === "failed" || ev.status === "cancelled";
 }
@@ -710,6 +799,7 @@ export function createT3Adapter({
   pingMs = 10_000, realpath = fs.realpathSync, git = runGit,
 } = {}) {
   let shared = null; // Promise<{client, conn}>
+  let opening = false; // `shared` is still connecting: everyone who asks meanwhile gets it, not a socket of their own
   let users = 0;
   let lastConn = null;
   let catalogHash = null;
@@ -773,9 +863,12 @@ export function createT3Adapter({
 
   function acquire() {
     users += 1;
-    if (!shared || !current?.isOpen?.()) {
-      shared = openConnection();
-      shared.catch(() => { shared = null; });
+    if (!shared || (!opening && !current?.isOpen?.())) {
+      current = null; // a socket that just closed: its `closed` handler must not drop the one opened here
+      opening = true;
+      const mine = openConnection();
+      shared = mine;
+      mine.then(() => { opening = false; }, () => { opening = false; if (shared === mine) shared = null; });
     }
     return shared;
   }
@@ -877,6 +970,7 @@ export function createT3Adapter({
     const handle = {
       runId, threadId, planSince, origin, environmentId, cancelRequested: false, cancelAt: null,
       continued, fromOrdinal, messageId, superseded: false, detached: false,
+      turn: null, // the thread's last run when the follow ended (`settle`)
       poke() { const w = wake; wake = null; w?.(); },
       wait(ms) {
         return new Promise((r) => {
@@ -1051,6 +1145,7 @@ export function createT3Adapter({
           if (settleUntil !== null && now() >= settleUntil) {
             const ev = mapThread(state, from);
             if (isFinal(ev)) {
+              handle.turn = lastRun(state.runs, handle.fromOrdinal)?.id ?? null;
               sub.cancel();
               letGo();
               yield ev;
@@ -1220,6 +1315,34 @@ export function createT3Adapter({
       if (!handle || handle.detached) return;
       handle.detached = true;
       handle.abandoned = true;
+    },
+
+    /**
+     * One try at settling the thread of a finished run: a fresh read, `settleBlocker`, then `thread.auto-settle` on
+     * what was read. Never `thread.settle`: it has no check that the thread is still as read, and it unpins and
+     * unsnoozes. T3 Code keeps a refused command's id refused, so each try has its own, fixed from the run id.
+     * A refusal, a dropped socket and work still ending are worth another try, on a new read. An older T3 Code answers
+     * a command it doesn't know as a payload it can't decode (`t3_protocol`): not tried again, like `t3_auth`.
+     * `signal` lets go of the socket at once, so a request T3 Code never answers can't hold up the connector's stop.
+     */
+    async settle(record, { turn, attempt, signal }) {
+      const threadId = record?.external?.thread_id;
+      if (typeof threadId !== "string" || !OPAQUE.test(threadId)) return { result: "failed", code: "no_thread" };
+      try {
+        return await withClient(async (client) => {
+          const projection = await readWholeThread(client, threadId, { timeoutMs: 20_000, signal });
+          const snapshotAt = projection?.thread?.updatedAt; // an ISO string, sent back as it came
+          if (typeof snapshotAt !== "string" || !Number.isFinite(Date.parse(snapshotAt))) throw new T3Error("t3_protocol", "projection");
+          const blocker = settleBlocker(projection, turn);
+          if (blocker) return { result: blocker === "background_work" ? "retry" : "skipped", code: blocker };
+          await untilAborted(client.request("orchestration.dispatchCommand", { type: "thread.auto-settle",
+            commandId: uuidv5(`${record.run_id}:t3-settle:${attempt}`), threadId, snapshotAt }, { timeoutMs: 15_000 }), signal);
+          return { result: "settled" };
+        });
+      } catch (err) {
+        const code = typeof err?.code === "string" ? err.code : "error";
+        return { result: ["t3_failed", "t3_closed", "t3_timeout", "t3_not_running"].includes(code) ? "retry" : "failed", code };
+      }
     },
 
     async reattach(record) {
