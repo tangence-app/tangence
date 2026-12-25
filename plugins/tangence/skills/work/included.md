@@ -35,7 +35,8 @@ A task has one `reason` but can need more: look for an open ask on every include
    with more tasks than that, the third takes all the rest, with no `task_id` and each task's link by its question.
 3. **An ask that was already open** doesn't hold your claim, and its answer isn't in `batch.answers`. Send its question
    again as yours, with its options and links, on the same task. Once that one is created, withdraw the old one, so the
-   owner sees it once.
+   owner sees it once. You can't withdraw an approval, a review or an ask to somebody else: don't send those again,
+   name them when you end your turn.
 4. **In T3 Code** (`T3CODE_THREAD_ID` is set) the owner can reply here: also list every question in one message, numbered,
    with the option you recommend. In Claude Code and Codex the asks are the only way.
 5. **Do everything that doesn't depend on the answers,** and report it. Keep the tasks that wait, and those blocked by
@@ -45,7 +46,8 @@ A task has one `reason` but can need more: look for an open ask on every include
 
 1. Call `start_batch` again: closing an ask takes a live claim.
 2. Close the ask: `ask` with `project_id` and `withdraw: ["<ask id>"]`. While you hold the claim, you may also withdraw
-   another session's ask on a task of the batch, only with subject `other`. `skipped` with `closed` and
+   another session's question or choice to this owner on a task of the batch, only with subject `other`. An approval,
+   a review or an ask to somebody else comes back `not_yours`: it stays open in Tangence. `skipped` with `closed` and
    `status: answered` means they answered in Tangence too: read that with `list_asks`. Withdraw an ask that holds
    several tasks' questions once all are settled.
 3. Do the task. Its `complete_tasks` summary starts with the decision: `Decided by the owner: …`.

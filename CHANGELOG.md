@@ -17,7 +17,7 @@ question. This version tells the agent what to do with them. Needs a Tangence se
   lists them in the session, and goes on when you reply there. A task that was only waiting for a date is just done.
 - An ask you answer in a T3 Code session is now closed by the agent, which puts your decision in the task's summary;
   before, it stayed open in Tangence for you to close. That covers its own asks and other sessions' questions on the
-  tasks of the batch it holds, never a plan or an approval Tangence asked you for.
+  tasks of the batch it holds, never an approval, a review or a question to somebody else.
 - "Plan first, wait for my OK" works as before: the plan also covers the added tasks and lists their questions, each
   with the option the agent recommends.
 - The connector's prompt for a batch says that these tasks are your choice.
