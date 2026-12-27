@@ -31,6 +31,13 @@ export const RESULT_ERRORS = Object.freeze([
   "error_max_turns", "error_during_execution", "error_max_budget_usd", "error_max_structured_output_retries",
 ]);
 const BIN_FALLBACKS = [".local/bin/claude", ".claude/local/claude", ".npm-global/bin/claude"];
+/**
+ * `claude mcp list` and `mcp get` connect to every server they print, to show its status, and wait up to 30 s for a
+ * slow one. A start reads only what the config says (names, targets, scopes), so it gives each connection 1 ms
+ * (`MCP_TIMEOUT`, documented in Claude Code's environment variables): the same lines, without the wait. Only for
+ * these reads, never for the agent's own session; whether Tangence is live there is `system/init`'s to say.
+ */
+const CONFIG_ONLY = Object.freeze({ MCP_TIMEOUT: "1" });
 
 function startError(code, detail = null) {
   return Object.assign(new Error(code), { code, ...(detail ? { detail_code: detail } : {}) });
@@ -346,13 +353,16 @@ export function createClaudeAdapter({
   const home = env.HOME ?? env.USERPROFILE;
   const cwd = typeof home === "string" && path.isAbsolute(home) ? home : undefined;
 
+  const configOnly = () => Object.assign({}, env, CONFIG_ONLY);
+
   /**
    * `claude mcp list` from `dir` → its entries, or null when it failed. From the checkout it also shows the servers
    * added in local or project scope for that checkout, and the repo's `.mcp.json`; the probe runs it from the home
-   * folder (the owner's config).
+   * folder (the owner's config). `status`: wait for the servers' answers, which `connected` needs (the probe).
    */
-  async function readList(claude, dir, signal) {
-    const res = await exec(claude, ["mcp", "list"], { env, cwd: dir, timeoutMs: 11_000, signal });
+  async function readList(claude, dir, { signal, status = false } = {}) {
+    const res = await exec(claude, ["mcp", "list"],
+      { env: status ? env : configOnly(), cwd: dir, timeoutMs: 11_000, signal });
     return res.code === 0 ? parseMcpList(res.stdout) : null;
   }
 
@@ -367,7 +377,7 @@ export function createClaudeAdapter({
   }
 
   async function readGet(claude, name, dir, signal) {
-    const res = await exec(claude, ["mcp", "get", name], { env, cwd: dir, timeoutMs: 11_000, signal });
+    const res = await exec(claude, ["mcp", "get", name], { env: configOnly(), cwd: dir, timeoutMs: 11_000, signal });
     return res.code === 0 ? parseMcpGet(res.stdout) : null;
   }
 
@@ -389,7 +399,7 @@ export function createClaudeAdapter({
       const v = await exec(claude, ["--version"], { env, cwd, timeoutMs: 3_000 });
       const version = v.code === 0 ? parseVersion(v.stdout) : null;
       if (!version) return unavailableProbe(KIND);
-      const listed = await readList(claude, cwd);
+      const listed = await readList(claude, cwd, { status: true });
       const found = listed ? listed.filter((s) => s.tangence) : null;
       if (found) servers = found.map((s) => s.name);
       homeList = listed && cwd ? listed : null; // without a home folder, the listing came from wherever we run
@@ -408,15 +418,15 @@ export function createClaudeAdapter({
       if (!claude) throw startError("adapter_unavailable");
       // Listed from the checkout, where the repo's own `.mcp.json` shows up too: only what `trustedServers` keeps
       // goes on the allow list. Not listed (an error, a timeout): nothing can be trusted, so the run is refused.
-      // A cancel during these reads (they take seconds) ends the start before the spawn (`ctx.signal`).
+      // A cancel during these reads (a second or two) ends the start before the spawn (`ctx.signal`).
       const signal = ctx.signal;
       throwIfCancelled(signal);
       // The servers are read from the checkout, where the agent works, as it will see them.
       const workdir = ctx.checkout;
-      const here = await readList(claude, workdir, signal);
+      const here = await readList(claude, workdir, { signal });
       throwIfCancelled(signal);
       if (!here) throw startError("agent_error", "mcp_list_failed");
-      const homeKnown = homeList ?? (cwd ? await readList(claude, cwd, signal) : null);
+      const homeKnown = homeList ?? (cwd ? await readList(claude, cwd, { signal }) : null);
       throwIfCancelled(signal);
       const wanted = mcpCandidates(here, homeKnown);
       const details = new Map(await Promise.all(wanted.map(async (n) => [n, await readGet(claude, n, workdir, signal)])));
