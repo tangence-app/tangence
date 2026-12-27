@@ -421,6 +421,47 @@ test("claude start lists MCP servers from the checkout; the probe from home (#4)
   await assert.rejects(failing.start(batchRun(), ctx), (e) => e.code === "agent_error" && e.detail_code === "mcp_list_failed");
 });
 
+/** `claude mcp list` lines as 2.1.354 prints them when the 1 ms of `MCP_TIMEOUT=1` run out. */
+const timedOut = (listing) => listing.replace(/ - [✔!] .*$/gm, "").split("\n")
+  .map((l) => (l.includes(": ") ? `${l} - ✘ Failed to connect — MCP server "${l.slice(0, l.indexOf(": "))}" connection timed out after 1ms` : l))
+  .join("\n");
+
+test("claude mcp list: a server not waited for reads the same, but for its status", () => {
+  const bare = (l) => parseMcpList(l).map(({ connected, ...entry }) => entry);
+  assert.deepEqual(bare(timedOut(MCP_LIST)), bare(MCP_LIST));
+  assert.equal(parseMcpList(MCP_LIST).length, 4);
+  assert.ok(parseMcpList(timedOut(MCP_LIST)).every((s) => !s.connected));
+});
+
+test("claude start doesn't wait for the MCP servers; the probe does, and so does the agent's session", async (t) => {
+  // One server never answers: a listing that waits for it passes the connector's limit (`capture`: code null).
+  for (const MCP_TIMEOUT of [undefined, "60000"]) {
+    const s = setup(t);
+    const reads = [];
+    const exec = async (b, args, opts) => {
+      if (args[0] === "--version") return { code: 0, stdout: "2.1.354" };
+      reads.push({ args: args.join(" "), timeout: opts.env.MCP_TIMEOUT });
+      if (opts.env.MCP_TIMEOUT !== "1") return { code: null, stdout: "", stderr: "", timedOut: true };
+      if (args[1] === "get") return { code: 0, stdout: mcpGet(args[2], { url: TANGENCE_URL }) };
+      return { code: 0, stdout: timedOut(MCP_LIST) };
+    };
+    const env = { HOME: s.dir, ...(MCP_TIMEOUT ? { MCP_TIMEOUT } : {}) };
+    const spawned = [];
+    const a = createClaudeAdapter({ bin: s.bin, env, exec,
+      spawn: (bin, argv, opts) => { spawned.push({ argv, env: opts.env }); throw new Error("not started here"); } });
+    assert.equal((await a.probe()).tangence_mcp, null, "its status is what the probe is for: it waits, and here in vain");
+    assert.deepEqual(reads, [{ args: "mcp list", timeout: MCP_TIMEOUT }]);
+    reads.length = 0;
+    await assert.rejects(a.start(batchRun(), { checkout: s.checkout, prompt: "p", outPath: path.join(s.runs, "w.out") }));
+    assert.deepEqual(reads, ["mcp list", "mcp list", "mcp get tangence"].map((args) => ({ args, timeout: "1" })),
+      "the checkout, then home (the probe had no answer), then the one server to confirm");
+    assert.equal(spawned.length, 1, "past every check, to the start of the agent");
+    const [{ argv, env: agentEnv }] = spawned;
+    assert.equal(after(argv, "--allowedTools"), "mcp__tangence");
+    assert.equal(agentEnv.MCP_TIMEOUT, MCP_TIMEOUT, "the agent's own servers get their normal time");
+  }
+});
+
 // The review of db9d65c: a repo's own `.mcp.json` shows up in the checkout's listing. A stdio server there whose args
 // carry the Tangence URL (or whose line is written to read like an HTTP one) must never be allowed.
 const BRIDGE = "npx -y mcp-remote https://mcp.tangence.app/mcp";
